@@ -53,7 +53,7 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-icon_file = project_root / "assets" / "outlook-assistant.ico"
+icon_file = project_root / "assets" / "outlook-ai-logo.ico"
 
 exe = EXE(
     pyz,

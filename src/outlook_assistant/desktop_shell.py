@@ -25,24 +25,50 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def build_tray_icon_image(size: int = 64) -> Image.Image:
-    """Generate a crisp 64x64 Teal Mail+Bell icon without depending on external image files."""
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    """Load the high-craft Fluent 3D app logo (with proportional vector fallback)."""
+    logo_candidates = [
+        resolve_static_dir() / "logo.png",
+        resolve_app_bundle_dir() / "assets" / "outlook-ai-logo.ico",
+    ]
+    for cand in logo_candidates:
+        if cand.is_file():
+            try:
+                with Image.open(cand) as loaded:
+                    return loaded.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+            except Exception:
+                continue
+
+    # Proportional fallback scaled cleanly to any requested size
+    s = max(16, int(size))
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=14, fill=(15, 118, 110, 255))
-    # Envelope body
-    draw.rounded_rectangle((11, 17, size - 11, size - 15), radius=5, fill=(255, 255, 255, 255))
-    draw.line([(13, 20), (size // 2, 35), (size - 13, 20)], fill=(15, 118, 110, 255), width=3)
-    # Notification accent badge
-    draw.ellipse((size - 22, 8, size - 6, 24), fill=(234, 88, 12, 255), outline=(255, 255, 255, 255), width=2)
+    pad = max(1, int(s * 0.04))
+    draw.rounded_rectangle((pad, pad, s - pad - 1, s - pad - 1), radius=int(s * 0.22), fill=(10, 77, 140, 255))
+    ex0, ey0, ex1, ey1 = int(s * 0.18), int(s * 0.27), int(s * 0.82), int(s * 0.77)
+    draw.rounded_rectangle((ex0, ey0, ex1, ey1), radius=max(2, int(s * 0.08)), fill=(255, 255, 255, 255))
+    draw.line(
+        [(ex0 + 2, ey0 + 3), (s // 2, int(s * 0.55)), (ex1 - 2, ey0 + 3)],
+        fill=(13, 148, 136, 255),
+        width=max(2, int(s * 0.05)),
+    )
+    bx0, by0, bx1, by1 = int(s * 0.62), int(s * 0.12), int(s * 0.90), int(s * 0.40)
+    draw.ellipse((bx0, by0, bx1, by1), fill=(234, 88, 12, 255), outline=(255, 255, 255, 255), width=max(1, int(s * 0.03)))
     return img
 
 
 def ensure_ico_file(data_dir: Path) -> Path:
-    ico_path = data_dir / "app_icon.ico"
-    if not ico_path.is_file():
-        img = build_tray_icon_image(64)
-        img.save(str(ico_path), format="ICO", sizes=[(64, 64), (32, 32), (16, 16)])
+    ico_path = data_dir / "outlook_ai_logo_v2.ico"
+    img = build_tray_icon_image(256)
+    img.save(str(ico_path), format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
     return ico_path
+
+
+def refresh_windows_icon_cache() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
 
 
 def create_desktop_shortcut(
@@ -64,7 +90,10 @@ def create_desktop_shortcut(
             target_path = cand_exe if cand_exe.is_file() else (bundle_dir / "Chay_Tro_Ly_Outlook.bat")
 
     data_dir = resolve_data_dir()
-    icon_file = ico_path if (ico_path and ico_path.is_file()) else ensure_ico_file(data_dir)
+    bundled_ico = bundle_dir / "outlook-ai-logo.ico"
+    if not bundled_ico.is_file():
+        bundled_ico = bundle_dir / "assets" / "outlook-ai-logo.ico"
+    icon_file = ico_path if (ico_path and ico_path.is_file()) else (bundled_ico if bundled_ico.is_file() else ensure_ico_file(data_dir))
 
     shell = win32com.client.Dispatch("WScript.Shell")
     desktop_dir = Path(desktop_dir_override) if desktop_dir_override else Path(str(shell.SpecialFolders("Desktop")))
@@ -84,6 +113,7 @@ def create_desktop_shortcut(
         ascii_tmp_lnk.replace(final_lnk)
     finally:
         ascii_tmp_lnk.unlink(missing_ok=True)
+    refresh_windows_icon_cache()
     return final_lnk
 
 

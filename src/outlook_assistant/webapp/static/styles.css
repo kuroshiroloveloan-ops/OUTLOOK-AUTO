@@ -173,6 +173,14 @@ dialog::backdrop {
   min-width: 225px;
 }
 
+.brand-logo-img {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
 .brand-mark {
   width: 32px;
   height: 32px;
