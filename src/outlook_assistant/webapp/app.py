@@ -1,0 +1,727 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import queue
+import threading
+from typing import Any, Callable
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from outlook_assistant.analyzer import detect_best_gemini_model
+from outlook_assistant.config import AppSettings, load_settings, save_settings
+from outlook_assistant.connectors.base import detect_outlook_environment, open_file_or_url_on_windows
+from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
+from outlook_assistant.connectors.graph_oauth import (
+    GraphOAuthConnector,
+    exchange_microsoft_device_code,
+    start_microsoft_device_code_flow,
+)
+from outlook_assistant.connectors.imap_direct import DirectImapConnector
+from outlook_assistant.customer_resolver import merge_customers
+from outlook_assistant.db import Database
+from outlook_assistant.exporters import build_ics_calendar_file
+from outlook_assistant.followup_tracker import recompute_thread_states_and_sla_tasks
+from outlook_assistant.scheduler import ReminderScheduler, compute_snooze_until
+from outlook_assistant.sync_service import SyncService
+
+
+class EventBus:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[queue.Queue[str]] = []
+
+    def publish(self, event_name: str, payload: dict[str, Any]) -> None:
+        msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        with self._lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for d in dead:
+                self._subscribers.remove(d)
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=100)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+
+def create_app(
+    data_dir: Path,
+    static_dir: Path | None = None,
+    pick_folder_fn: Callable[[str], str] | None = None,
+    show_popup_fn: Callable[[list[dict[str, Any]]], None] | None = None,
+    focus_main_fn: Callable[[int | None], None] | None = None,
+    start_background_scheduler: bool = False,
+) -> FastAPI:
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    resolved_static = static_dir or (Path(__file__).resolve().parent / "static")
+    resolved_static.mkdir(parents=True, exist_ok=True)
+
+    db = Database(data_dir / "assistant.db")
+    bus = EventBus()
+
+    sync_service = SyncService(
+        data_dir=data_dir,
+        db=db,
+        event_emitter=bus.publish,
+    )
+
+    def _on_due(items: list[dict[str, Any]]) -> None:
+        bus.publish("reminder_due", {"items": items})
+        if show_popup_fn is not None:
+            try:
+                show_popup_fn(items)
+            except Exception:
+                pass
+
+    scheduler = ReminderScheduler(
+        data_dir=data_dir,
+        db=db,
+        on_due_reminders=_on_due,
+        on_periodic_sync=lambda: threading.Thread(target=sync_service.run_sync_cycle, daemon=True).start(),
+    )
+
+    app = FastAPI(title="Outlook Work Assistant API", version="1.0.0")
+    app.state.db = db
+    app.state.sync_service = sync_service
+    app.state.scheduler = scheduler
+    app.state.event_bus = bus
+    app.state.data_dir = data_dir
+
+    if start_background_scheduler:
+        scheduler.start()
+
+    app.mount("/static", StaticFiles(directory=str(resolved_static)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_index() -> Any:
+        idx = resolved_static / "index.html"
+        if idx.is_file():
+            return FileResponse(str(idx))
+        return HTMLResponse("<!doctype html><html><body><h1>Outlook Work Assistant</h1></body></html>")
+
+    @app.get("/popup", response_class=HTMLResponse)
+    def serve_popup() -> Any:
+        pop = resolved_static / "popup.html"
+        if pop.is_file():
+            return FileResponse(str(pop))
+        return HTMLResponse("<!doctype html><html><body><h1>Nhắc việc</h1></body></html>")
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        return {
+            "ok": True,
+            "onboarding_completed": settings.onboarding_completed,
+            "is_syncing": sync_service.is_syncing,
+            "last_sync_at": sync_service.last_sync_at,
+            "oom_guarded": sync_service.oom_guarded,
+            "counts": db.get_dashboard_counts(),
+        }
+
+    @app.get("/api/environment")
+    def api_environment() -> dict[str, Any]:
+        env_info = detect_outlook_environment()
+        settings = load_settings(data_dir)
+        accounts = db.list_accounts(only_enabled=False)
+        safe_accounts = [{k: v for k, v in a.items() if k != "secret"} for a in accounts]
+        return {
+            "ok": True,
+            "environment": env_info,
+            "onboarding_completed": settings.onboarding_completed,
+            "accounts": safe_accounts,
+            "monitored_folders": db.list_monitored_folders(only_enabled=False),
+        }
+
+    @app.get("/api/events")
+    async def api_events() -> StreamingResponse:
+        q = bus.subscribe()
+
+        async def _gen():
+            try:
+                yield f"event: connected\ndata: {json.dumps({'ok': True})}\n\n"
+                while True:
+                    try:
+                        msg = await asyncio.to_thread(q.get, True, 20.0)
+                        yield msg
+                    except queue.Empty:
+                        yield ": keep-alive\n\n"
+            finally:
+                bus.unsubscribe(q)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    # ---------------- Onboarding & Connector Probing ----------------
+    def _build_temp_connector(payload: dict[str, Any]):
+        ctype = str(payload.get("connector_type") or "classic_com")
+        if ctype == "classic_com":
+            return ClassicOutlookComConnector()
+        if ctype == "imap_direct":
+            return DirectImapConnector(
+                host=str(payload.get("host") or ""),
+                email_address=str(payload.get("email_address") or ""),
+                password=str(payload.get("password") or ""),
+                port=int(payload.get("port") or 993),
+                use_ssl=bool(payload.get("use_ssl", True)),
+            )
+        if ctype == "graph_oauth":
+            return GraphOAuthConnector(
+                client_id=str(payload.get("client_id") or ""),
+                token_bundle_json=str(payload.get("token_bundle") or ""),
+                tenant=str(payload.get("tenant") or "common"),
+            )
+        return None
+
+    @app.post("/api/connectors/test")
+    def api_test_connector(payload: dict[str, Any]) -> dict[str, Any]:
+        ctype = str(payload.get("connector_type") or "classic_com")
+        if ctype == "file_import":
+            return {
+                "ok": True,
+                "connector_type": "file_import",
+                "message": "Chế độ nhập file .eml / .msg sẵn sàng.",
+                "detected_emails": [],
+                "detected_domains": [],
+            }
+        conn = _build_temp_connector(payload)
+        if conn is None:
+            raise HTTPException(400, "Loại kết nối không hợp lệ.")
+        st = conn.test_connection()
+        return asdict(st)
+
+    @app.post("/api/connectors/folders")
+    def api_discover_folders(payload: dict[str, Any]) -> dict[str, Any]:
+        acc_id = payload.get("account_id")
+        if acc_id is not None:
+            acc = db.get_account(int(acc_id))
+            conn = sync_service.get_connector_for_account(acc)
+        else:
+            conn = _build_temp_connector(payload)
+        if conn is None:
+            return {"ok": True, "folders": []}
+        try:
+            folders = [asdict(f) for f in conn.list_mail_folders()]
+            return {"ok": True, "folders": folders}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "folders": []}
+
+    @app.post("/api/connectors/graph/device-code")
+    def api_graph_device_code(payload: dict[str, Any]) -> dict[str, Any]:
+        cid = str(payload.get("client_id") or "").strip()
+        if not cid:
+            raise HTTPException(400, "Vui lòng nhập Entra Public Client ID.")
+        return start_microsoft_device_code_flow(cid, str(payload.get("tenant") or "common"))
+
+    @app.post("/api/connectors/graph/poll-token")
+    def api_graph_poll_token(payload: dict[str, Any]) -> dict[str, Any]:
+        cid = str(payload.get("client_id") or "").strip()
+        dcode = str(payload.get("device_code") or "").strip()
+        res = exchange_microsoft_device_code(cid, dcode, str(payload.get("tenant") or "common"))
+        return res
+
+    @app.post("/api/onboarding/complete")
+    def api_complete_onboarding(payload: dict[str, Any]) -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        ctype = str(payload.get("connector_type") or "classic_com")
+        acc_name = str(payload.get("account_name") or ("Outlook Classic" if ctype == "classic_com" else "Hộp thư công việc"))
+        email_addr = str(payload.get("email_address") or "").strip().lower()
+
+        cfg: dict[str, Any] = {}
+        secret = ""
+        if ctype == "imap_direct":
+            cfg = {
+                "host": str(payload.get("host") or "").strip(),
+                "port": int(payload.get("port") or 993),
+                "use_ssl": bool(payload.get("use_ssl", True)),
+            }
+            secret = str(payload.get("password") or "")
+        elif ctype == "graph_oauth":
+            cfg = {
+                "client_id": str(payload.get("client_id") or "").strip(),
+                "tenant": str(payload.get("tenant") or "common").strip(),
+            }
+            secret = str(payload.get("token_bundle") or "")
+
+        acc_id = db.upsert_account(
+            account_name=acc_name,
+            connector_type=ctype,
+            email_address=email_addr,
+            config=cfg,
+            secret=secret,
+        )
+
+        selected_folders = payload.get("selected_folders") or []
+        if selected_folders:
+            db.replace_monitored_folders(acc_id, ctype, selected_folders)
+
+        settings.my_emails = [str(e).strip().lower() for e in (payload.get("my_emails") or []) if str(e).strip()]
+        if email_addr and email_addr not in settings.my_emails:
+            settings.my_emails.append(email_addr)
+        settings.internal_domains = [
+            str(d).strip().lower().lstrip("@") for d in (payload.get("internal_domains") or []) if str(d).strip()
+        ]
+
+        if "ai_provider" in payload:
+            settings.ai_provider = str(payload["ai_provider"])
+            settings.ai_enabled = settings.ai_provider != "offline"
+        if payload.get("ai_api_key"):
+            settings.ai_api_key = str(payload["ai_api_key"]).strip()
+        if payload.get("ai_base_url"):
+            settings.ai_base_url = str(payload["ai_base_url"]).strip()
+        if payload.get("ai_model"):
+            settings.ai_model = str(payload["ai_model"]).strip()
+
+        settings.onboarding_completed = True
+        save_settings(data_dir, settings)
+
+        if payload.get("run_initial_sync", False):
+            threading.Thread(target=sync_service.run_sync_cycle, daemon=True).start()
+
+        return {"ok": True, "account_id": acc_id}
+
+    # ---------------- Settings & AI Discovery ----------------
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        d = asdict(settings)
+        d.pop("ai_api_key", None)
+        d["masked_api_key"] = settings.masked_api_key()
+        d["has_effective_api_key"] = bool(settings.effective_ai_api_key())
+        return {"ok": True, "settings": d}
+
+    @app.put("/api/settings")
+    def api_update_settings(payload: dict[str, Any]) -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        for key, val in payload.items():
+            if key == "ai_api_key":
+                if str(val).strip():
+                    settings.ai_api_key = str(val).strip()
+                elif payload.get("clear_api_key"):
+                    settings.ai_api_key = ""
+            elif hasattr(settings, key):
+                setattr(settings, key, val)
+
+        settings.ai_enabled = settings.ai_provider != "offline"
+        save_settings(data_dir, settings)
+        recompute_thread_states_and_sla_tasks(db, settings)
+        return api_get_settings()
+
+    @app.post("/api/ai/detect-best-model")
+    def api_detect_best_model(payload: dict[str, Any]) -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        provider = str(payload.get("ai_provider") or settings.ai_provider)
+        raw_key = str(payload.get("ai_api_key") or "").strip()
+        api_key = raw_key or settings.effective_ai_api_key()
+        base_url = str(payload.get("ai_base_url") or settings.ai_base_url)
+        res = detect_best_gemini_model(api_key=api_key, base_url=base_url, provider=provider)
+        if res.get("ok") and res.get("selected_model") and payload.get("save_if_found", True):
+            settings.ai_model = str(res["selected_model"])
+            if raw_key:
+                settings.ai_api_key = raw_key
+            settings.ai_provider = provider
+            settings.ai_base_url = base_url
+            save_settings(data_dir, settings)
+        return res
+
+    @app.post("/api/profile/reset")
+    def api_reset_profile() -> dict[str, Any]:
+        db.reset_profile()
+        save_settings(data_dir, AppSettings())
+        scheduler.clear_active_alerts()
+        return {"ok": True}
+
+    # ---------------- Sync, Import & Desktop Dialogs ----------------
+    @app.post("/api/sync/run")
+    def api_run_sync(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        if body.get("async_run", False):
+            threading.Thread(
+                target=sync_service.run_sync_cycle,
+                kwargs={"force_full": bool(body.get("force_full", False))},
+                daemon=True,
+            ).start()
+            return {"ok": True, "started": True}
+        return sync_service.run_sync_cycle(force_full=bool(body.get("force_full", False)))
+
+    @app.post("/api/import/files")
+    async def api_import_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+        items: list[tuple[str, bytes]] = []
+        for uf in files:
+            raw = await uf.read()
+            items.append((uf.filename or "mail.eml", raw))
+        return sync_service.import_uploaded_files(items)
+
+    @app.post("/api/desktop/pick-folder")
+    def api_pick_folder() -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        default_dir = settings.last_download_dir or str(Path.home() / "Downloads")
+        if pick_folder_fn is not None:
+            chosen = pick_folder_fn(default_dir)
+            if chosen:
+                settings.last_download_dir = chosen
+                save_settings(data_dir, settings)
+                return {"ok": True, "folder": chosen}
+            return {"ok": False, "cancelled": True, "folder": ""}
+        return {"ok": True, "folder": default_dir, "fallback": True}
+
+    @app.post("/api/desktop/open-folder")
+    def api_open_folder(payload: dict[str, Any]) -> dict[str, Any]:
+        target = str(payload.get("path") or "").strip()
+        if target and Path(target).exists():
+            open_file_or_url_on_windows(target)
+            return {"ok": True}
+        raise HTTPException(404, "Thư mục không tồn tại.")
+
+    @app.post("/api/desktop/focus-email")
+    def api_focus_email(payload: dict[str, Any]) -> dict[str, Any]:
+        eid = payload.get("email_id")
+        email_id = int(eid) if eid is not None else None
+        bus.publish("focus_email", {"email_id": email_id})
+        if focus_main_fn is not None:
+            focus_main_fn(email_id)
+        return {"ok": True}
+
+    # ---------------- Emails & Manual Batch Export ----------------
+    @app.get("/api/emails")
+    def api_list_emails(
+        view: str = "all",
+        customer_id: int | None = None,
+        q: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        limit: int = 150,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        emails = db.list_emails(
+            view=view,
+            customer_id=customer_id,
+            search_query=q,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+        return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
+
+    @app.get("/api/emails/{email_id}")
+    def api_get_email(email_id: int, hydrate: bool = True) -> dict[str, Any]:
+        em = db.get_email(email_id)
+        if not em:
+            raise HTTPException(404, "Không tìm thấy email.")
+        if hydrate and em.get("body_status") == "preview_only":
+            em = sync_service.hydrate_email_on_demand(email_id) or em
+        return {"ok": True, "email": em}
+
+    @app.post("/api/emails/analyze")
+    def api_analyze_selected_emails(payload: dict[str, Any]) -> dict[str, Any]:
+        ids = [int(x) for x in (payload.get("email_ids") or [])]
+        if not ids:
+            raise HTTPException(400, "Chưa chọn email nào.")
+        return sync_service.batch_analyze_emails(ids)
+
+    @app.post("/api/emails/{email_id}/open-outlook")
+    def api_open_in_outlook(email_id: int, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        em = db.get_email(email_id)
+        if not em:
+            raise HTTPException(404, "Không tìm thấy email.")
+        body = payload or {}
+        action = str(body.get("action") or "view")
+        draft = str(body.get("draft_body") or "")
+        acc = db.get_account(int(em["account_id"]))
+        conn = sync_service.get_connector_for_account(acc)
+        if conn is None:
+            raw_meta = json.loads(em.get("raw_meta_json") or "{}")
+            sp = raw_meta.get("source_path", "")
+            if sp and Path(sp).is_file():
+                open_file_or_url_on_windows(sp)
+                return {"ok": True, "mode": "local_file"}
+            raise HTTPException(400, "Không có trình kết nối Outlook trực tiếp cho email này.")
+        return conn.open_in_client(em, action=action, draft_body=draft)
+
+    @app.post("/api/emails/export")
+    def api_export_emails(payload: dict[str, Any]) -> dict[str, Any]:
+        ids = [int(x) for x in (payload.get("email_ids") or [])]
+        fmt = str(payload.get("format") or "eml")
+        settings = load_settings(data_dir)
+        target_str = str(payload.get("target_dir") or settings.last_download_dir or (Path.home() / "Downloads")).strip()
+        organize = bool(payload.get("organize_by_customer", settings.organize_downloads_by_customer))
+        report = sync_service.manual_export_emails(
+            email_ids=ids,
+            fmt=fmt,
+            target_dir=Path(target_str),
+            organize_by_customer=organize,
+        )
+        if target_str != settings.last_download_dir:
+            settings.last_download_dir = target_str
+            save_settings(data_dir, settings)
+        return asdict(report)
+
+    # ---------------- Attachments Gallery & Manual Batch Download ----------------
+    @app.get("/api/attachments")
+    def api_list_attachments(
+        customer_id: int | None = None,
+        ext_filter: str = "",
+        hide_noise: bool = True,
+        q: str = "",
+        email_ids: str = "",
+    ) -> dict[str, Any]:
+        eids = [int(x) for x in email_ids.split(",") if x.strip().isdigit()] if email_ids else None
+        atts = db.list_attachments_gallery(
+            customer_id=customer_id,
+            ext_filter=ext_filter,
+            hide_noise=hide_noise,
+            search_query=q,
+            email_ids=eids,
+        )
+        return {"ok": True, "attachments": atts}
+
+    @app.post("/api/attachments/download")
+    def api_download_attachments(payload: dict[str, Any]) -> dict[str, Any]:
+        att_ids = [int(x) for x in (payload.get("attachment_ids") or [])]
+        email_ids = [int(x) for x in (payload.get("email_ids") or [])]
+        hide_noise = bool(payload.get("hide_noise", True))
+        if not att_ids and email_ids:
+            # Hydrate any unhydrated selected email first so attachments are populated!
+            for eid in email_ids:
+                em = db.get_email(eid)
+                if em and em.get("body_status") == "preview_only":
+                    sync_service.hydrate_email_on_demand(eid)
+            gallery = db.list_attachments_gallery(email_ids=email_ids, hide_noise=hide_noise, limit=1000)
+            att_ids = [int(a["id"]) for a in gallery]
+
+        if not att_ids:
+            return asdict(
+                sync_service.manual_download_attachments([], Path(str(payload.get("target_dir") or ".")))
+            )
+
+        settings = load_settings(data_dir)
+        target_str = str(payload.get("target_dir") or settings.last_download_dir or (Path.home() / "Downloads")).strip()
+        organize = bool(payload.get("organize_by_customer", settings.organize_downloads_by_customer))
+        report = sync_service.manual_download_attachments(
+            attachment_ids=att_ids,
+            target_dir=Path(target_str),
+            organize_by_customer=organize,
+            hide_noise=hide_noise,
+        )
+        if target_str != settings.last_download_dir:
+            settings.last_download_dir = target_str
+            save_settings(data_dir, settings)
+        return asdict(report)
+
+    # ---------------- Customers & Grouping Rules ----------------
+    @app.get("/api/customers")
+    def api_list_customers() -> dict[str, Any]:
+        return {"ok": True, "customers": db.list_customers_with_stats()}
+
+    @app.get("/api/customers/{customer_id}")
+    def api_get_customer(customer_id: int) -> dict[str, Any]:
+        cust = db.get_customer(customer_id)
+        if not cust:
+            raise HTTPException(404, "Không tìm thấy khách hàng.")
+        return {"ok": True, "customer": cust}
+
+    @app.post("/api/customers")
+    def api_create_customer(payload: dict[str, Any]) -> dict[str, Any]:
+        cid = db.upsert_customer(
+            display_name=str(payload.get("display_name") or ""),
+            primary_domain=str(payload.get("primary_domain") or ""),
+            is_vip=bool(payload.get("is_vip", False)),
+            sla_reply_hours=float(payload.get("sla_reply_hours") or 0),
+            notes=str(payload.get("notes") or ""),
+        )
+        return {"ok": True, "customer_id": cid}
+
+    @app.put("/api/customers/{customer_id}")
+    def api_update_customer(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        db.update_customer(
+            customer_id=customer_id,
+            display_name=payload.get("display_name"),
+            is_vip=payload.get("is_vip"),
+            sla_reply_hours=payload.get("sla_reply_hours"),
+            notes=payload.get("notes"),
+            color_tag=payload.get("color_tag"),
+        )
+        return {"ok": True, "customer": db.get_customer(customer_id)}
+
+    @app.post("/api/customers/merge")
+    def api_merge_customers(payload: dict[str, Any]) -> dict[str, Any]:
+        target_id = int(payload["target_customer_id"])
+        source_id = int(payload["source_customer_id"])
+        merge_customers(db, target_customer_id=target_id, source_customer_id=source_id)
+        return {"ok": True}
+
+    @app.post("/api/customers/{customer_id}/rules")
+    def api_add_customer_rule(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        mtype = str(payload.get("match_type") or "email")
+        mval = str(payload.get("match_value") or "").strip().lower()
+        if not mval:
+            raise HTTPException(400, "Giá trị quy tắc không được để trống.")
+        rid = db.add_customer_rule(customer_id, mtype, mval)
+        return {"ok": True, "rule_id": rid}
+
+    @app.delete("/api/customer-rules/{rule_id}")
+    def api_delete_customer_rule(rule_id: int) -> dict[str, Any]:
+        db.delete_customer_rule(rule_id)
+        return {"ok": True}
+
+    # ---------------- Tasks, Appointments & Reminders ----------------
+    @app.get("/api/tasks")
+    def api_list_tasks(
+        status: str = "open",
+        customer_id: int | None = None,
+        task_type: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "tasks": db.list_tasks(status_filter=status, customer_id=customer_id, task_type=task_type),
+        }
+
+    @app.post("/api/tasks")
+    def api_create_task(payload: dict[str, Any]) -> dict[str, Any]:
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            raise HTTPException(400, "Vui lòng nhập tiêu đề công việc / nhắc hẹn.")
+        tid = db.create_task(
+            title=title,
+            task_type=str(payload.get("task_type") or "todo"),
+            priority=str(payload.get("priority") or "normal"),
+            due_at=str(payload.get("due_at") or ""),
+            remind_at=str(payload.get("remind_at") or payload.get("due_at") or ""),
+            description=str(payload.get("description") or ""),
+            email_id=int(payload["email_id"]) if payload.get("email_id") else None,
+            customer_id=int(payload["customer_id"]) if payload.get("customer_id") else None,
+            source="manual",
+        )
+        bus.publish("counts_updated", db.get_dashboard_counts())
+        return {"ok": True, "task": db.get_task(tid)}
+
+    @app.put("/api/tasks/{task_id}")
+    def api_update_task(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        db.update_task(
+            task_id=task_id,
+            title=payload.get("title"),
+            priority=payload.get("priority"),
+            due_at=payload.get("due_at"),
+            remind_at=payload.get("remind_at"),
+            description=payload.get("description"),
+        )
+        return {"ok": True, "task": db.get_task(task_id)}
+
+    @app.delete("/api/tasks/{task_id}")
+    def api_delete_task(task_id: int) -> dict[str, Any]:
+        db.delete_task(task_id)
+        scheduler.remove_active_alert(task_id)
+        bus.publish("counts_updated", db.get_dashboard_counts())
+        return {"ok": True}
+
+    @app.post("/api/tasks/{task_id}/complete")
+    def api_complete_task(task_id: int) -> dict[str, Any]:
+        db.complete_task(task_id)
+        scheduler.remove_active_alert(task_id)
+        bus.publish("counts_updated", db.get_dashboard_counts())
+        bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
+        return {"ok": True, "task": db.get_task(task_id)}
+
+    @app.post("/api/tasks/{task_id}/snooze")
+    def api_snooze_task(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        preset = str(payload.get("preset") or "30m")
+        until_dt = compute_snooze_until(preset)
+        db.snooze_task(task_id, until_dt.isoformat(timespec="seconds"))
+        scheduler.remove_active_alert(task_id)
+        bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
+        return {"ok": True, "next_remind_at": until_dt.isoformat(timespec="seconds")}
+
+    @app.post("/api/tasks/{task_id}/push-outlook")
+    def api_push_task_to_outlook(task_id: int) -> dict[str, Any]:
+        task = db.get_task(task_id)
+        if not task:
+            raise HTTPException(404, "Không tìm thấy công việc.")
+        accounts = db.list_accounts(only_enabled=True)
+        classic_acc = next((a for a in accounts if a["connector_type"] == "classic_com"), None)
+        if classic_acc:
+            conn = sync_service.get_connector_for_account(classic_acc)
+            if conn:
+                res = conn.push_reminder_to_client(task, data_dir / "temp_extract")
+                db.update_task(task_id, synced_to_outlook=True)
+                return res
+        ics_file = build_ics_calendar_file(task, data_dir / "temp_extract" / f"task_{task_id}.ics")
+        open_file_or_url_on_windows(str(ics_file))
+        db.update_task(task_id, synced_to_outlook=True)
+        return {"ok": True, "mode": "ics", "path": str(ics_file)}
+
+    @app.get("/api/reminders/active")
+    def api_active_reminders() -> dict[str, Any]:
+        return {"ok": True, "items": scheduler.get_active_alerts()}
+
+    @app.post("/api/reminders/test-popup")
+    def api_test_reminder_popup() -> dict[str, Any]:
+        open_tasks = db.list_tasks(status_filter="open", limit=3)
+        sample = open_tasks or [
+            {
+                "id": 0,
+                "title": "Nhắc hẹn mẫu: Kiểm tra đơn hàng & phản hồi khách",
+                "customer_name": "Khách hàng VIP",
+                "email_subject": "Kiểm tra chuông & cửa sổ nhắc việc nổi",
+                "priority": "urgent",
+                "due_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            }
+        ]
+        _on_due(sample)
+        return {"ok": True, "count": len(sample)}
+
+    # ---------------- Reply Templates & Daily Briefing ----------------
+    @app.get("/api/templates")
+    def api_list_templates() -> dict[str, Any]:
+        return {"ok": True, "templates": db.list_reply_templates()}
+
+    @app.post("/api/templates")
+    def api_upsert_template(payload: dict[str, Any]) -> dict[str, Any]:
+        tid = db.upsert_reply_template(
+            title=str(payload.get("title") or "Mẫu câu mới"),
+            language=str(payload.get("language") or "vi"),
+            body_template=str(payload.get("body_template") or ""),
+            template_id=int(payload["id"]) if payload.get("id") else None,
+        )
+        return {"ok": True, "template_id": tid, "templates": db.list_reply_templates()}
+
+    @app.delete("/api/templates/{template_id}")
+    def api_delete_template(template_id: int) -> dict[str, Any]:
+        db.delete_reply_template(template_id)
+        return {"ok": True}
+
+    @app.get("/api/briefing")
+    def api_daily_briefing() -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        counts = db.get_dashboard_counts(now_iso)
+        open_tasks = db.list_tasks(status_filter="open", limit=20)
+        overdue = [t for t in open_tasks if t.get("due_at") and str(t["due_at"]) < now_iso]
+        upcoming = [t for t in open_tasks if not (t.get("due_at") and str(t["due_at"]) < now_iso)][:10]
+        unreplied_emails = db.list_emails(view="unreplied", limit=10)
+        top_customers = db.list_customers_with_stats()[:8]
+        return {
+            "ok": True,
+            "generated_at": now_iso,
+            "counts": counts,
+            "overdue_tasks": overdue,
+            "upcoming_tasks": upcoming,
+            "unreplied_emails": unreplied_emails,
+            "top_customers": top_customers,
+        }
+
+    return app

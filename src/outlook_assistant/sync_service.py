@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import threading
+from typing import Any, Callable
+
+from outlook_assistant.analyzer import analyze_email
+from outlook_assistant.attachment_reader import SUPPORTED_DOC_EXTS, extract_with_temp_cleanup
+from outlook_assistant.config import AppSettings, load_settings, save_settings
+from outlook_assistant.connectors.base import MailConnector, detect_outlook_environment
+from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
+from outlook_assistant.connectors.file_importer import (
+    parse_eml_bytes,
+    parse_msg_file,
+    save_attachment_from_eml,
+    save_attachment_from_msg,
+)
+from outlook_assistant.connectors.graph_oauth import GraphOAuthConnector
+from outlook_assistant.connectors.imap_direct import DirectImapConnector
+from outlook_assistant.customer_resolver import classify_participants_and_resolve_customer
+from outlook_assistant.db import Database
+from outlook_assistant.exporters import (
+    batch_export_emails_to_xlsx,
+    build_eml_bytes_from_record,
+    build_html_export_from_record,
+    resolve_collision_safe_path,
+    sanitize_windows_filename,
+)
+from outlook_assistant.followup_tracker import (
+    normalize_thread_key,
+    recompute_thread_states_and_sla_tasks,
+)
+from outlook_assistant.models import BatchExportReport, RawMailDetail
+
+
+class SyncService:
+    def __init__(
+        self,
+        data_dir: Path,
+        db: Database,
+        connector_factory: Callable[[dict[str, Any]], MailConnector | None] | None = None,
+        event_emitter: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.db = db
+        self._custom_factory = connector_factory
+        self._emit = event_emitter or (lambda _ev, _data: None)
+        self._sync_lock = threading.Lock()
+        self._classic_com = ClassicOutlookComConnector()
+        self.is_syncing: bool = False
+        self.last_sync_at: str = ""
+        self.last_sync_error: str = ""
+        self.last_report: dict[str, Any] = {}
+
+    @property
+    def oom_guarded(self) -> bool:
+        return self._classic_com.oom_guarded
+
+    def get_connector_for_account(self, account_row: dict[str, Any] | None) -> MailConnector | None:
+        if not account_row:
+            return None
+        if self._custom_factory is not None:
+            return self._custom_factory(account_row)
+        ctype = str(account_row.get("connector_type") or "")
+        cfg = account_row.get("config") or {}
+        secret = str(account_row.get("secret") or "")
+        if ctype == "classic_com":
+            return self._classic_com
+        if ctype == "imap_direct":
+            return DirectImapConnector(
+                host=str(cfg.get("host") or ""),
+                email_address=str(account_row.get("email_address") or ""),
+                password=secret,
+                port=int(cfg.get("port") or 993),
+                use_ssl=bool(cfg.get("use_ssl", True)),
+            )
+        if ctype == "graph_oauth":
+            return GraphOAuthConnector(
+                client_id=str(cfg.get("client_id") or ""),
+                token_bundle_json=secret,
+                tenant=str(cfg.get("tenant") or "common"),
+            )
+        return None
+
+    def run_sync_cycle(
+        self,
+        now_dt: datetime | None = None,
+        force_full: bool = False,
+    ) -> dict[str, Any]:
+        if not self._sync_lock.acquire(blocking=False):
+            return {"ok": True, "skipped_busy": True, **self.last_report}
+
+        self.is_syncing = True
+        now = now_dt or datetime.now(timezone.utc).astimezone()
+        settings = load_settings(self.data_dir)
+        headers_synced = 0
+        details_hydrated = 0
+        analyzed_count = 0
+        errors: list[str] = []
+
+        try:
+            self._emit("sync_started", {"at": now.isoformat(timespec="seconds")})
+            accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=True)}
+            folders = self.db.list_monitored_folders(only_enabled=True)
+
+            # Tier 1: Fast Header Sync
+            for f in folders:
+                acc = accounts.get(int(f["account_id"]))
+                conn = self.get_connector_for_account(acc)
+                if conn is None:
+                    continue
+                since_iso = "" if (force_full or not f.get("last_sync_at")) else str(f["last_sync_at"])
+                try:
+                    raw_headers = conn.fetch_headers(
+                        store_id=str(f["store_id"]),
+                        folder_id=str(f["folder_id"]),
+                        since_iso=since_iso,
+                        limit=500 if not since_iso else 250,
+                    )
+                    for hdr in raw_headers:
+                        ident = classify_participants_and_resolve_customer(
+                            db=self.db,
+                            sender_email=hdr.sender_email,
+                            sender_name=hdr.sender_name,
+                            to_list=hdr.to_recipients,
+                            cc_list=hdr.cc_recipients,
+                            subject=hdr.subject,
+                            my_emails=settings.my_emails,
+                            internal_domains=settings.internal_domains,
+                            folder_role=str(f.get("folder_role") or ""),
+                        )
+                        tkey = normalize_thread_key(hdr.conversation_topic or hdr.subject, ident.customer_id)
+                        self.db.upsert_email_header(
+                            account_id=int(f["account_id"]),
+                            header=hdr,
+                            customer_id=ident.customer_id,
+                            direction=ident.direction,
+                            is_direct_to_me=ident.is_direct_to_me,
+                            thread_key=tkey,
+                        )
+                        headers_synced += 1
+                    # Subtract 15 minutes overlap so clock skew never drops an email
+                    cursor_iso = (now - timedelta(minutes=15)).isoformat(timespec="seconds")
+                    self.db.update_folder_sync_state(int(f["id"]), cursor_iso)
+                except Exception as exc:
+                    errors.append(f"{f.get('folder_path')}: {exc}")
+
+            # Tier 2a: Non-AI Detail Hydration (default 90 days)
+            hydration_cutoff = (now - timedelta(days=max(1, int(settings.detail_hydration_days)))).isoformat(
+                timespec="seconds"
+            )
+            to_hydrate = self.db.list_emails_needing_hydration(hydration_cutoff, limit=60)
+            for em in to_hydrate:
+                acc = accounts.get(int(em["account_id"]))
+                conn = self.get_connector_for_account(acc)
+                if conn is None:
+                    continue
+                if getattr(conn, "oom_guarded", False):
+                    break
+                detail = conn.fetch_full_detail(em, is_background=True)
+                if detail.body_status == "oom_guarded":
+                    self.db.mark_email_body_status(int(em["id"]), "oom_guarded")
+                    if getattr(conn, "oom_guarded", False):
+                        break
+                    continue
+                self._persist_hydrated_detail(int(em["id"]), detail, settings)
+                details_hydrated += 1
+
+            # Tier 2b: Attachment Text + AI / Offline Analysis (default 7 days)
+            ai_cutoff = (now - timedelta(days=max(1, int(settings.ai_scan_days)))).isoformat(timespec="seconds")
+            to_analyze = self.db.list_emails_needing_analysis(ai_cutoff, limit=30)
+            model_before = settings.ai_model
+            for em in to_analyze:
+                self._analyze_email_row(int(em["id"]), settings, accounts, now)
+                analyzed_count += 1
+            if settings.ai_model != model_before:
+                save_settings(self.data_dir, settings)
+
+            # Step 4: Bidirectional SLA & Follow-up Tracker
+            sla_stats = recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+
+            self.last_sync_at = now.isoformat(timespec="seconds")
+            self.last_sync_error = "; ".join(errors)
+            report = {
+                "ok": True,
+                "synced_at": self.last_sync_at,
+                "headers_synced": headers_synced,
+                "details_hydrated": details_hydrated,
+                "analyzed_count": analyzed_count,
+                "oom_guarded": self.oom_guarded,
+                "sla": sla_stats,
+                "errors": errors,
+            }
+            self.last_report = report
+            self._emit("sync_completed", report)
+            return report
+        finally:
+            self.is_syncing = False
+            self._sync_lock.release()
+
+    def _persist_hydrated_detail(self, email_id: int, detail: RawMailDetail, settings: AppSettings) -> None:
+        ident = classify_participants_and_resolve_customer(
+            db=self.db,
+            sender_email=detail.header.sender_email,
+            sender_name=detail.header.sender_name,
+            to_list=detail.header.to_recipients,
+            cc_list=detail.header.cc_recipients,
+            subject=detail.header.subject,
+            my_emails=settings.my_emails,
+            internal_domains=settings.internal_domains,
+        )
+        tkey = normalize_thread_key(detail.header.conversation_topic or detail.header.subject, ident.customer_id)
+        self.db.save_email_detail(
+            email_id=email_id,
+            detail=detail,
+            customer_id=ident.customer_id,
+            direction=ident.direction,
+            is_direct_to_me=ident.is_direct_to_me,
+            thread_key=tkey,
+        )
+
+    def _extract_attachments_text_for_email(
+        self,
+        email_full: dict[str, Any],
+        conn: MailConnector | None,
+    ) -> str:
+        temp_dir = self.data_dir / "temp_extract"
+        collected: list[str] = []
+        raw_meta = json.loads(email_full.get("raw_meta_json") or "{}")
+        source_path = raw_meta.get("source_path", "")
+
+        for att in email_full.get("attachments") or []:
+            if att.get("is_inline_noise"):
+                continue
+            ext = str(att.get("ext") or Path(att.get("filename", "")).suffix).lower()
+            if ext not in SUPPORTED_DOC_EXTS:
+                continue
+            if att.get("extracted_text"):
+                collected.append(f"[{att['filename']}]\n{att['extracted_text']}")
+                continue
+
+            cache_key = f"{email_full['message_uid']}:{att['att_index']}:{att['filename']}:{att.get('size_bytes', 0)}"
+            cached = self.db.get_cached_attachment_text(cache_key)
+            if cached is not None:
+                self.db.update_attachment_extracted_text(int(email_full["id"]), int(att["att_index"]), cached)
+                if cached:
+                    collected.append(f"[{att['filename']}]\n{cached}")
+                continue
+
+            att_idx = int(att["att_index"])
+            fname = str(att["filename"])
+
+            def _loader(dest: Path) -> None:
+                if source_path and Path(source_path).is_file():
+                    sp = Path(source_path)
+                    if sp.suffix.lower() == ".eml":
+                        save_attachment_from_eml(sp, att_idx, dest)
+                    elif sp.suffix.lower() == ".msg":
+                        save_attachment_from_msg(sp, att_idx, dest)
+                elif conn is not None:
+                    conn.save_attachment_to(email_full, att_idx, dest)
+
+            txt = extract_with_temp_cleanup(temp_dir=temp_dir, filename=fname, loader_fn=_loader, max_chars=8000)
+            self.db.set_cached_attachment_text(cache_key, txt)
+            self.db.update_attachment_extracted_text(int(email_full["id"]), att_idx, txt)
+            if txt:
+                collected.append(f"[{fname}]\n{txt}")
+
+        return "\n\n".join(collected)
+
+    def _analyze_email_row(
+        self,
+        email_id: int,
+        settings: AppSettings,
+        accounts: dict[int, dict[str, Any]],
+        now_dt: datetime,
+    ) -> dict[str, Any] | None:
+        em = self.db.get_email(email_id)
+        if not em:
+            return None
+        acc = accounts.get(int(em["account_id"]))
+        conn = self.get_connector_for_account(acc)
+
+        if em["body_status"] == "preview_only" and conn is not None and not getattr(conn, "oom_guarded", False):
+            detail = conn.fetch_full_detail(em, is_background=True)
+            if detail.body_status == "hydrated":
+                self._persist_hydrated_detail(email_id, detail, settings)
+                em = self.db.get_email(email_id) or em
+
+        att_texts = self._extract_attachments_text_for_email(em, conn)
+        result = analyze_email(
+            settings,
+            {
+                "subject": em.get("subject", ""),
+                "sender_name": em.get("sender_name", ""),
+                "sender_email": em.get("sender_email", ""),
+                "direction": em.get("direction", "inbound"),
+                "received_at": em.get("received_at", ""),
+                "body_text": em.get("body_text") or em.get("preview_text") or "",
+                "attachment_texts": att_texts,
+            },
+        )
+        self.db.save_email_analysis(
+            email_id=email_id,
+            ai_status="analyzed",
+            summary=result.summary,
+            category=result.category,
+            priority=result.priority,
+            extracted_refs=result.extracted_po_or_refs,
+            suggested_reply=result.suggested_reply,
+            needs_user_reply=result.needs_user_reply,
+            expects_their_reply=result.expects_their_reply,
+        )
+
+        for tspec in result.tasks:
+            due_iso = tspec.due_at_iso
+            remind_iso = due_iso
+            if due_iso:
+                try:
+                    due_parsed = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
+                    rem_dt = due_parsed - timedelta(minutes=max(0, int(tspec.remind_before_minutes)))
+                    remind_iso = rem_dt.isoformat(timespec="seconds")
+                except Exception:
+                    remind_iso = due_iso
+            else:
+                remind_iso = (now_dt + timedelta(hours=2)).isoformat(timespec="seconds")
+
+            self.db.upsert_auto_task(
+                email_id=email_id,
+                customer_id=em.get("customer_id"),
+                title=tspec.title,
+                task_type=tspec.task_type,
+                priority=tspec.priority,
+                due_at=due_iso,
+                remind_at=remind_iso,
+                description=tspec.evidence,
+                source=result.source,
+            )
+
+        return self.db.get_email(email_id)
+
+    def hydrate_email_on_demand(self, email_id: int) -> dict[str, Any] | None:
+        em = self.db.get_email(email_id)
+        if not em:
+            return None
+        if em["body_status"] == "hydrated":
+            return em
+        acc = self.db.get_account(int(em["account_id"]))
+        conn = self.get_connector_for_account(acc)
+        if conn is None:
+            return em
+        detail = conn.fetch_full_detail(em, is_background=False)
+        if detail.body_status == "hydrated":
+            settings = load_settings(self.data_dir)
+            self._persist_hydrated_detail(email_id, detail, settings)
+        else:
+            self.db.mark_email_body_status(email_id, detail.body_status)
+        return self.db.get_email(email_id)
+
+    def batch_analyze_emails(self, email_ids: list[int]) -> dict[str, Any]:
+        settings = load_settings(self.data_dir)
+        accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=False)}
+        now = datetime.now(timezone.utc).astimezone()
+        analyzed = 0
+        for eid in email_ids:
+            if self._analyze_email_row(int(eid), settings, accounts, now):
+                analyzed += 1
+        recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+        self._emit("counts_updated", self.db.get_dashboard_counts())
+        return {"ok": True, "analyzed_count": analyzed}
+
+    def import_uploaded_files(self, files: list[tuple[str, bytes]]) -> dict[str, Any]:
+        settings = load_settings(self.data_dir)
+        store_dir = self.data_dir / "imported_mails"
+        store_dir.mkdir(parents=True, exist_ok=True)
+
+        accounts = self.db.list_accounts(only_enabled=False)
+        file_acc = next((a for a in accounts if a["connector_type"] == "file_import"), None)
+        acc_id = (
+            int(file_acc["id"])
+            if file_acc
+            else self.db.upsert_account("File Mail Nhập Cục Bộ", "file_import", "", {}, "")
+        )
+
+        imported_ids: list[int] = []
+        now = datetime.now(timezone.utc).astimezone()
+
+        for orig_name, raw_bytes in files:
+            if not raw_bytes:
+                continue
+            ext = Path(orig_name or "mail.eml").suffix.lower()
+            if ext not in {".eml", ".msg"}:
+                continue
+            sha = hashlib.sha1(raw_bytes).hexdigest()
+            stored_path = store_dir / f"{sha}{ext}"
+            stored_path.write_bytes(raw_bytes)
+
+            if ext == ".eml":
+                detail = parse_eml_bytes(raw_bytes, message_uid=f"file:{sha}", source_path=str(stored_path))
+            else:
+                detail = parse_msg_file(stored_path, message_uid=f"file:{sha}")
+
+            ident = classify_participants_and_resolve_customer(
+                db=self.db,
+                sender_email=detail.header.sender_email,
+                sender_name=detail.header.sender_name,
+                to_list=detail.header.to_recipients,
+                cc_list=detail.header.cc_recipients,
+                subject=detail.header.subject,
+                my_emails=settings.my_emails,
+                internal_domains=settings.internal_domains,
+            )
+            tkey = normalize_thread_key(detail.header.subject, ident.customer_id)
+            eid = self.db.upsert_email_header(
+                account_id=acc_id,
+                header=detail.header,
+                customer_id=ident.customer_id,
+                direction=ident.direction,
+                is_direct_to_me=ident.is_direct_to_me,
+                thread_key=tkey,
+            )
+            self.db.save_email_detail(
+                email_id=eid,
+                detail=detail,
+                customer_id=ident.customer_id,
+                direction=ident.direction,
+                is_direct_to_me=ident.is_direct_to_me,
+                thread_key=tkey,
+            )
+            self._analyze_email_row(eid, settings, {acc_id: self.db.get_account(acc_id) or {}}, now)
+            imported_ids.append(eid)
+
+        recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+        self._emit("counts_updated", self.db.get_dashboard_counts())
+        return {"ok": True, "imported_count": len(imported_ids), "email_ids": imported_ids}
+
+    def manual_download_attachments(
+        self,
+        attachment_ids: list[int],
+        target_dir: Path,
+        organize_by_customer: bool = True,
+        hide_noise: bool = False,
+    ) -> BatchExportReport:
+        rows = self.db.get_attachments_by_ids(attachment_ids)
+        saved: list[str] = []
+        skipped: list[str] = []
+        errors: list[str] = []
+        accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=False)}
+
+        for r in rows:
+            if hide_noise and r.get("is_inline_noise"):
+                skipped.append(str(r["filename"]))
+                continue
+            sub_dir = target_dir
+            if organize_by_customer:
+                cust_folder = sanitize_windows_filename(str(r.get("customer_name") or "Chung"), fallback="Chung")
+                sub_dir = target_dir / cust_folder
+
+            dest_path = resolve_collision_safe_path(sub_dir, str(r["filename"]))
+            raw_meta = json.loads(r.get("raw_meta_json") or "{}")
+            source_path = raw_meta.get("source_path", "")
+
+            try:
+                if source_path and Path(source_path).is_file():
+                    sp = Path(source_path)
+                    if sp.suffix.lower() == ".eml":
+                        save_attachment_from_eml(sp, int(r["att_index"]), dest_path)
+                    elif sp.suffix.lower() == ".msg":
+                        save_attachment_from_msg(sp, int(r["att_index"]), dest_path)
+                else:
+                    conn = self.get_connector_for_account(accounts.get(int(r["account_id"])))
+                    if conn is None:
+                        raise RuntimeError("Không tìm thấy kết nối gốc để tải file đính kèm.")
+                    conn.save_attachment_to(r, int(r["att_index"]), dest_path)
+                saved.append(str(dest_path))
+            except Exception as exc:
+                errors.append(f"{r.get('filename')}: {exc}")
+
+        return BatchExportReport(
+            ok=len(errors) == 0 or len(saved) > 0,
+            saved_files=saved,
+            skipped_items=skipped,
+            errors=errors,
+            target_dir=str(target_dir),
+        )
+
+    def manual_export_emails(
+        self,
+        email_ids: list[int],
+        fmt: str,
+        target_dir: Path,
+        organize_by_customer: bool = False,
+    ) -> BatchExportReport:
+        fmt_low = fmt.strip().lower().lstrip(".")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        email_rows = [e for eid in email_ids if (e := self.db.get_email(int(eid))) is not None]
+        if not email_rows:
+            return BatchExportReport(ok=False, errors=["Chưa chọn email nào để xuất."], target_dir=str(target_dir))
+
+        if fmt_low == "xlsx":
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_xlsx = resolve_collision_safe_path(target_dir, f"Bao_Cao_Email_Cong_Viec_{stamp}.xlsx")
+            tasks = self.db.list_tasks(status_filter="all", limit=500)
+            batch_export_emails_to_xlsx(email_rows, out_xlsx, task_rows=tasks)
+            return BatchExportReport(ok=True, saved_files=[str(out_xlsx)], target_dir=str(target_dir))
+
+        accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=False)}
+        saved: list[str] = []
+        errors: list[str] = []
+        env_info = detect_outlook_environment()
+
+        for em in email_rows:
+            if em["body_status"] == "preview_only":
+                em = self.hydrate_email_on_demand(int(em["id"])) or em
+
+            sub_dir = target_dir
+            if organize_by_customer:
+                cust_folder = sanitize_windows_filename(str(em.get("customer_name") or "Chung"), fallback="Chung")
+                sub_dir = target_dir / cust_folder
+
+            rec_prefix = str(em.get("received_at") or "")[:10].replace(":", "-")
+            subj_part = sanitize_windows_filename(str(em.get("subject") or "Email")[:75], fallback="Email")
+            fname = f"{rec_prefix}_{subj_part}.{fmt_low}" if rec_prefix else f"{subj_part}.{fmt_low}"
+            dest_path = resolve_collision_safe_path(sub_dir, fname)
+
+            raw_meta = json.loads(em.get("raw_meta_json") or "{}")
+            source_path = raw_meta.get("source_path", "")
+
+            try:
+                conn = self.get_connector_for_account(accounts.get(int(em["account_id"])))
+                if fmt_low == "html":
+                    dest_path.write_text(build_html_export_from_record(em), encoding="utf-8")
+                elif fmt_low == "msg":
+                    if conn is not None and em.get("connector_type") == "classic_com":
+                        conn.export_message_to(em, "msg", dest_path)
+                    elif source_path and Path(source_path).suffix.lower() == ".msg":
+                        dest_path.write_bytes(Path(source_path).read_bytes())
+                    elif not env_info.get("classic_outlook_installed"):
+                        raise ValueError("Máy không có Outlook Classic để xuất .msg — vui lòng chọn chuẩn .eml.")
+                    else:
+                        raise ValueError("Email này không thuộc kho Outlook Classic COM — vui lòng xuất định dạng .eml.")
+                else:  # eml
+                    if source_path and Path(source_path).suffix.lower() == ".eml" and Path(source_path).is_file():
+                        dest_path.write_bytes(Path(source_path).read_bytes())
+                    elif conn is not None:
+                        conn.export_message_to(em, "eml", dest_path)
+                    else:
+                        dest_path.write_bytes(build_eml_bytes_from_record(em))
+                saved.append(str(dest_path))
+            except Exception as exc:
+                errors.append(f"{em.get('subject', 'Email')[:40]}: {exc}")
+
+        return BatchExportReport(
+            ok=len(saved) > 0,
+            saved_files=saved,
+            errors=errors,
+            target_dir=str(target_dir),
+        )
