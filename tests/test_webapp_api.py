@@ -104,3 +104,43 @@ def test_webapp_onboarding_eml_import_manual_batch_download_and_export(tmp_path:
     brief = client.get("/api/briefing").json()
     assert brief["ok"] is True
     assert brief["counts"]["total_emails"] == 2
+
+
+def test_modern_web_ui_assets_dialogs_sandbox_and_tray_icon(tmp_path: Path) -> None:
+    from outlook_assistant.desktop_shell import build_tray_icon_image
+
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    html_txt = index_resp.text
+    assert 'id="onboardingDialog"' in html_txt
+    assert 'id="settingsDialog"' in html_txt
+    assert 'id="briefingDialog"' in html_txt
+    assert 'id="downloadDialog"' in html_txt
+    assert 'closedby="any"' in html_txt
+    assert 'role="dialog"' not in html_txt
+    assert 'aria-modal="true"' not in html_txt
+    assert 'id="emailBodyFrame"' in html_txt
+    assert 'sandbox=""' in html_txt
+    assert "<svg" in html_txt
+
+    popup_resp = client.get("/popup")
+    assert popup_resp.status_code == 200
+    assert "reminderList" in popup_resp.text
+
+    css_resp = client.get("/static/styles.css")
+    assert css_resp.status_code == 200
+    assert "dialog:modal" in css_resp.text
+    assert "overscroll-behavior: contain" in css_resp.text
+    assert "--color-primary" in css_resp.text
+
+    js_resp = client.get("/static/app.js")
+    assert js_resp.status_code == 200
+    assert "HTMLDialogElement.prototype" in js_resp.text
+    assert "/api/events" in js_resp.text
+
+    icon_img = build_tray_icon_image()
+    assert icon_img.size == (64, 64)
+

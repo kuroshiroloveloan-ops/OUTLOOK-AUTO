@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Nhắc Việc Outlook</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <style>
+    body { overflow-y: auto; background: #0f172a; color: #f8fafc; padding: 10px; }
+    .popup-header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #334155; margin-bottom: 10px; }
+    .popup-title { font-weight: 700; font-size: 13.5px; color: #2dd4bf; display: flex; align-items: center; gap: 6px; }
+    .rem-card { background: #1e293b; border: 1px solid #334155; border-left: 4px solid #ea580c; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+    .rem-card.urgent { border-left-color: #ef4444; }
+    .rem-title { font-weight: 700; font-size: 13.5px; margin-bottom: 4px; color: #ffffff; }
+    .rem-meta { font-size: 11.5px; color: #94a3b8; margin-bottom: 8px; }
+    .rem-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+    .rem-btn { height: 26px; padding: 0 8px; border-radius: 5px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+    .rem-btn:hover { background: #334155; }
+    .rem-btn-done { background: #0f766e; border-color: #14b8a6; color: #ffffff; }
+  </style>
+</head>
+<body>
+  <div class="popup-header">
+    <div class="popup-title">
+      <svg class="icon" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      <span>NHẮC VIỆC & LỊCH HẸN ĐẾN HẠN</span>
+    </div>
+    <span id="remCountBadge" style="font-size:11.5px;color:#94a3b8;"></span>
+  </div>
+  <div id="reminderList"></div>
+
+  <script>
+    async function loadActiveReminders() {
+      const res = await fetch('/api/reminders/active');
+      const data = await res.json();
+      renderReminders(data.items || []);
+    }
+
+    function renderReminders(items) {
+      const list = document.getElementById('reminderList');
+      const badge = document.getElementById('remCountBadge');
+      badge.textContent = items.length ? `${items.length} việc cần chú ý` : '';
+      list.replaceChildren();
+
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'text-align:center;padding:28px 10px;color:#94a3b8;font-size:12.5px;';
+        empty.textContent = 'Tuyệt vời! Bạn đã xử lý hết các nhắc hẹn hiện tại.';
+        list.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const card = document.createElement('div');
+        card.className = 'rem-card' + (item.priority === 'urgent' ? ' urgent' : '');
+
+        const title = document.createElement('div');
+        title.className = 'rem-title';
+        title.textContent = item.title || 'Nhắc việc';
+
+        const meta = document.createElement('div');
+        meta.className = 'rem-meta';
+        const parts = [];
+        if (item.customer_name) parts.push(`Khách: ${item.customer_name}`);
+        if (item.due_at) parts.push(`Hạn: ${item.due_at.replace('T', ' ').slice(0, 16)}`);
+        if (item.email_subject) parts.push(`Mail: ${item.email_subject}`);
+        meta.textContent = parts.join(' • ');
+
+        const actions = document.createElement('div');
+        actions.className = 'rem-actions';
+
+        const mkBtn = (label, cls, onClick) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'rem-btn ' + cls;
+          b.textContent = label;
+          b.addEventListener('click', onClick);
+          return b;
+        };
+
+        if (item.id) {
+          actions.appendChild(mkBtn('✓ Đã xong', 'rem-btn-done', async () => {
+            await fetch(`/api/tasks/${item.id}/complete`, { method: 'POST' });
+            loadActiveReminders();
+          }));
+          actions.appendChild(mkBtn('Hoãn 15p', '', async () => {
+            await fetch(`/api/tasks/${item.id}/snooze`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ preset: '15m' })
+            });
+            loadActiveReminders();
+          }));
+          actions.appendChild(mkBtn('Hoãn 1h', '', async () => {
+            await fetch(`/api/tasks/${item.id}/snooze`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ preset: '1h' })
+            });
+            loadActiveReminders();
+          }));
+          actions.appendChild(mkBtn('Mai 08:30', '', async () => {
+            await fetch(`/api/tasks/${item.id}/snooze`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ preset: 'tomorrow_morning' })
+            });
+            loadActiveReminders();
+          }));
+        }
+
+        if (item.email_id) {
+          actions.appendChild(mkBtn('Xem Mail', '', async () => {
+            await fetch('/api/desktop/focus-email', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email_id: item.email_id })
+            });
+          }));
+        }
+
+        card.append(title, meta, actions);
+        list.appendChild(card);
+      }
+    }
+
+    const evt = new EventSource('/api/events');
+    evt.addEventListener('reminder_due', (e) => {
+      try { renderReminders(JSON.parse(e.data).items || []); } catch (_) { loadActiveReminders(); }
+    });
+    evt.addEventListener('reminder_updated', (e) => {
+      try { renderReminders(JSON.parse(e.data).items || []); } catch (_) { loadActiveReminders(); }
+    });
+    loadActiveReminders();
+  </script>
+</body>
+</html>

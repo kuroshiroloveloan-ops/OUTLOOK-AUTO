@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Outlook Work Assistant — Trợ Lý Mail & Nhắc Việc</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+        </div>
+        <div>
+          <div class="brand-title">Trợ Lý Outlook AI</div>
+          <div class="status-pill" id="connectionStatusPill">
+            <span class="status-dot"></span>
+            <span id="connectionStatusText">Đang khởi tạo...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="search-box">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="search" id="globalSearchInput" placeholder="Tìm nhanh mail, khách hàng, mã PO, tên file hoặc chữ trong PDF/Excel... (Ctrl+K)" aria-label="Tìm kiếm toàn văn">
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-primary" id="btnSyncNow" title="Đồng bộ & phân tích mail mới ngay">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Quét ngay</span>
+        </button>
+
+        <label class="btn clickable" title="Nhập trực tiếp file .eml hoặc .msg từ máy">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>Nhập .EML/.MSG</span>
+          <input type="file" id="fileImportInput" accept=".eml,.msg" multiple class="hidden">
+        </label>
+
+        <button type="button" class="btn" id="btnNewTask" title="Tạo nhắc hẹn / công việc mới">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Tạo nhắc hẹn</span>
+        </button>
+
+        <button type="button" class="btn" id="btnDailyBriefing" title="Xem tổng hợp công việc hôm nay">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>Tổng hợp ngày</span>
+        </button>
+
+        <button type="button" class="btn btn-icon" id="btnThemeToggle" aria-label="Đổi giao diện Sáng / Tối" title="Đổi giao diện Sáng / Tối">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
+        <button type="button" class="btn btn-icon" id="btnOpenSettings" aria-label="Mở cài đặt & hộp thư" title="Cài đặt AI, Giờ làm việc & Đổi hộp thư">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- OOM Guard Warning Banner (shown only if triggered) -->
+    <div id="oomGuardBanner" class="alert-banner hidden">
+      <div>
+        <strong>Lưu ý bảo mật Outlook Classic:</strong> Phần mềm diệt virus trên máy đang báo cũ chữ ký nên Outlook hỏi quyền đọc chi tiết thân mail. Hệ thống vẫn lập chỉ mục tiêu đề & tóm tắt nhanh bình thường; để đọc sâu thân mail tự động không bị hỏi, hãy vào <em>Outlook → File → Options → Trust Center → Trust Center Settings → Programmatic Access</em> hoặc dùng Kết nối IMAP trực tiếp.
+      </div>
+      <button type="button" class="btn btn-sm" id="btnDismissOomBanner">Đã hiểu</button>
+    </div>
+
+    <!-- Main 3-Column Workspace -->
+    <main class="workspace">
+      <!-- Column 1: Smart Filters & Customer CRM -->
+      <aside class="sidebar" aria-label="Danh mục lọc và Khách hàng">
+        <div class="sidebar-section">
+          <div class="sidebar-heading"><span>Chống Sót Việc</span></div>
+          <div class="nav-list" id="smartNavList">
+            <button type="button" class="nav-item active" data-view="all">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                <span>Tất cả Email</span>
+              </span>
+              <span class="badge" id="cntAll">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="tasks_board">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                <span>Bảng Việc & Nhắc Hẹn</span>
+              </span>
+              <span class="badge badge-primary" id="cntTasks">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="unreplied">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                <span>Chưa trả lời khách</span>
+              </span>
+              <span class="badge badge-danger" id="cntUnreplied">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="waiting_reply">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>Chờ khách phản hồi</span>
+              </span>
+              <span class="badge badge-accent" id="cntWaiting">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="appointments">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                <span>Lịch hẹn & Họp</span>
+              </span>
+              <span class="badge" id="cntAppointments">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="attachments_gallery">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span>Kho File Đính Kèm</span>
+              </span>
+              <span class="badge" id="cntAttachments">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="internal">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                <span>Nội bộ công ty</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-section" style="padding-bottom: 4px;">
+          <div class="sidebar-heading">
+            <span>Khách Hàng (<span id="cntCustomers">0</span>)</span>
+            <button type="button" class="btn btn-sm" id="btnManageCustomer" style="height:22px;padding:0 6px;font-size:11px;">+ Quy tắc / Gộp</button>
+          </div>
+        </div>
+        <div class="customer-filter-wrap">
+          <input type="search" id="customerFilterInput" placeholder="Lọc nhanh tên khách hàng..." aria-label="Lọc tên khách hàng">
+        </div>
+        <div class="customer-list" id="customerList"></div>
+      </aside>
+
+      <!-- Column 2: Dynamic List (Emails / Tasks / Attachments Gallery) -->
+      <section class="center-pane" aria-label="Danh sách chính">
+        <div class="pane-header">
+          <div class="pane-title-row">
+            <h2 class="pane-title" id="centerPaneTitle">Tất cả Email</h2>
+            <label class="clickable" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--color-muted);">
+              <input type="checkbox" id="chkSelectAll">
+              <span>Chọn hết</span>
+            </label>
+          </div>
+
+          <div class="filter-bar" id="emailFilterBar">
+            <input type="date" id="filterDateFrom" title="Từ ngày" aria-label="Từ ngày">
+            <span style="color:var(--color-muted);font-size:12px;">→</span>
+            <input type="date" id="filterDateTo" title="Đến ngày" aria-label="Đến ngày">
+            <button type="button" class="btn btn-sm" id="btnClearDates">Xóa lọc ngày</button>
+          </div>
+
+          <div class="filter-bar hidden" id="attachmentFilterBar">
+            <select id="attTypeSelect" aria-label="Lọc loại file">
+              <option value="">Mọi loại file</option>
+              <option value="excel">Excel / CSV</option>
+              <option value="pdf">PDF</option>
+              <option value="word">Word</option>
+              <option value="image">Hình ảnh</option>
+              <option value="archive">ZIP / RAR</option>
+            </select>
+            <label class="clickable" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">
+              <input type="checkbox" id="chkHideNoise" checked>
+              <span>Ẩn logo chữ ký nhỏ</span>
+            </label>
+            <button type="button" class="btn btn-sm btn-primary" id="btnDownloadSelectedGalleryAtts">Tải file đã chọn</button>
+          </div>
+        </div>
+
+        <!-- Floating Manual Batch Action Bar -->
+        <div class="batch-bar hidden" id="batchActionBar">
+          <span id="batchCountLabel">Đã chọn 0 mail</span>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btnBatchDownloadFiles" title="Chọn thư mục và tải toàn bộ file đính kèm của các mail đã tích">Tải File</button>
+            <button type="button" class="btn" id="btnBatchExportMails" title="Xuất lưu các mail đã tích ra .EML, .MSG, .HTML hoặc bảng Excel">Tải Mail / Excel</button>
+            <button type="button" class="btn" id="btnBatchAnalyzeAi" title="Phân tích AI sâu cho các mail đã tích">Quét AI</button>
+          </div>
+        </div>
+
+        <div class="list-scroll" id="centerListContainer"></div>
+      </section>
+
+      <!-- Column 3: Inspector, Tasks, Attachments & Smart Reply -->
+      <section class="detail-pane" id="detailPane" aria-label="Chi tiết email và tiện ích">
+        <div class="empty-state" id="detailEmptyState">
+          <svg class="icon" style="width:42px;height:42px;color:var(--color-primary);" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+          <div style="font-weight:700;font-size:15px;color:var(--color-fg);">Chọn một email để xem phân tích công việc & tiện ích</div>
+          <div style="max-width:360px;font-size:13px;">Tích chọn một hoặc nhiều email ở cột giữa để bấm tải hàng loạt file đính kèm, xuất lưu email (.EML / .MSG / .HTML / Excel) hoặc quét AI sâu.</div>
+        </div>
+
+        <div id="detailContentWrap" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+          <!-- Header Card -->
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+              <div class="chip-row" id="detailBadges"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm" id="btnOpenOriginalOutlook">Mở trên Outlook</button>
+                <button type="button" class="btn btn-sm" id="btnExportSingleMail">Tải Mail này</button>
+                <button type="button" class="btn btn-sm" id="btnReanalyzeSingle">Phân tích lại</button>
+              </div>
+            </div>
+            <h1 class="detail-subject" id="detailSubject"></h1>
+            <div class="meta-grid" id="detailMetaGrid"></div>
+          </div>
+
+          <!-- AI Summary Card -->
+          <div class="ai-box" id="detailAiBox">
+            <div style="font-weight:700;font-size:12.5px;color:var(--color-primary);margin-bottom:4px;">TÓM TẮT & MÃ THAM CHIẾU</div>
+            <div id="detailAiSummary" style="font-size:13.5px;font-weight:500;"></div>
+            <div id="detailRefsRow" class="chip-row" style="margin-top:7px;"></div>
+          </div>
+
+          <!-- Manual File Download Card -->
+          <div class="card" id="detailAttachmentsCard">
+            <div class="card-header">
+              <h3 class="card-title">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span>File đính kèm (<span id="detailAttCount">0</span>)</span>
+              </h3>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button type="button" class="btn btn-sm" id="btnSelectAllDetailAtts">Chọn hết file</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btnDownloadDetailAtts">Tải file đã chọn</button>
+              </div>
+            </div>
+            <div class="att-grid" id="detailAttList"></div>
+          </div>
+
+          <!-- Tasks & Reminders Card -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2"/><path d="M5 3L2 6"/><path d="M22 6l-3-3"/></svg>
+                <span>Việc cần làm & Nhắc hẹn của mail này</span>
+              </h3>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm" data-quick-remind="30">+ Nhắc sau 30p</button>
+                <button type="button" class="btn btn-sm" data-quick-remind="120">+ Sau 2 giờ</button>
+                <button type="button" class="btn btn-sm" id="btnAddCustomEmailTask">+ Đặt lịch hẹn</button>
+              </div>
+            </div>
+            <div id="detailTasksList"></div>
+          </div>
+
+          <!-- Smart Reply Draft & Templates Card -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">
+                <svg class="icon" viewBox="0 0 24 24"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+                <span>Soạn nháp trả lời nhanh (Mở kiểm tra trên Outlook trước khi gửi)</span>
+              </h3>
+              <select id="templateSelect" style="height:28px;max-width:240px;border-radius:6px;border:1px solid var(--color-border);padding:0 8px;" aria-label="Chọn mẫu câu trả lời">
+                <option value="">-- Chèn mẫu câu nhanh --</option>
+              </select>
+            </div>
+            <textarea id="replyDraftInput" class="draft-textarea" placeholder="Nội dung nháp trả lời gợi ý..."></textarea>
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" id="btnOpenReplyOutlook">Mở Reply trên Outlook (Điền sẵn nháp)</button>
+              <button type="button" class="btn btn-sm" id="btnOpenReplyAllOutlook">Mở Reply All</button>
+              <button type="button" class="btn btn-sm" id="btnCopyDraft">Copy nháp</button>
+            </div>
+          </div>
+
+          <!-- Sandboxed Original Email Body Card -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Nội dung Email gốc</h3>
+            </div>
+            <iframe id="emailBodyFrame" class="email-iframe" sandbox="" title="Nội dung email đã làm sạch an toàn"></iframe>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 1. Onboarding / Mailbox Setup Wizard Dialog -->
+  <dialog id="onboardingDialog" closedby="any" aria-labelledby="onboardingTitle">
+    <div class="dialog-header">
+      <h1 id="onboardingTitle">Thiết Lập Nguồn Hộp Thư Outlook & AI Đa Người Dùng</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="onboardingDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div id="envDetectSummary" class="ai-box" style="margin-bottom:14px;font-size:13px;"></div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label>Bước 1: Chọn phương thức kết nối phù hợp với phiên bản Outlook trên máy bạn</label>
+          <div class="connector-cards" id="connectorTypeCards">
+            <div class="connector-option active" data-ctype="classic_com" tabindex="0">
+              <div style="font-weight:700;margin-bottom:3px;">Outlook Classic trên máy (Khuyên dùng)</div>
+              <div class="helper-text">Tự động đọc Outlook 2013 / 2016 / 2019 / 2021 / 365 (32 & 64-bit) và file .PST không cần mật khẩu.</div>
+            </div>
+            <div class="connector-option" data-ctype="imap_direct" tabindex="0">
+              <div style="font-weight:700;margin-bottom:3px;">Kết nối Hộp thư Trực tiếp (New Outlook / IMAP)</div>
+              <div class="helper-text">Dành cho máy dùng bản New Outlook (Windows 11), Mail tên miền công ty, hoặc Gmail App Password.</div>
+            </div>
+            <div class="connector-option" data-ctype="graph_oauth" tabindex="0">
+              <div style="font-weight:700;margin-bottom:3px;">Microsoft 365 Cloud (OAuth2)</div>
+              <div class="helper-text">Dành cho tài khoản M365 / Outlook.com trên máy không cài Outlook Classic (dùng Entra Public Client ID).</div>
+            </div>
+            <div class="connector-option" data-ctype="file_import" tabindex="0">
+              <div style="font-weight:700;margin-bottom:3px;">Chỉ đọc File .EML / .MSG rời</div>
+              <div class="helper-text">Nhập thủ công các file mail xuất ra từ ổ cứng mà không cần kết nối tài khoản trực tuyến.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- IMAP Fields -->
+        <div id="imapConfigFields" class="form-grid hidden">
+          <div class="form-row">
+            <div class="field">
+              <label for="onbImapPreset">Cấu hình nhanh máy chủ</label>
+              <select id="onbImapPreset">
+                <option value="custom">Mail Tên Miền Công Ty (IMAP SSL 993)</option>
+                <option value="gmail">Gmail (imap.gmail.com:993 - Dùng App Password)</option>
+                <option value="zoho">Zoho Mail (imap.zoho.com:993)</option>
+                <option value="yahoo">Yahoo Mail (imap.mail.yahoo.com:993)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="onbImapHost">Máy chủ IMAP (Host : Port)</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="onbImapHost" placeholder="mail.tencongty.com" style="flex:1;">
+                <input type="number" id="onbImapPort" value="993" style="width:82px;">
+              </div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="onbImapEmail">Địa chỉ Email đăng nhập</label>
+              <input type="text" id="onbImapEmail" placeholder="tenban@tencongty.com">
+            </div>
+            <div class="field">
+              <label for="onbImapPass">Mật khẩu / App Password (Mã hóa DPAPI trên máy)</label>
+              <input type="password" id="onbImapPass" placeholder="••••••••••••">
+            </div>
+          </div>
+        </div>
+
+        <!-- Graph OAuth Fields -->
+        <div id="graphConfigFields" class="form-grid hidden">
+          <div class="form-row">
+            <div class="field">
+              <label for="onbGraphClientId">Entra Application (Public Client) ID</label>
+              <input type="text" id="onbGraphClientId" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+            </div>
+            <div class="field">
+              <label for="onbGraphTenant">Tenant ID (mặc định: common)</label>
+              <input type="text" id="onbGraphTenant" value="common">
+            </div>
+          </div>
+          <div>
+            <button type="button" class="btn btn-sm btn-primary" id="btnStartGraphDeviceCode">Lấy mã đăng nhập Microsoft 365</button>
+            <div id="graphDeviceCodeStatus" class="helper-text" style="margin-top:6px;"></div>
+          </div>
+        </div>
+
+        <!-- Probe & Folder Discovery -->
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="btnProbeAndLoadFolders">Bước 2: Kiểm tra kết nối & Tải danh sách Thư mục Mail</button>
+          <span id="probeStatusMsg" style="font-size:12.5px;font-weight:600;"></span>
+        </div>
+
+        <div id="foldersStepWrap" class="form-grid hidden">
+          <div class="field">
+            <label>Tích chọn các Thư mục Mail muốn theo dõi (Hộp thư gốc giữ nguyên 100%, không bị xáo trộn)</label>
+            <div class="folder-checklist" id="onbFolderChecklist"></div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="onbMyEmails">Email của chính bạn (phân cách dấu phẩy)</label>
+              <input type="text" id="onbMyEmails" placeholder="ban@congty.com">
+              <span class="helper-text">Dùng để nhận diện mail bạn gửi đi và mail khách gửi trực tiếp cho bạn.</span>
+            </div>
+            <div class="field">
+              <label for="onbInternalDomains">Tên miền đồng nghiệp cùng công ty</label>
+              <input type="text" id="onbInternalDomains" placeholder="congty.com">
+              <span class="helper-text">Giúp không gộp đồng nghiệp thành khách hàng và nhận biết khi đồng nghiệp đã trả lời thay.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3: AI or Offline Mode -->
+        <div class="field" style="border-top:1px solid var(--color-border);padding-top:12px;">
+          <label>Bước 3: Chế độ Trí tuệ Phân tích Công việc & Nhắc hẹn</label>
+          <div class="form-row">
+            <div class="field">
+              <label for="onbAiProvider">Nguồn phân tích</label>
+              <select id="onbAiProvider">
+                <option value="gemini">Google Gemini API (Tự dò Model mạnh nhất + Đọc file PDF/Excel/Word)</option>
+                <option value="openai_compat">OpenAI-Compatible (OpenAI / Groq / OpenRouter / Ollama / FreeLLMAPI)</option>
+                <option value="offline">Phân tích Thông minh Offline (Không cần API Key - Chạy ngay 100%)</option>
+              </select>
+            </div>
+            <div class="field" id="onbAiKeyWrap">
+              <label for="onbAiKey">API Key (Để trống nếu dùng GEMINI_API_KEY có sẵn trên máy hoặc cổng Local)</label>
+              <input type="password" id="onbAiKey" placeholder="AIza... hoặc sk-...">
+            </div>
+          </div>
+          <div class="form-row hidden" id="onbOpenAiCompatRow">
+            <div class="field">
+              <label for="onbAiBaseUrl">Base URL</label>
+              <input type="text" id="onbAiBaseUrl" value="http://localhost:3001/v1">
+            </div>
+            <div class="field">
+              <label for="onbAiModel">Model</label>
+              <input type="text" id="onbAiModel" value="gemini-helium">
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="onboardingDialog">Để sau</button>
+      <button type="button" class="btn btn-primary" id="btnFinishOnboarding">Lưu thiết lập & Đồng bộ Mail ngay</button>
+    </div>
+  </dialog>
+
+  <!-- 2. Manual Download & Export Dialog -->
+  <dialog id="downloadDialog" closedby="any" aria-labelledby="downloadDialogTitle">
+    <div class="dialog-header">
+      <h1 id="downloadDialogTitle">Tải File Đính Kèm / Xuất Lưu Email Đã Chọn</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="downloadDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div id="downloadSummaryText" class="ai-box" style="font-weight:600;"></div>
+
+        <div class="field" id="exportFormatField">
+          <label for="exportFormatSelect">Định dạng xuất Email</label>
+          <select id="exportFormatSelect">
+            <option value="eml">Chuẩn .EML (Mở nguyên bản kèm file đính kèm trên cả New Outlook & Outlook Classic)</option>
+            <option value="msg">Chuẩn .MSG gốc Microsoft (Dành cho máy cài Outlook Classic)</option>
+            <option value="html">Trang .HTML sạch đẹp (Đọc nhanh trên trình duyệt / In PDF)</option>
+            <option value="xlsx">Bảng tổng hợp Excel .XLSX (Danh sách Mail + Công việc & Nhắc hẹn)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="downloadTargetDir">Thư mục lưu trên máy tính</label>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="downloadTargetDir" style="flex:1;" placeholder="Chọn thư mục đích...">
+            <button type="button" class="btn" id="btnBrowseDownloadFolder">Chọn thư mục...</button>
+          </div>
+        </div>
+
+        <label class="clickable" style="display:flex;align-items:center;gap:8px;">
+          <input type="checkbox" id="chkOrganizeByCustomer" checked>
+          <span>Tự động xếp gọn vào thư mục con theo <strong>Tên Khách Hàng</strong></span>
+        </label>
+
+        <label class="clickable" id="lblSkipNoiseDownload" style="display:flex;align-items:center;gap:8px;">
+          <input type="checkbox" id="chkSkipNoiseDownload" checked>
+          <span>Tự bỏ qua các ảnh logo chữ ký nhỏ (&lt; 15 KB)</span>
+        </label>
+
+        <div id="downloadResultBox" class="ai-box hidden"></div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn hidden" id="btnOpenSavedFolder">Mở thư mục vừa lưu</button>
+      <button type="button" class="btn" data-close-dialog="downloadDialog">Đóng</button>
+      <button type="button" class="btn btn-primary" id="btnConfirmDownload">Bắt đầu tải về</button>
+    </div>
+  </dialog>
+
+  <!-- 3. Create / Edit Task & Reminder Dialog -->
+  <dialog id="taskDialog" closedby="any" aria-labelledby="taskDialogTitle">
+    <div class="dialog-header">
+      <h1 id="taskDialogTitle">Tạo Nhắc Việc / Lịch Hẹn Mới</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="taskDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="taskTitleInput">Nội dung công việc / lịch hẹn</label>
+          <input type="text" id="taskTitleInput" placeholder="VD: Gửi báo giá & Packing List đơn PO-2026-88 cho khách" autofocus>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="taskTypeSelect">Phân loại</label>
+            <select id="taskTypeSelect">
+              <option value="todo">Công việc cần làm (To-do)</option>
+              <option value="appointment">Lịch hẹn / Họp / Cut-off (Appointment)</option>
+              <option value="followup">Nhắc hỏi lại khách (Follow-up)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="taskPrioritySelect">Mức độ ưu tiên</label>
+            <select id="taskPrioritySelect">
+              <option value="urgent">Khẩn cấp (Đỏ)</option>
+              <option value="high">Cao</option>
+              <option value="normal" selected>Bình thường</option>
+              <option value="low">Thấp</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="taskDueInput">Hạn chót / Thời điểm diễn ra</label>
+            <input type="datetime-local" id="taskDueInput">
+          </div>
+          <div class="field">
+            <label for="taskRemindInput">Thời điểm bật Popup & Chuông nhắc</label>
+            <input type="datetime-local" id="taskRemindInput">
+          </div>
+        </div>
+        <div class="field">
+          <label for="taskDescInput">Ghi chú chi tiết</label>
+          <textarea id="taskDescInput" rows="3" placeholder="Ghi chú thêm mã đơn, người liên hệ..."></textarea>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="taskDialog">Hủy</button>
+      <button type="button" class="btn btn-primary" id="btnSaveTask">Lưu nhắc việc</button>
+    </div>
+  </dialog>
+
+  <!-- 4. Customer Rules & Merge Dialog -->
+  <dialog id="customerDialog" closedby="any" aria-labelledby="customerDialogTitle">
+    <div class="dialog-header">
+      <h1 id="customerDialogTitle">Quản Lý Phân Nhóm & Gộp Hồ Sơ Khách Hàng</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="customerDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="card">
+          <h3 class="card-title" style="margin-bottom:8px;">Tạo khách hàng mới hoặc gắn quy tắc nhận diện tự động</h3>
+          <div class="form-row">
+            <div class="field">
+              <label for="custTargetSelect">Chọn Khách hàng</label>
+              <select id="custTargetSelect"></select>
+            </div>
+            <div class="field">
+              <label for="newCustNameInput">Hoặc tạo tên Khách hàng mới</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="newCustNameInput" placeholder="VD: PIONEER TPV" style="flex:1;">
+                <button type="button" class="btn btn-sm btn-primary" id="btnCreateCustomer">Tạo</button>
+              </div>
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <div class="field">
+              <label for="ruleTypeSelect">Loại quy tắc gom mail</label>
+              <select id="ruleTypeSelect">
+                <option value="domain">Theo tên miền (@abc.com)</option>
+                <option value="email">Theo địa chỉ email cụ thể</option>
+                <option value="subject_keyword">Theo từ khóa / mã khách trên Tiêu đề (gom cả mail Forwarder)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ruleValueInput">Giá trị khớp</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="ruleValueInput" placeholder="VD: dhl-pioneer hoặc buyer@gmail.com" style="flex:1;">
+                <button type="button" class="btn btn-sm btn-primary" id="btnAddCustRule">Thêm quy tắc</button>
+              </div>
+            </div>
+          </div>
+          <div id="custRulesList" style="margin-top:10px;font-size:12.5px;"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title" style="margin-bottom:8px;">Gộp 2 Khách hàng làm một</h3>
+          <div class="form-row">
+            <div class="field">
+              <label for="mergeSourceSelect">Chuyển toàn bộ mail & việc từ</label>
+              <select id="mergeSourceSelect"></select>
+            </div>
+            <div class="field">
+              <label for="mergeTargetSelect">Gộp vào Hồ sơ chính</label>
+              <select id="mergeTargetSelect"></select>
+            </div>
+          </div>
+          <div style="margin-top:10px;">
+            <button type="button" class="btn btn-sm btn-accent" id="btnExecuteMerge">Gộp Hồ sơ Khách hàng</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="customerDialog">Đóng</button>
+    </div>
+  </dialog>
+
+  <!-- 5. Daily Briefing Dialog -->
+  <dialog id="briefingDialog" closedby="any" aria-labelledby="briefingDialogTitle">
+    <div class="dialog-header">
+      <h1 id="briefingDialogTitle">Bản Tin Tổng Hợp Công Việc & Trạng Thái Phản Hồi</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="briefingDialog">Đóng</button>
+    </div>
+    <div class="dialog-body" id="briefingDialogBody"></div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" id="btnTestPopupFromBriefing">Thử Chuông & Cửa sổ Nhắc hẹn nổi</button>
+      <button type="button" class="btn btn-primary" data-close-dialog="briefingDialog">Đóng</button>
+    </div>
+  </dialog>
+
+  <!-- 6. Settings Dialog -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsDialogTitle">
+    <div class="dialog-header">
+      <h1 id="settingsDialogTitle">Cài Đặt AI, Giờ Làm Việc, Nhắc Hẹn & Hồ Sơ</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="settingsDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--color-primary-soft);padding:10px 12px;border-radius:8px;border:1px solid var(--color-primary-border);">
+          <div>
+            <div style="font-weight:700;">Nguồn kết nối Hộp thư & Thư mục theo dõi</div>
+            <div class="helper-text">Đổi phiên bản Outlook, chọn thêm kho .PST Archive hoặc thêm hộp thư IMAP.</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btnReopenOnboarding">Thiết lập Hộp thư</button>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="setAiProvider">Nhà cung cấp AI phân tích mail</label>
+            <select id="setAiProvider">
+              <option value="gemini">Google Gemini API</option>
+              <option value="openai_compat">OpenAI-Compatible (Local / OpenRouter / Groq / Ollama)</option>
+              <option value="offline">Chế độ Offline (Không dùng API Key)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setAiModel">Model sử dụng</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="setAiModel" style="flex:1;" placeholder="gemini-helium">
+              <button type="button" class="btn btn-sm btn-accent" id="btnAutoDetectModel" title="Tự động kiểm tra hạn mức và chọn model Gemini cao nhất">Tự dò Model</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="setAiApiKey">API Key mới (đang lưu: <span id="setMaskedKey">chưa đặt</span>)</label>
+            <input type="password" id="setAiApiKey" placeholder="Nhập để cập nhật key mới (mã hóa DPAPI)">
+          </div>
+          <div class="field">
+            <label for="setAiBaseUrl">Base URL (dành cho OpenAI-Compatible)</label>
+            <input type="text" id="setAiBaseUrl" placeholder="http://localhost:3001/v1">
+          </div>
+        </div>
+        <div id="modelDetectLog" class="helper-text"></div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="setMyEmails">Email của tôi (phân cách dấu phẩy)</label>
+            <input type="text" id="setMyEmails">
+          </div>
+          <div class="field">
+            <label for="setInternalDomains">Tên miền nội bộ công ty</label>
+            <input type="text" id="setInternalDomains">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="setSlaHours">Hạn cảnh báo Chưa trả lời khách (giờ làm việc)</label>
+            <input type="number" id="setSlaHours" step="0.5" min="0.5" max="168">
+          </div>
+          <div class="field">
+            <label for="setFollowupHours">Hạn nhắc Follow-up chờ khách rep (giờ làm việc)</label>
+            <input type="number" id="setFollowupHours" step="1" min="1" max="720">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="setWorkStart">Giờ hành chính bắt đầu — kết thúc</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="setWorkStart" placeholder="08:00" style="width:90px;">
+              <input type="text" id="setWorkEnd" placeholder="17:30" style="width:90px;">
+            </div>
+          </div>
+          <div class="field">
+            <label for="setHydrationDays">Cửa sổ nạp chi tiết nền (ngày) / Quét AI tự động (ngày)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" id="setHydrationDays" min="7" max="3650" style="width:90px;" title="Số ngày nạp chi tiết thân mail & tên file đính kèm (0 tốn token AI)">
+              <input type="number" id="setAiScanDays" min="1" max="365" style="width:90px;" title="Số ngày tự động phân tích AI sâu">
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:7px;">
+          <label class="clickable"><input type="checkbox" id="setUseBusinessHours"> Chỉ tính thời hạn phản hồi trong khung Giờ làm việc (Thứ 2 – Thứ 7)</label>
+          <label class="clickable"><input type="checkbox" id="setAlertOnCc"> Cảnh báo chưa trả lời cho cả các mail tôi chỉ nằm ở ô CC</label>
+          <label class="clickable"><input type="checkbox" id="setReminderSound"> Bật âm thanh chuông báo khi tới giờ nhắc việc</label>
+          <label class="clickable"><input type="checkbox" id="setMinimizeToTray"> Thu gọn xuống Khay hệ thống (System Tray) khi bấm dấu X đóng cửa sổ</label>
+        </div>
+
+        <div style="border-top:1px solid var(--color-border);padding-top:12px;display:flex;justify-content:space-between;align-items:center;">
+          <span class="helper-text">Đổi người sử dụng trên máy này? Xóa sạch dữ liệu cục bộ để thiết lập lại từ đầu (không ảnh hưởng Outlook gốc).</span>
+          <button type="button" class="btn btn-sm btn-danger" id="btnResetProfile">Đặt lại Hồ sơ mới</button>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" id="btnTestReminderPopup">Thử Popup Nhắc việc</button>
+      <button type="button" class="btn" data-close-dialog="settingsDialog">Hủy</button>
+      <button type="button" class="btn btn-primary" id="btnSaveSettings">Lưu cài đặt</button>
+    </div>
+  </dialog>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

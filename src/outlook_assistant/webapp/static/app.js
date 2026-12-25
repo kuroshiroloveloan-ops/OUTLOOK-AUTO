@@ -1,0 +1,1298 @@
+(() => {
+  'use strict';
+
+  const state = {
+    view: 'all',
+    customerId: null,
+    customerName: '',
+    searchQuery: '',
+    dateFrom: '',
+    dateTo: '',
+    emails: [],
+    selectedEmailId: null,
+    currentEmail: null,
+    checkedEmailIds: new Set(),
+    checkedGalleryAttIds: new Set(),
+    checkedDetailAttIds: new Set(),
+    customers: [],
+    templates: [],
+    tasks: [],
+    attachmentsGallery: [],
+    onboardingConnector: 'classic_com',
+    discoveredFolders: [],
+    graphTokenBundle: '',
+    downloadContext: { mode: 'attachments', attachmentIds: [], emailIds: [] },
+    lastSavedFolder: '',
+    environment: {},
+    settings: {},
+  };
+
+  // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const isOutside = (e, dlg) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e, dlg); });
+      dlg.addEventListener('pointerup', (e) => {
+        if (pressedOutside && isOutside(e, dlg)) dlg.close();
+      });
+    }
+  }
+
+  for (const btn of document.querySelectorAll('[data-close-dialog]')) {
+    btn.addEventListener('click', () => {
+      const dlg = document.getElementById(btn.dataset.closeDialog);
+      if (dlg && dlg.open) dlg.close();
+    });
+  }
+
+  function showToast(msg) {
+    const box = document.getElementById('toastContainer');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+
+  async function api(url, opts = {}) {
+    const init = { ...opts };
+    if (init.json !== undefined) {
+      init.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) };
+      init.body = JSON.stringify(init.json);
+      delete init.json;
+    }
+    const resp = await fetch(url, init);
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (!resp.ok) {
+      throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return '';
+    const s = String(iso);
+    const today = new Date().toISOString().slice(0, 10);
+    if (s.startsWith(today)) return s.slice(11, 16);
+    return s.slice(0, 16).replace('T', ' ');
+  }
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function mkEl(tag, cls = '', text = '') {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  }
+
+  // ---------------- Counts & Sidebar ----------------
+  function updateCounts(counts) {
+    if (!counts) return;
+    document.getElementById('cntAll').textContent = counts.total_emails ?? 0;
+    document.getElementById('cntTasks').textContent = counts.open_tasks ?? 0;
+    document.getElementById('cntUnreplied').textContent = counts.unreplied ?? 0;
+    document.getElementById('cntWaiting').textContent = counts.waiting_reply ?? 0;
+    document.getElementById('cntAppointments').textContent = counts.appointments ?? 0;
+    document.getElementById('cntAttachments').textContent = counts.attachments ?? 0;
+    document.getElementById('cntCustomers').textContent = counts.customers ?? 0;
+  }
+
+  async function loadCustomers() {
+    const data = await api('/api/customers');
+    state.customers = data.customers || [];
+    renderCustomerSidebar();
+  }
+
+  function renderCustomerSidebar() {
+    const q = document.getElementById('customerFilterInput').value.trim().toLowerCase();
+    const wrap = document.getElementById('customerList');
+    wrap.replaceChildren();
+
+    for (const c of state.customers) {
+      if (q && !c.display_name.toLowerCase().includes(q) && !(c.primary_domain || '').toLowerCase().includes(q)) {
+        continue;
+      }
+      const btn = mkEl('button', 'nav-item customer-item' + (state.customerId === c.id ? ' active' : ''));
+      btn.type = 'button';
+
+      const left = mkEl('span', 'nav-item-left');
+      const dot = mkEl('span', 'customer-dot' + (c.unreplied_count > 0 ? ' alert' : ''));
+      const nameSpan = mkEl('span', '', (c.is_vip ? '★ ' : '') + c.display_name);
+      left.append(dot, nameSpan);
+
+      const badge = mkEl(
+        'span',
+        'badge' + (c.unreplied_count > 0 ? ' badge-danger' : ''),
+        c.unreplied_count > 0 ? `${c.unreplied_count}/${c.email_count}` : String(c.email_count || 0)
+      );
+      btn.append(left, badge);
+      btn.addEventListener('click', () => {
+        state.customerId = c.id;
+        state.customerName = c.display_name;
+        if (state.view === 'internal') state.view = 'all';
+        refreshNavigationHighlight();
+        refreshCenterPane();
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  function refreshNavigationHighlight() {
+    for (const item of document.querySelectorAll('#smartNavList .nav-item')) {
+      const isMatch = state.customerId === null && item.dataset.view === state.view;
+      item.classList.toggle('active', isMatch);
+    }
+    renderCustomerSidebar();
+  }
+
+  // ---------------- Center List Modes ----------------
+  async function refreshCenterPane() {
+    state.checkedEmailIds.clear();
+    state.checkedGalleryAttIds.clear();
+    document.getElementById('chkSelectAll').checked = false;
+    updateBatchBar();
+
+    const isAttGallery = state.view === 'attachments_gallery';
+    const isTaskBoard = state.view === 'tasks_board' || state.view === 'appointments';
+    document.getElementById('emailFilterBar').classList.toggle('hidden', isAttGallery || isTaskBoard);
+    document.getElementById('attachmentFilterBar').classList.toggle('hidden', !isAttGallery);
+
+    const titles = {
+      all: 'Tất cả Email',
+      tasks_board: 'Bảng Việc Cần Làm & Nhắc Hẹn',
+      unreplied: 'Khách Gửi Chưa Trả Lời',
+      waiting_reply: 'Chờ Khách Phản Hồi (Follow-up)',
+      appointments: 'Lịch Hẹn & Cuộc Họp',
+      attachments_gallery: 'Kho File Đính Kèm (Chọn tay để tải)',
+      internal: 'Email Nội Bộ Công Ty',
+    };
+    const baseTitle = titles[state.view] || 'Danh sách Email';
+    document.getElementById('centerPaneTitle').textContent = state.customerId
+      ? `${state.customerName} — ${baseTitle}`
+      : baseTitle;
+
+    if (isAttGallery) {
+      await loadAndRenderAttachmentsGallery();
+    } else if (isTaskBoard) {
+      await loadAndRenderTasksBoard();
+    } else {
+      await loadAndRenderEmails();
+    }
+  }
+
+  async function loadAndRenderEmails() {
+    const params = new URLSearchParams({ view: state.view });
+    if (state.customerId) params.set('customer_id', String(state.customerId));
+    if (state.searchQuery) params.set('q', state.searchQuery);
+    if (state.dateFrom) params.set('date_from', state.dateFrom);
+    if (state.dateTo) params.set('date_to', state.dateTo + 'T23:59:59');
+
+    const data = await api(`/api/emails?${params.toString()}`);
+    state.emails = data.emails || [];
+    updateCounts(data.counts);
+    renderEmailList();
+  }
+
+  function renderEmailList() {
+    const box = document.getElementById('centerListContainer');
+    box.replaceChildren();
+
+    if (!state.emails.length) {
+      const emp = mkEl('div', 'empty-state', 'Không có email nào khớp bộ lọc hiện tại.');
+      box.appendChild(emp);
+      return;
+    }
+
+    for (const em of state.emails) {
+      const row = mkEl('div', 'mail-row' + (state.selectedEmailId === em.id ? ' selected' : ''));
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = state.checkedEmailIds.has(em.id);
+      chk.setAttribute('aria-label', `Chọn email ${em.subject}`);
+      chk.addEventListener('click', (ev) => ev.stopPropagation());
+      chk.addEventListener('change', () => {
+        if (chk.checked) state.checkedEmailIds.add(em.id);
+        else state.checkedEmailIds.delete(em.id);
+        updateBatchBar();
+      });
+
+      const body = mkEl('div', 'mail-row-body');
+      const top = mkEl('div', 'mail-row-top');
+      const senderLabel = em.direction === 'outbound'
+        ? `Bạn → ${em.customer_name || 'Khách hàng'}`
+        : (em.sender_name || em.sender_email || 'Không rõ người gửi');
+      top.append(mkEl('div', 'mail-sender', senderLabel), mkEl('div', 'mail-time', fmtDate(em.received_at)));
+
+      const subj = mkEl('div', 'mail-subject', em.subject || '(Không tiêu đề)');
+      const sum = mkEl('div', 'mail-summary', em.ai_summary || em.preview_text || '');
+
+      const chips = mkEl('div', 'chip-row');
+      if (em.customer_name) chips.appendChild(mkEl('span', 'chip chip-teal', em.customer_name));
+      if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
+      else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
+      else if (em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã phản hồi'));
+      else if (em.reply_state === 'teammate_replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đồng nghiệp đã rep'));
+
+      if (em.ai_priority === 'urgent') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
+      if (em.real_attachment_count > 0 || em.has_attachments) {
+        const attLbl = em.real_attachment_count > 0 ? `${em.real_attachment_count} file` : 'Đính kèm';
+        chips.appendChild(mkEl('span', 'chip', attLbl));
+      }
+
+      body.append(top, subj, sum, chips);
+      row.append(chk, body);
+      row.addEventListener('click', () => selectEmail(em.id));
+      box.appendChild(row);
+    }
+  }
+
+  async function loadAndRenderTasksBoard() {
+    const params = new URLSearchParams({ status: 'open' });
+    if (state.customerId) params.set('customer_id', String(state.customerId));
+    if (state.view === 'appointments') params.set('task_type', 'appointment');
+
+    const data = await api(`/api/tasks?${params.toString()}`);
+    state.tasks = data.tasks || [];
+    const box = document.getElementById('centerListContainer');
+    box.replaceChildren();
+
+    if (!state.tasks.length) {
+      box.appendChild(mkEl('div', 'empty-state', 'Chưa có công việc hay nhắc hẹn nào đang mở.'));
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const t of state.tasks) {
+      const isOverdue = t.due_at && t.due_at < nowIso;
+      const card = mkEl('div', 'mail-row');
+      const inner = mkEl('div', 'mail-row-body');
+
+      const top = mkEl('div', 'mail-row-top');
+      top.append(
+        mkEl('div', 'mail-sender', t.customer_name || 'Công việc chung'),
+        mkEl('div', 'mail-time', t.due_at ? `Hạn: ${fmtDate(t.due_at)}` : '')
+      );
+      const title = mkEl('div', 'mail-subject', t.title);
+      const desc = mkEl('div', 'mail-summary', t.description || t.email_subject || '');
+
+      const actRow = mkEl('div', 'chip-row');
+      if (isOverdue) actRow.appendChild(mkEl('span', 'chip chip-urgent', 'Quá hạn'));
+      if (t.priority === 'urgent') actRow.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn cấp'));
+
+      const btnDone = mkEl('button', 'btn btn-sm btn-primary', '✓ Đã xong');
+      btnDone.type = 'button';
+      btnDone.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
+        showToast('Đã đánh dấu hoàn thành công việc.');
+        refreshCenterPane();
+      });
+
+      const btnSnooze = mkEl('button', 'btn btn-sm', 'Hoãn 30p');
+      btnSnooze.type = 'button';
+      btnSnooze.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        await api(`/api/tasks/${t.id}/snooze`, { method: 'POST', json: { preset: '30m' } });
+        showToast('Đã hoãn nhắc việc thêm 30 phút.');
+        refreshCenterPane();
+      });
+
+      const btnCal = mkEl('button', 'btn btn-sm', 'Đẩy Lịch Outlook');
+      btnCal.type = 'button';
+      btnCal.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        await api(`/api/tasks/${t.id}/push-outlook`, { method: 'POST' });
+        showToast('Đã đồng bộ nhắc hẹn sang Lịch / Task Outlook.');
+      });
+
+      actRow.append(btnDone, btnSnooze, btnCal);
+      inner.append(top, title, desc, actRow);
+      card.appendChild(inner);
+      if (t.email_id) {
+        card.addEventListener('click', () => selectEmail(t.email_id));
+      }
+      box.appendChild(card);
+    }
+  }
+
+  async function loadAndRenderAttachmentsGallery() {
+    const params = new URLSearchParams({
+      ext_filter: document.getElementById('attTypeSelect').value,
+      hide_noise: document.getElementById('chkHideNoise').checked ? 'true' : 'false',
+      q: state.searchQuery,
+    });
+    if (state.customerId) params.set('customer_id', String(state.customerId));
+
+    const data = await api(`/api/attachments?${params.toString()}`);
+    state.attachmentsGallery = data.attachments || [];
+    const box = document.getElementById('centerListContainer');
+    box.replaceChildren();
+
+    if (!state.attachmentsGallery.length) {
+      box.appendChild(mkEl('div', 'empty-state', 'Không có file đính kèm nào trong bộ lọc này.'));
+      return;
+    }
+
+    for (const a of state.attachmentsGallery) {
+      const row = mkEl('div', 'mail-row');
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = state.checkedGalleryAttIds.has(a.id);
+      chk.addEventListener('click', (ev) => ev.stopPropagation());
+      chk.addEventListener('change', () => {
+        if (chk.checked) state.checkedGalleryAttIds.add(a.id);
+        else state.checkedGalleryAttIds.delete(a.id);
+      });
+
+      const body = mkEl('div', 'mail-row-body');
+      const top = mkEl('div', 'mail-row-top');
+      top.append(mkEl('div', 'mail-sender', a.customer_name), mkEl('div', 'mail-time', fmtBytes(a.size_bytes)));
+      const fname = mkEl('div', 'mail-subject', a.filename);
+      const subj = mkEl('div', 'mail-summary', `${fmtDate(a.email_received_at)} • ${a.email_subject || ''}`);
+      body.append(top, fname, subj);
+      row.append(chk, body);
+      row.addEventListener('click', () => selectEmail(a.email_id));
+      box.appendChild(row);
+    }
+  }
+
+  function updateBatchBar() {
+    const bar = document.getElementById('batchActionBar');
+    const n = state.checkedEmailIds.size;
+    bar.classList.toggle('hidden', n === 0);
+    document.getElementById('batchCountLabel').textContent = `Đã chọn ${n} mail`;
+  }
+
+  // ---------------- Right Detail Inspector ----------------
+  async function selectEmail(emailId) {
+    state.selectedEmailId = emailId;
+    renderEmailList();
+    const data = await api(`/api/emails/${emailId}?hydrate=true`);
+    const em = data.email;
+    state.currentEmail = em;
+    state.checkedDetailAttIds.clear();
+
+    document.getElementById('detailEmptyState').classList.add('hidden');
+    const wrap = document.getElementById('detailContentWrap');
+    wrap.classList.remove('hidden');
+
+    document.getElementById('detailSubject').textContent = em.subject || '(Không tiêu đề)';
+
+    // Badges
+    const badges = document.getElementById('detailBadges');
+    badges.replaceChildren();
+    if (em.customer_name) badges.appendChild(mkEl('span', 'chip chip-teal', `Khách hàng: ${em.customer_name}`));
+    if (em.reply_state === 'unreplied') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời khách'));
+    if (em.reply_state === 'waiting_reply') badges.appendChild(mkEl('span', 'chip chip-warn', 'Đang chờ khách phản hồi'));
+    if (em.ai_priority === 'urgent') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Ưu tiên Khẩn'));
+
+    // Meta Grid
+    const meta = document.getElementById('detailMetaGrid');
+    meta.replaceChildren();
+    const addMeta = (k, v) => {
+      if (!v) return;
+      meta.append(mkEl('strong', '', k), mkEl('span', '', v));
+    };
+    addMeta('Người gửi:', `${em.sender_name || ''} <${em.sender_email || ''}>`.trim());
+    const toStr = ((em.recipients || {}).to || []).map((r) => r.email || r.name).filter(Boolean).join(', ');
+    const ccStr = ((em.recipients || {}).cc || []).map((r) => r.email || r.name).filter(Boolean).join(', ');
+    addMeta('Người nhận:', toStr);
+    addMeta('CC:', ccStr);
+    addMeta('Thời gian:', fmtDate(em.received_at));
+
+    // AI Summary & Refs
+    document.getElementById('detailAiSummary').textContent =
+      em.ai_summary || em.preview_text || 'Bấm "Phân tích lại" để trích xuất tóm tắt & đầu việc cho email này.';
+    const refsRow = document.getElementById('detailRefsRow');
+    refsRow.replaceChildren();
+    for (const refCode of em.extracted_refs || []) {
+      const chip = mkEl('button', 'chip chip-teal', `🔎 ${refCode}`);
+      chip.type = 'button';
+      chip.title = `Tìm mọi email liên quan mã ${refCode}`;
+      chip.addEventListener('click', () => {
+        document.getElementById('globalSearchInput').value = refCode;
+        state.searchQuery = refCode;
+        state.view = 'all';
+        refreshCenterPane();
+      });
+      refsRow.appendChild(chip);
+    }
+
+    // Attachments (Manual Checkbox Selection)
+    const realAtts = (em.attachments || []).filter((a) => !a.is_inline_noise);
+    const allAtts = realAtts.length ? realAtts : (em.attachments || []);
+    document.getElementById('detailAttCount').textContent = String(allAtts.length);
+    const attCard = document.getElementById('detailAttachmentsCard');
+    attCard.classList.toggle('hidden', allAtts.length === 0);
+
+    const attList = document.getElementById('detailAttList');
+    attList.replaceChildren();
+    for (const a of allAtts) {
+      state.checkedDetailAttIds.add(a.id);
+      const item = mkEl('div', 'att-item');
+      const lbl = mkEl('label', 'clickable');
+      lbl.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0;';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = true;
+      chk.dataset.attId = String(a.id);
+      chk.addEventListener('change', () => {
+        if (chk.checked) state.checkedDetailAttIds.add(a.id);
+        else state.checkedDetailAttIds.delete(a.id);
+      });
+      const nameEl = mkEl('span', '', a.filename);
+      nameEl.style.cssText = 'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+      lbl.append(chk, nameEl);
+      item.append(lbl, mkEl('span', 'chip', fmtBytes(a.size_bytes)));
+      attList.appendChild(item);
+    }
+
+    // Tasks for this Email
+    renderDetailTasks(em.tasks || []);
+
+    // Reply Draft
+    document.getElementById('replyDraftInput').value = em.suggested_reply || '';
+
+    // Sandboxed Email Body Viewer
+    const iframe = document.getElementById('emailBodyFrame');
+    if (em.body_html && em.body_html.trim()) {
+      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',Arial,sans-serif;font-size:13.5px;line-height:1.55;color:#0f172a;margin:14px;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}td,th{padding:4px 8px;}</style></head><body>${em.body_html}</body></html>`;
+    } else {
+      const escaped = (em.body_text || em.preview_text || '(Không có nội dung)')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',Arial,sans-serif;font-size:13.5px;line-height:1.55;color:#0f172a;margin:14px;white-space:pre-wrap;}</style></head><body>${escaped}</body></html>`;
+    }
+  }
+
+  function renderDetailTasks(tasks) {
+    const box = document.getElementById('detailTasksList');
+    box.replaceChildren();
+    if (!tasks.length) {
+      box.appendChild(mkEl('div', 'helper-text', 'Chưa có nhắc hẹn nào gắn với mail này. Bạn có thể bấm "+ Nhắc sau 30p" hoặc "+ Đặt lịch hẹn".'));
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    for (const t of tasks) {
+      const isDone = t.status === 'completed';
+      const isOverdue = !isDone && t.due_at && t.due_at < nowIso;
+      const row = mkEl('div', 'task-item-card' + (isOverdue ? ' overdue' : ''));
+      const left = mkEl('div');
+      const title = mkEl('div', '', (isDone ? '✓ ' : '') + t.title);
+      title.style.fontWeight = '700';
+      if (isDone) title.style.textDecoration = 'line-through';
+      const sub = mkEl('div', 'helper-text', t.due_at ? `Hạn / Nhắc: ${fmtDate(t.due_at)}` : 'Không đặt hạn giờ');
+      left.append(title, sub);
+
+      const right = mkEl('div');
+      right.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;';
+      if (!isDone) {
+        const bDone = mkEl('button', 'btn btn-sm btn-primary', 'Xong');
+        bDone.type = 'button';
+        bDone.addEventListener('click', async () => {
+          await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
+          selectEmail(state.selectedEmailId);
+        });
+        const bPush = mkEl('button', 'btn btn-sm', 'Lịch Outlook');
+        bPush.type = 'button';
+        bPush.addEventListener('click', async () => {
+          await api(`/api/tasks/${t.id}/push-outlook`, { method: 'POST' });
+          showToast('Đã đẩy nhắc hẹn sang Outlook Calendar / Task.');
+        });
+        right.append(bDone, bPush);
+      }
+      row.append(left, right);
+      box.appendChild(row);
+    }
+  }
+
+  // ---------------- Manual Download & Export Dialog ----------------
+  function openDownloadModal({ mode, attachmentIds = [], emailIds = [] }) {
+    state.downloadContext = { mode, attachmentIds, emailIds };
+    document.getElementById('downloadResultBox').classList.add('hidden');
+    document.getElementById('btnOpenSavedFolder').classList.add('hidden');
+
+    const isExportMail = mode === 'export_mails';
+    document.getElementById('exportFormatField').classList.toggle('hidden', !isExportMail);
+    document.getElementById('lblSkipNoiseDownload').classList.toggle('hidden', isExportMail);
+
+    // Disable .msg option if Outlook Classic isn't installed on this machine
+    const msgOpt = document.querySelector('#exportFormatSelect option[value="msg"]');
+    if (msgOpt && state.environment && state.environment.classic_outlook_installed === false) {
+      msgOpt.disabled = true;
+      msgOpt.textContent = 'Chuẩn .MSG (Chỉ khả dụng trên máy cài Outlook Classic — hãy chọn .EML)';
+    }
+
+    const summary = isExportMail
+      ? `Chuẩn bị xuất lưu ${emailIds.length} email đã chọn.`
+      : (attachmentIds.length
+          ? `Chuẩn bị tải ${attachmentIds.length} file đính kèm đã tích chọn.`
+          : `Chuẩn bị tải toàn bộ file đính kèm từ ${emailIds.length} email đã chọn.`);
+    document.getElementById('downloadSummaryText').textContent = summary;
+
+    if (!document.getElementById('downloadTargetDir').value && state.settings.last_download_dir) {
+      document.getElementById('downloadTargetDir').value = state.settings.last_download_dir;
+    }
+    document.getElementById('downloadDialog').showModal();
+  }
+
+  document.getElementById('btnBrowseDownloadFolder').addEventListener('click', async () => {
+    const res = await api('/api/desktop/pick-folder', { method: 'POST' });
+    if (res.ok && res.folder) {
+      document.getElementById('downloadTargetDir').value = res.folder;
+    }
+  });
+
+  document.getElementById('btnConfirmDownload').addEventListener('click', async () => {
+    const targetDir = document.getElementById('downloadTargetDir').value.trim();
+    const organize = document.getElementById('chkOrganizeByCustomer').checked;
+    const ctx = state.downloadContext;
+    const resBox = document.getElementById('downloadResultBox');
+    resBox.classList.remove('hidden');
+    resBox.textContent = 'Đang xử lý tải và lưu file...';
+
+    try {
+      let report;
+      if (ctx.mode === 'export_mails') {
+        const fmt = document.getElementById('exportFormatSelect').value;
+        report = await api('/api/emails/export', {
+          method: 'POST',
+          json: { email_ids: ctx.emailIds, format: fmt, target_dir: targetDir, organize_by_customer: organize },
+        });
+      } else {
+        const hideNoise = document.getElementById('chkSkipNoiseDownload').checked;
+        report = await api('/api/attachments/download', {
+          method: 'POST',
+          json: {
+            attachment_ids: ctx.attachmentIds,
+            email_ids: ctx.emailIds,
+            target_dir: targetDir,
+            organize_by_customer: organize,
+            hide_noise: hideNoise,
+          },
+        });
+      }
+
+      const savedCnt = (report.saved_files || []).length;
+      const errCnt = (report.errors || []).length;
+      state.lastSavedFolder = report.target_dir || targetDir;
+      document.getElementById('downloadTargetDir').value = state.lastSavedFolder;
+      resBox.textContent = `Hoàn tất: Đã lưu ${savedCnt} file vào "${state.lastSavedFolder}"` +
+        (errCnt ? ` (${errCnt} lỗi: ${report.errors[0]})` : '');
+      if (savedCnt > 0) {
+        document.getElementById('btnOpenSavedFolder').classList.remove('hidden');
+      }
+    } catch (err) {
+      resBox.textContent = `Lỗi khi tải: ${err.message}`;
+    }
+  });
+
+  document.getElementById('btnOpenSavedFolder').addEventListener('click', async () => {
+    if (state.lastSavedFolder) {
+      await api('/api/desktop/open-folder', { method: 'POST', json: { path: state.lastSavedFolder } });
+    }
+  });
+
+  // ---------------- Onboarding Wizard ----------------
+  function setOnboardingConnector(ctype) {
+    state.onboardingConnector = ctype;
+    for (const card of document.querySelectorAll('#connectorTypeCards .connector-option')) {
+      card.classList.toggle('active', card.dataset.ctype === ctype);
+    }
+    document.getElementById('imapConfigFields').classList.toggle('hidden', ctype !== 'imap_direct');
+    document.getElementById('graphConfigFields').classList.toggle('hidden', ctype !== 'graph_oauth');
+  }
+
+  for (const card of document.querySelectorAll('#connectorTypeCards .connector-option')) {
+    card.addEventListener('click', () => setOnboardingConnector(card.dataset.ctype));
+  }
+
+  document.getElementById('onbImapPreset').addEventListener('change', (e) => {
+    const map = {
+      gmail: ['imap.gmail.com', 993],
+      zoho: ['imap.zoho.com', 993],
+      yahoo: ['imap.mail.yahoo.com', 993],
+    };
+    if (map[e.target.value]) {
+      document.getElementById('onbImapHost').value = map[e.target.value][0];
+      document.getElementById('onbImapPort').value = map[e.target.value][1];
+    }
+  });
+
+  document.getElementById('onbAiProvider').addEventListener('change', (e) => {
+    const p = e.target.value;
+    document.getElementById('onbAiKeyWrap').classList.toggle('hidden', p === 'offline');
+    document.getElementById('onbOpenAiCompatRow').classList.toggle('hidden', p !== 'openai_compat');
+  });
+
+  document.getElementById('btnStartGraphDeviceCode').addEventListener('click', async () => {
+    const cid = document.getElementById('onbGraphClientId').value.trim();
+    const tenant = document.getElementById('onbGraphTenant').value.trim() || 'common';
+    const st = document.getElementById('graphDeviceCodeStatus');
+    try {
+      const dc = await api('/api/connectors/graph/device-code', {
+        method: 'POST',
+        json: { client_id: cid, tenant },
+      });
+      st.textContent = dc.message || `Mở ${dc.verification_uri} và nhập mã: ${dc.user_code}`;
+      const timer = setInterval(async () => {
+        const poll = await api('/api/connectors/graph/poll-token', {
+          method: 'POST',
+          json: { client_id: cid, device_code: dc.device_code, tenant },
+        });
+        if (poll.access_token) {
+          clearInterval(timer);
+          state.graphTokenBundle = JSON.stringify(poll);
+          st.textContent = 'Đăng nhập Microsoft 365 thành công! Hãy bấm Bước 2 bên dưới.';
+        }
+      }, 4500);
+    } catch (err) {
+      st.textContent = `Lỗi OAuth: ${err.message}`;
+    }
+  });
+
+  function collectOnboardingPayload() {
+    return {
+      connector_type: state.onboardingConnector,
+      host: document.getElementById('onbImapHost').value.trim(),
+      port: Number(document.getElementById('onbImapPort').value || 993),
+      email_address: document.getElementById('onbImapEmail').value.trim(),
+      password: document.getElementById('onbImapPass').value,
+      client_id: document.getElementById('onbGraphClientId').value.trim(),
+      tenant: document.getElementById('onbGraphTenant').value.trim() || 'common',
+      token_bundle: state.graphTokenBundle,
+    };
+  }
+
+  document.getElementById('btnProbeAndLoadFolders').addEventListener('click', async () => {
+    const msgEl = document.getElementById('probeStatusMsg');
+    msgEl.textContent = 'Đang kiểm tra kết nối...';
+    try {
+      const payload = collectOnboardingPayload();
+      const status = await api('/api/connectors/test', { method: 'POST', json: payload });
+      msgEl.textContent = status.message;
+      if (!status.ok) return;
+
+      if ((status.detected_emails || []).length && !document.getElementById('onbMyEmails').value.trim()) {
+        document.getElementById('onbMyEmails').value = status.detected_emails.join(', ');
+      }
+      if ((status.detected_domains || []).length && !document.getElementById('onbInternalDomains').value.trim()) {
+        document.getElementById('onbInternalDomains').value = status.detected_domains.join(', ');
+      }
+
+      const fRes = await api('/api/connectors/folders', { method: 'POST', json: payload });
+      state.discoveredFolders = fRes.folders || [];
+      const fBox = document.getElementById('onbFolderChecklist');
+      fBox.replaceChildren();
+
+      for (const f of state.discoveredFolders) {
+        const defaultCheck = f.folder_role === 'inbox' || f.folder_role === 'sent';
+        const lbl = mkEl('label', 'clickable');
+        lbl.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:4px 6px;border-radius:4px;';
+        const left = mkEl('span');
+        left.style.cssText = 'display:flex;align-items:center;gap:8px;';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = defaultCheck;
+        chk.dataset.folderJson = JSON.stringify(f);
+        left.append(chk, mkEl('span', '', f.folder_path));
+        lbl.append(left, mkEl('span', 'badge', `${f.item_count} mail • ${f.folder_role}`));
+        fBox.appendChild(lbl);
+      }
+      document.getElementById('foldersStepWrap').classList.remove('hidden');
+    } catch (err) {
+      msgEl.textContent = `Lỗi: ${err.message}`;
+    }
+  });
+
+  document.getElementById('btnFinishOnboarding').addEventListener('click', async () => {
+    const base = collectOnboardingPayload();
+    const selectedFolders = [];
+    for (const chk of document.querySelectorAll('#onbFolderChecklist input[type="checkbox"]:checked')) {
+      selectedFolders.push(JSON.parse(chk.dataset.folderJson));
+    }
+    const myEmails = document.getElementById('onbMyEmails').value.split(',').map((s) => s.trim()).filter(Boolean);
+    const internalDoms = document.getElementById('onbInternalDomains').value.split(',').map((s) => s.trim()).filter(Boolean);
+
+    await api('/api/onboarding/complete', {
+      method: 'POST',
+      json: {
+        ...base,
+        selected_folders: selectedFolders,
+        my_emails: myEmails,
+        internal_domains: internalDoms,
+        ai_provider: document.getElementById('onbAiProvider').value,
+        ai_api_key: document.getElementById('onbAiKey').value.trim(),
+        ai_base_url: document.getElementById('onbAiBaseUrl').value.trim(),
+        ai_model: document.getElementById('onbAiModel').value.trim(),
+        run_initial_sync: true,
+      },
+    });
+    document.getElementById('onboardingDialog').close();
+    showToast('Đã lưu thiết lập! Đang đồng bộ và phân tích hộp thư...');
+    await refreshAll();
+  });
+
+  // ---------------- Event Wiring ----------------
+  for (const item of document.querySelectorAll('#smartNavList .nav-item')) {
+    item.addEventListener('click', () => {
+      state.view = item.dataset.view;
+      state.customerId = null;
+      state.customerName = '';
+      refreshNavigationHighlight();
+      refreshCenterPane();
+    });
+  }
+
+  document.getElementById('customerFilterInput').addEventListener('input', renderCustomerSidebar);
+
+  let searchTimer = null;
+  document.getElementById('globalSearchInput').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.searchQuery = e.target.value.trim();
+      refreshCenterPane();
+    }, 240);
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      document.getElementById('globalSearchInput').focus();
+    }
+  });
+
+  document.getElementById('filterDateFrom').addEventListener('change', (e) => {
+    state.dateFrom = e.target.value;
+    refreshCenterPane();
+  });
+  document.getElementById('filterDateTo').addEventListener('change', (e) => {
+    state.dateTo = e.target.value;
+    refreshCenterPane();
+  });
+  document.getElementById('btnClearDates').addEventListener('click', () => {
+    state.dateFrom = '';
+    state.dateTo = '';
+    document.getElementById('filterDateFrom').value = '';
+    document.getElementById('filterDateTo').value = '';
+    refreshCenterPane();
+  });
+
+  document.getElementById('attTypeSelect').addEventListener('change', loadAndRenderAttachmentsGallery);
+  document.getElementById('chkHideNoise').addEventListener('change', loadAndRenderAttachmentsGallery);
+
+  document.getElementById('chkSelectAll').addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    if (state.view === 'attachments_gallery') {
+      state.checkedGalleryAttIds.clear();
+      if (checked) state.attachmentsGallery.forEach((a) => state.checkedGalleryAttIds.add(a.id));
+      loadAndRenderAttachmentsGallery();
+    } else {
+      state.checkedEmailIds.clear();
+      if (checked) state.emails.forEach((m) => state.checkedEmailIds.add(m.id));
+      renderEmailList();
+      updateBatchBar();
+    }
+  });
+
+  // Manual Download / Export Triggers
+  document.getElementById('btnBatchDownloadFiles').addEventListener('click', () => {
+    openDownloadModal({ mode: 'attachments', emailIds: Array.from(state.checkedEmailIds) });
+  });
+  document.getElementById('btnBatchExportMails').addEventListener('click', () => {
+    openDownloadModal({ mode: 'export_mails', emailIds: Array.from(state.checkedEmailIds) });
+  });
+  document.getElementById('btnBatchAnalyzeAi').addEventListener('click', async () => {
+    const ids = Array.from(state.checkedEmailIds);
+    if (!ids.length) return;
+    showToast(`Đang phân tích sâu cho ${ids.length} email đã chọn...`);
+    const res = await api('/api/emails/analyze', { method: 'POST', json: { email_ids: ids } });
+    showToast(`Đã phân tích xong ${res.analyzed_count} email.`);
+    await refreshAll();
+  });
+
+  document.getElementById('btnDownloadSelectedGalleryAtts').addEventListener('click', () => {
+    const ids = Array.from(state.checkedGalleryAttIds);
+    if (!ids.length) {
+      showToast('Vui lòng tích chọn ít nhất 1 file đính kèm cần tải.');
+      return;
+    }
+    openDownloadModal({ mode: 'attachments', attachmentIds: ids });
+  });
+
+  document.getElementById('btnSelectAllDetailAtts').addEventListener('click', () => {
+    for (const chk of document.querySelectorAll('#detailAttList input[type="checkbox"]')) {
+      chk.checked = true;
+      state.checkedDetailAttIds.add(Number(chk.dataset.attId));
+    }
+  });
+
+  document.getElementById('btnDownloadDetailAtts').addEventListener('click', () => {
+    const ids = Array.from(state.checkedDetailAttIds);
+    if (!ids.length) {
+      showToast('Vui lòng tích chọn file cần tải.');
+      return;
+    }
+    openDownloadModal({ mode: 'attachments', attachmentIds: ids });
+  });
+
+  document.getElementById('btnExportSingleMail').addEventListener('click', () => {
+    if (state.selectedEmailId) {
+      openDownloadModal({ mode: 'export_mails', emailIds: [state.selectedEmailId] });
+    }
+  });
+
+  document.getElementById('btnReanalyzeSingle').addEventListener('click', async () => {
+    if (!state.selectedEmailId) return;
+    showToast('Đang phân tích lại email & file đính kèm...');
+    await api('/api/emails/analyze', { method: 'POST', json: { email_ids: [state.selectedEmailId] } });
+    await selectEmail(state.selectedEmailId);
+    await loadCustomers();
+    showToast('Đã cập nhật phân tích công việc.');
+  });
+
+  document.getElementById('btnOpenOriginalOutlook').addEventListener('click', async () => {
+    if (!state.selectedEmailId) return;
+    try {
+      await api(`/api/emails/${state.selectedEmailId}/open-outlook`, { method: 'POST', json: { action: 'view' } });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById('btnOpenReplyOutlook').addEventListener('click', async () => {
+    if (!state.selectedEmailId) return;
+    const draft = document.getElementById('replyDraftInput').value;
+    try {
+      await api(`/api/emails/${state.selectedEmailId}/open-outlook`, {
+        method: 'POST',
+        json: { action: 'reply', draft_body: draft },
+      });
+      showToast('Đã mở cửa sổ Reply trên Outlook kèm nội dung nháp.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById('btnOpenReplyAllOutlook').addEventListener('click', async () => {
+    if (!state.selectedEmailId) return;
+    const draft = document.getElementById('replyDraftInput').value;
+    try {
+      await api(`/api/emails/${state.selectedEmailId}/open-outlook`, {
+        method: 'POST',
+        json: { action: 'reply_all', draft_body: draft },
+      });
+      showToast('Đã mở cửa sổ Reply All trên Outlook.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById('btnCopyDraft').addEventListener('click', async () => {
+    const draft = document.getElementById('replyDraftInput').value;
+    await navigator.clipboard.writeText(draft);
+    showToast('Đã sao chép bản nháp vào Clipboard.');
+  });
+
+  document.getElementById('templateSelect').addEventListener('change', (e) => {
+    const tpl = state.templates.find((t) => String(t.id) === e.target.value);
+    if (tpl) {
+      document.getElementById('replyDraftInput').value = tpl.body_template;
+      e.target.value = '';
+    }
+  });
+
+  // Quick reminders on current email
+  for (const btn of document.querySelectorAll('[data-quick-remind]')) {
+    btn.addEventListener('click', async () => {
+      if (!state.currentEmail) return;
+      const mins = Number(btn.dataset.quickRemind);
+      const due = new Date(Date.now() + mins * 60000).toISOString();
+      await api('/api/tasks', {
+        method: 'POST',
+        json: {
+          title: `Xử lý mail: ${state.currentEmail.subject || ''}`.slice(0, 140),
+          task_type: 'todo',
+          priority: 'high',
+          due_at: due,
+          remind_at: due,
+          email_id: state.currentEmail.id,
+          customer_id: state.currentEmail.customer_id,
+        },
+      });
+      showToast(`Đã đặt chuông nhắc hẹn sau ${mins} phút.`);
+      selectEmail(state.currentEmail.id);
+    });
+  }
+
+  function openNewTaskModal(linkedEmail = null) {
+    const defDt = new Date(Date.now() + 60 * 60000);
+    const localStr = new Date(defDt.getTime() - defDt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    document.getElementById('taskTitleInput').value = linkedEmail ? `Xử lý: ${linkedEmail.subject || ''}` : '';
+    document.getElementById('taskDueInput').value = localStr;
+    document.getElementById('taskRemindInput').value = localStr;
+    document.getElementById('taskDescInput').value = linkedEmail ? `Khách hàng: ${linkedEmail.customer_name || ''}` : '';
+    document.getElementById('taskDialog').dataset.emailId = linkedEmail ? String(linkedEmail.id) : '';
+    document.getElementById('taskDialog').dataset.customerId = linkedEmail && linkedEmail.customer_id ? String(linkedEmail.customer_id) : '';
+    document.getElementById('taskDialog').showModal();
+  }
+
+  document.getElementById('btnNewTask').addEventListener('click', () => openNewTaskModal(null));
+  document.getElementById('btnAddCustomEmailTask').addEventListener('click', () => openNewTaskModal(state.currentEmail));
+
+  document.getElementById('btnSaveTask').addEventListener('click', async () => {
+    const dlg = document.getElementById('taskDialog');
+    const title = document.getElementById('taskTitleInput').value.trim();
+    if (!title) {
+      showToast('Vui lòng nhập nội dung công việc.');
+      return;
+    }
+    const dueVal = document.getElementById('taskDueInput').value;
+    const remVal = document.getElementById('taskRemindInput').value;
+    await api('/api/tasks', {
+      method: 'POST',
+      json: {
+        title,
+        task_type: document.getElementById('taskTypeSelect').value,
+        priority: document.getElementById('taskPrioritySelect').value,
+        due_at: dueVal ? new Date(dueVal).toISOString() : '',
+        remind_at: remVal ? new Date(remVal).toISOString() : '',
+        description: document.getElementById('taskDescInput').value.trim(),
+        email_id: dlg.dataset.emailId ? Number(dlg.dataset.emailId) : null,
+        customer_id: dlg.dataset.customerId ? Number(dlg.dataset.customerId) : state.customerId,
+      },
+    });
+    dlg.close();
+    showToast('Đã tạo nhắc hẹn mới.');
+    if (state.selectedEmailId) selectEmail(state.selectedEmailId);
+    refreshCenterPane();
+  });
+
+  // Topbar Sync & Import
+  document.getElementById('btnSyncNow').addEventListener('click', async () => {
+    document.getElementById('connectionStatusText').textContent = 'Đang quét mail...';
+    await api('/api/sync/run', { method: 'POST', json: { async_run: true } });
+    showToast('Đang đồng bộ hộp thư và kiểm tra việc cần nhắc...');
+  });
+
+  document.getElementById('fileImportInput').addEventListener('change', async (e) => {
+    const files = e.target.files;
+    if (!files || !files.length) return;
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f);
+    showToast(`Đang nhập và phân tích ${files.length} file mail...`);
+    const res = await api('/api/import/files', { method: 'POST', body: fd });
+    e.target.value = '';
+    showToast(`Đã nhập thành công ${res.imported_count} email.`);
+    await refreshAll();
+  });
+
+  // Customer Management Dialog
+  async function populateCustomerDialog() {
+    await loadCustomers();
+    const selects = ['custTargetSelect', 'mergeSourceSelect', 'mergeTargetSelect'];
+    for (const sid of selects) {
+      const sel = document.getElementById(sid);
+      sel.replaceChildren();
+      for (const c of state.customers) {
+        const opt = document.createElement('option');
+        opt.value = String(c.id);
+        opt.textContent = `${c.display_name} (${c.email_count} mail)`;
+        sel.appendChild(opt);
+      }
+    }
+    if (state.customers.length) {
+      await loadSelectedCustomerRules();
+    }
+  }
+
+  async function loadSelectedCustomerRules() {
+    const cid = document.getElementById('custTargetSelect').value;
+    const box = document.getElementById('custRulesList');
+    box.replaceChildren();
+    if (!cid) return;
+    const data = await api(`/api/customers/${cid}`);
+    for (const r of (data.customer.rules || [])) {
+      const chip = mkEl('span', 'chip');
+      chip.style.marginRight = '6px';
+      chip.textContent = `${r.match_type}: ${r.match_value} ×`;
+      chip.style.cursor = 'pointer';
+      chip.addEventListener('click', async () => {
+        await api(`/api/customer-rules/${r.id}`, { method: 'DELETE' });
+        loadSelectedCustomerRules();
+      });
+      box.appendChild(chip);
+    }
+  }
+
+  document.getElementById('custTargetSelect').addEventListener('change', loadSelectedCustomerRules);
+  document.getElementById('btnManageCustomer').addEventListener('click', async () => {
+    await populateCustomerDialog();
+    document.getElementById('customerDialog').showModal();
+  });
+
+  document.getElementById('btnCreateCustomer').addEventListener('click', async () => {
+    const name = document.getElementById('newCustNameInput').value.trim();
+    if (!name) return;
+    await api('/api/customers', { method: 'POST', json: { display_name: name } });
+    document.getElementById('newCustNameInput').value = '';
+    await populateCustomerDialog();
+    showToast(`Đã tạo hồ sơ khách hàng ${name}.`);
+  });
+
+  document.getElementById('btnAddCustRule').addEventListener('click', async () => {
+    const cid = document.getElementById('custTargetSelect').value;
+    const mtype = document.getElementById('ruleTypeSelect').value;
+    const mval = document.getElementById('ruleValueInput').value.trim();
+    if (!cid || !mval) return;
+    await api(`/api/customers/${cid}/rules`, { method: 'POST', json: { match_type: mtype, match_value: mval } });
+    document.getElementById('ruleValueInput').value = '';
+    await loadSelectedCustomerRules();
+    showToast('Đã lưu quy tắc phân nhóm khách hàng.');
+  });
+
+  document.getElementById('btnExecuteMerge').addEventListener('click', async () => {
+    const src = Number(document.getElementById('mergeSourceSelect').value);
+    const tgt = Number(document.getElementById('mergeTargetSelect').value);
+    if (!src || !tgt || src === tgt) {
+      showToast('Vui lòng chọn 2 hồ sơ khách hàng khác nhau để gộp.');
+      return;
+    }
+    await api('/api/customers/merge', { method: 'POST', json: { source_customer_id: src, target_customer_id: tgt } });
+    showToast('Đã gộp hồ sơ khách hàng thành công.');
+    await populateCustomerDialog();
+    await refreshCenterPane();
+  });
+
+  // Daily Briefing
+  document.getElementById('btnDailyBriefing').addEventListener('click', async () => {
+    const data = await api('/api/briefing');
+    const body = document.getElementById('briefingDialogBody');
+    body.replaceChildren();
+
+    const c = data.counts || {};
+    const stats = mkEl('div', 'connector-cards');
+    const addStat = (label, val, cls = '') => {
+      const card = mkEl('div', 'card');
+      const num = mkEl('div', cls, String(val));
+      num.style.cssText = 'font-size:22px;font-weight:800;';
+      card.append(num, mkEl('div', 'helper-text', label));
+      stats.appendChild(card);
+    };
+    addStat('Tổng Email đang quản lý', c.total_emails || 0);
+    addStat('Khách gửi chưa trả lời', c.unreplied || 0);
+    addStat('Việc đang mở / Quá hạn', `${c.open_tasks || 0} (${c.overdue_tasks || 0} quá hạn)`);
+    addStat('Chờ khách phản hồi (Follow-up)', c.waiting_reply || 0);
+    body.appendChild(stats);
+
+    const hOver = mkEl('h3', 'card-title', `Việc quá hạn & sắp đến hạn (${(data.overdue_tasks || []).length + (data.upcoming_tasks || []).length})`);
+    hOver.style.margin = '16px 0 8px';
+    body.appendChild(hOver);
+    for (const t of [...(data.overdue_tasks || []), ...(data.upcoming_tasks || [])].slice(0, 10)) {
+      const row = mkEl('div', 'task-item-card');
+      row.append(
+        mkEl('strong', '', `${t.customer_name ? '[' + t.customer_name + '] ' : ''}${t.title}`),
+        mkEl('span', 'helper-text', fmtDate(t.due_at))
+      );
+      body.appendChild(row);
+    }
+
+    document.getElementById('briefingDialog').showModal();
+  });
+
+  document.getElementById('btnTestPopupFromBriefing').addEventListener('click', async () => {
+    await api('/api/reminders/test-popup', { method: 'POST' });
+    showToast('Đã kích hoạt thử cửa sổ Nhắc hẹn nổi!');
+  });
+
+  // Settings & Model Auto-Detection
+  document.getElementById('btnThemeToggle').addEventListener('click', async () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    await api('/api/settings', { method: 'PUT', json: { theme: next } });
+  });
+
+  document.getElementById('btnOpenSettings').addEventListener('click', async () => {
+    const res = await api('/api/settings');
+    const s = res.settings;
+    state.settings = s;
+    document.getElementById('setAiProvider').value = s.ai_provider || 'gemini';
+    document.getElementById('setAiModel').value = s.ai_model || 'gemini-helium';
+    document.getElementById('setMaskedKey').textContent = s.masked_api_key || 'chưa đặt';
+    document.getElementById('setAiApiKey').value = '';
+    document.getElementById('setAiBaseUrl').value = s.ai_base_url || 'http://localhost:3001/v1';
+    document.getElementById('setMyEmails').value = (s.my_emails || []).join(', ');
+    document.getElementById('setInternalDomains').value = (s.internal_domains || []).join(', ');
+    document.getElementById('setSlaHours').value = s.default_sla_reply_hours ?? 4;
+    document.getElementById('setFollowupHours').value = s.default_followup_hours ?? 24;
+    document.getElementById('setWorkStart').value = s.work_start_time || '08:00';
+    document.getElementById('setWorkEnd').value = s.work_end_time || '17:30';
+    document.getElementById('setHydrationDays').value = s.detail_hydration_days ?? 90;
+    document.getElementById('setAiScanDays').value = s.ai_scan_days ?? 7;
+    document.getElementById('setUseBusinessHours').checked = Boolean(s.use_business_hours);
+    document.getElementById('setAlertOnCc').checked = Boolean(s.alert_on_cc);
+    document.getElementById('setReminderSound').checked = Boolean(s.reminder_sound_enabled);
+    document.getElementById('setMinimizeToTray').checked = Boolean(s.minimize_to_tray_on_close);
+    document.getElementById('settingsDialog').showModal();
+  });
+
+  document.getElementById('btnReopenOnboarding').addEventListener('click', () => {
+    document.getElementById('settingsDialog').close();
+    document.getElementById('onboardingDialog').showModal();
+  });
+
+  document.getElementById('btnAutoDetectModel').addEventListener('click', async () => {
+    const logEl = document.getElementById('modelDetectLog');
+    logEl.textContent = 'Đang kiểm tra danh sách model và hạn mức thực tế...';
+    const res = await api('/api/ai/detect-best-model', {
+      method: 'POST',
+      json: {
+        ai_provider: document.getElementById('setAiProvider').value,
+        ai_api_key: document.getElementById('setAiApiKey').value.trim(),
+        ai_base_url: document.getElementById('setAiBaseUrl').value.trim(),
+      },
+    });
+    if (res.ok && res.selected_model) {
+      document.getElementById('setAiModel').value = res.selected_model;
+      logEl.textContent = `Đã chọn model mạnh nhất hoạt động tốt: ${res.selected_model}`;
+    } else {
+      logEl.textContent = `Không dò được tự động: ${res.error || 'Vui lòng kiểm tra API Key'}`;
+    }
+  });
+
+  document.getElementById('btnSaveSettings').addEventListener('click', async () => {
+    await api('/api/settings', {
+      method: 'PUT',
+      json: {
+        ai_provider: document.getElementById('setAiProvider').value,
+        ai_model: document.getElementById('setAiModel').value.trim(),
+        ai_api_key: document.getElementById('setAiApiKey').value.trim(),
+        ai_base_url: document.getElementById('setAiBaseUrl').value.trim(),
+        my_emails: document.getElementById('setMyEmails').value.split(',').map((s) => s.trim()).filter(Boolean),
+        internal_domains: document.getElementById('setInternalDomains').value.split(',').map((s) => s.trim()).filter(Boolean),
+        default_sla_reply_hours: Number(document.getElementById('setSlaHours').value || 4),
+        default_followup_hours: Number(document.getElementById('setFollowupHours').value || 24),
+        work_start_time: document.getElementById('setWorkStart').value.trim() || '08:00',
+        work_end_time: document.getElementById('setWorkEnd').value.trim() || '17:30',
+        detail_hydration_days: Number(document.getElementById('setHydrationDays').value || 90),
+        ai_scan_days: Number(document.getElementById('setAiScanDays').value || 7),
+        use_business_hours: document.getElementById('setUseBusinessHours').checked,
+        alert_on_cc: document.getElementById('setAlertOnCc').checked,
+        reminder_sound_enabled: document.getElementById('setReminderSound').checked,
+        minimize_to_tray_on_close: document.getElementById('setMinimizeToTray').checked,
+      },
+    });
+    document.getElementById('settingsDialog').close();
+    showToast('Đã lưu cài đặt hệ thống.');
+    await refreshAll();
+  });
+
+  document.getElementById('btnTestReminderPopup').addEventListener('click', async () => {
+    await api('/api/reminders/test-popup', { method: 'POST' });
+    showToast('Đã gửi tín hiệu bật cửa sổ Nhắc hẹn nổi.');
+  });
+
+  document.getElementById('btnResetProfile').addEventListener('click', async () => {
+    if (!confirm('Xóa toàn bộ dữ liệu chỉ mục cục bộ trên máy này để thiết lập người dùng mới? (Hộp thư Outlook gốc không bị ảnh hưởng)')) {
+      return;
+    }
+    await api('/api/profile/reset', { method: 'POST' });
+    location.reload();
+  });
+
+  document.getElementById('btnDismissOomBanner').addEventListener('click', () => {
+    document.getElementById('oomGuardBanner').classList.add('hidden');
+  });
+
+  // ---------------- Bootstrap & SSE Live Stream ----------------
+  async function refreshAll() {
+    const [envRes, setRes, tplRes, healthRes] = await Promise.all([
+      api('/api/environment'),
+      api('/api/settings'),
+      api('/api/templates'),
+      api('/api/health'),
+    ]);
+
+    state.environment = envRes.environment || {};
+    state.settings = setRes.settings || {};
+    state.templates = tplRes.templates || [];
+    applyTheme(state.settings.theme || 'light');
+
+    const tplSel = document.getElementById('templateSelect');
+    tplSel.replaceChildren(mkEl('option', '', '-- Chèn mẫu câu nhanh --'));
+    tplSel.firstChild.value = '';
+    for (const t of state.templates) {
+      const o = mkEl('option', '', t.title);
+      o.value = String(t.id);
+      tplSel.appendChild(o);
+    }
+
+    const accounts = envRes.accounts || [];
+    if (accounts.length) {
+      const label = accounts.map((a) => a.account_name).join(' + ');
+      const syncTime = healthRes.last_sync_at ? ` • ${fmtDate(healthRes.last_sync_at)}` : '';
+      document.getElementById('connectionStatusText').textContent = `${label}${syncTime}`;
+    } else {
+      document.getElementById('connectionStatusText').textContent = 'Chưa thiết lập hộp thư';
+    }
+
+    if (healthRes.oom_guarded) {
+      document.getElementById('oomGuardBanner').classList.remove('hidden');
+    }
+
+    updateCounts(healthRes.counts);
+    await loadCustomers();
+    await refreshCenterPane();
+
+    if (!envRes.onboarding_completed) {
+      document.getElementById('envDetectSummary').textContent = state.environment.summary || '';
+      setOnboardingConnector(state.environment.recommended_connector || 'classic_com');
+      document.getElementById('onboardingDialog').showModal();
+    }
+  }
+
+  function connectSse() {
+    const es = new EventSource('/api/events');
+    es.addEventListener('sync_started', () => {
+      document.getElementById('connectionStatusText').textContent = 'Đang đồng bộ & phân tích mail...';
+    });
+    es.addEventListener('sync_completed', async (e) => {
+      const d = JSON.parse(e.data || '{}');
+      if (d.oom_guarded) document.getElementById('oomGuardBanner').classList.remove('hidden');
+      await refreshAll();
+    });
+    es.addEventListener('counts_updated', (e) => {
+      updateCounts(JSON.parse(e.data || '{}'));
+      loadCustomers();
+    });
+    es.addEventListener('focus_email', (e) => {
+      const d = JSON.parse(e.data || '{}');
+      if (d.email_id) selectEmail(Number(d.email_id));
+    });
+    es.addEventListener('reminder_due', (e) => {
+      const d = JSON.parse(e.data || '{}');
+      const cnt = (d.items || []).length;
+      if (cnt > 0) showToast(`⏰ Có ${cnt} nhắc hẹn / công việc đã tới giờ!`);
+    });
+  }
+
+  refreshAll().then(connectSse).catch((err) => {
+    console.error(err);
+    showToast(`Lỗi khởi tạo giao diện: ${err.message}`);
+  });
+})();
