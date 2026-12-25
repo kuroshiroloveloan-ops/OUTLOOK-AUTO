@@ -41,7 +41,35 @@ _DEFAULT_TEMPLATES = [
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_iso_utc(ts_str: str) -> str:
+    """Canonicalize any ISO-8601 timestamp (Z, +07:00, .000Z, or naive local) to UTC YYYY-MM-DDTHH:MM:SSZ."""
+    s = (ts_str or "").strip()
+    if not s:
+        return ""
+    local_tz = datetime.now(timezone.utc).astimezone().tzinfo or timezone.utc
+    try:
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            dt = datetime.fromisoformat(f"{s}T00:00:00").replace(tzinfo=local_tz)
+        else:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=local_tz)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return s
+
+
+def _local_day_bounds_utc(day_yyyy_mm_dd: str) -> tuple[str, str]:
+    local_tz = datetime.now(timezone.utc).astimezone().tzinfo or timezone.utc
+    start_local = datetime.fromisoformat(f"{day_yyyy_mm_dd[:10]}T00:00:00").replace(tzinfo=local_tz)
+    end_local = datetime.fromisoformat(f"{day_yyyy_mm_dd[:10]}T23:59:59").replace(tzinfo=local_tz)
+    return (
+        start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
 
 
 class Database:
@@ -588,19 +616,20 @@ class Database:
             ensure_ascii=False,
         )
         raw_meta_str = json.dumps(header.raw_meta or {}, ensure_ascii=False)
+        rec_utc = normalize_iso_utc(header.received_at_iso)
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id, body_status, customer_id, recipients_json FROM emails WHERE message_uid = ?",
+                "SELECT id, body_status, customer_id, direction, is_direct_to_me, thread_key, recipients_json FROM emails WHERE message_uid = ?",
                 (header.message_uid,),
             ).fetchone()
             if existing:
                 eid = int(existing["id"])
-                keep_cust = customer_id if customer_id is not None else existing["customer_id"]
-                keep_recips = (
-                    existing["recipients_json"]
-                    if existing["body_status"] == "hydrated"
-                    else recipients_payload
-                )
+                is_hydrated = existing["body_status"] == "hydrated"
+                keep_cust = existing["customer_id"] if (is_hydrated and existing["customer_id"] is not None) else (customer_id if customer_id is not None else existing["customer_id"])
+                keep_dir = existing["direction"] if is_hydrated else direction
+                keep_direct = int(existing["is_direct_to_me"]) if is_hydrated else int(is_direct_to_me)
+                keep_tkey = existing["thread_key"] if (is_hydrated and existing["thread_key"]) else thread_key
+                keep_recips = existing["recipients_json"] if is_hydrated else recipients_payload
                 self._conn.execute(
                     """
                     UPDATE emails
@@ -616,9 +645,9 @@ class Database:
                         int(header.importance),
                         int(header.has_attachments),
                         keep_cust,
-                        direction,
-                        int(is_direct_to_me),
-                        thread_key,
+                        keep_dir,
+                        keep_direct,
+                        keep_tkey,
                         keep_recips,
                         eid,
                     ),
@@ -654,7 +683,7 @@ class Database:
                     header.sender_name,
                     header.sender_email.strip().lower(),
                     recipients_payload,
-                    header.received_at_iso,
+                    rec_utc,
                     int(header.is_unread),
                     int(header.importance),
                     int(header.has_attachments),
@@ -850,7 +879,7 @@ class Database:
     def search_emails_fts(
         self, query: str, customer_id: int | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
-        tokens = [re.sub(r'[^\w\-]', '', tok) for tok in query.strip().split()]
+        tokens = [re.sub(r'[^\w\-]', '', tok).strip("-") for tok in query.strip().split()]
         tokens = [t for t in tokens if t]
         if not tokens:
             return self.list_emails(customer_id=customer_id, limit=limit)
@@ -902,16 +931,18 @@ class Database:
         elif view == "urgent":
             clauses.append("(e.ai_priority IN ('urgent', 'high') OR e.importance = 2)")
         elif view == "today":
-            today_prefix = datetime.now().strftime("%Y-%m-%d")
-            clauses.append("substr(e.received_at, 1, 10) = ?")
-            params.append(today_prefix)
+            start_u, end_u = _local_day_bounds_utc(datetime.now().strftime("%Y-%m-%d"))
+            clauses.append("e.received_at >= ? AND e.received_at <= ?")
+            params.extend([start_u, end_u])
 
         if date_from:
+            s_from = _local_day_bounds_utc(date_from)[0] if len(date_from) == 10 else normalize_iso_utc(date_from)
             clauses.append("e.received_at >= ?")
-            params.append(date_from)
+            params.append(s_from)
         if date_to:
+            s_to = _local_day_bounds_utc(date_to)[1] if len(date_to) == 10 else normalize_iso_utc(date_to)
             clauses.append("e.received_at <= ?")
-            params.append(date_to)
+            params.append(s_to)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
@@ -931,26 +962,32 @@ class Database:
         self, items: list[dict[str, Any]], view: str, date_from: str, date_to: str
     ) -> list[dict[str, Any]]:
         out = []
-        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        today_s, today_e = _local_day_bounds_utc(datetime.now().strftime("%Y-%m-%d"))
+        s_from = (_local_day_bounds_utc(date_from)[0] if len(date_from) == 10 else normalize_iso_utc(date_from)) if date_from else ""
+        s_to = (_local_day_bounds_utc(date_to)[1] if len(date_to) == 10 else normalize_iso_utc(date_to)) if date_to else ""
         for it in items:
+            rec = str(it.get("received_at", ""))
             if view == "unreplied" and it.get("reply_state") != "unreplied":
                 continue
             if view == "waiting_reply" and it.get("reply_state") != "waiting_reply":
                 continue
             if view == "internal" and it.get("direction") != "internal":
                 continue
+            if view == "urgent" and not (it.get("ai_priority") in ("urgent", "high") or it.get("importance") == 2):
+                continue
             if view == "has_attachments" and not (it.get("real_attachment_count", 0) > 0 or it.get("has_attachments")):
                 continue
-            if view == "today" and not str(it.get("received_at", "")).startswith(today_prefix):
+            if view == "today" and not (today_s <= rec <= today_e):
                 continue
-            if date_from and str(it.get("received_at", "")) < date_from:
+            if s_from and rec < s_from:
                 continue
-            if date_to and str(it.get("received_at", "")) > date_to:
+            if s_to and rec > s_to:
                 continue
             out.append(it)
         return out
 
     def list_emails_needing_hydration(self, since_iso: str, limit: int = 50) -> list[dict[str, Any]]:
+        since_utc = normalize_iso_utc(since_iso)
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -958,11 +995,12 @@ class Database:
                 WHERE body_status = 'preview_only' AND received_at >= ?
                 ORDER BY received_at DESC LIMIT ?
                 """,
-                (since_iso, limit),
+                (since_utc, limit),
             ).fetchall()
             return [self._email_row_to_dict(r) for r in rows]
 
     def list_emails_needing_analysis(self, since_iso: str, limit: int = 30) -> list[dict[str, Any]]:
+        since_utc = normalize_iso_utc(since_iso)
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -970,7 +1008,7 @@ class Database:
                 WHERE ai_status = 'pending' AND received_at >= ?
                 ORDER BY received_at DESC LIMIT ?
                 """,
-                (since_iso, limit),
+                (since_utc, limit),
             ).fetchall()
             return [self._email_row_to_dict(r) for r in rows]
 
@@ -1080,7 +1118,8 @@ class Database:
         customer_id: int | None = None,
         source: str = "manual",
     ) -> int:
-        effective_remind = remind_at or due_at
+        due_utc = normalize_iso_utc(due_at)
+        effective_remind = normalize_iso_utc(remind_at) or due_utc
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -1096,7 +1135,7 @@ class Database:
                     description.strip(),
                     task_type,
                     priority,
-                    due_at,
+                    due_utc,
                     effective_remind,
                     effective_remind,
                     source,
@@ -1190,6 +1229,7 @@ class Database:
             return [dict(r) for r in rows]
 
     def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
+        now_utc = normalize_iso_utc(now_iso)
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -1202,28 +1242,30 @@ class Database:
                   AND t.next_remind_at <= ?
                 ORDER BY t.next_remind_at ASC
                 """,
-                (now_iso,),
+                (now_utc,),
             ).fetchall()
             return [dict(r) for r in rows]
 
     def snooze_task(self, task_id: int, next_remind_iso: str) -> None:
+        next_utc = normalize_iso_utc(next_remind_iso)
         with self._lock:
             self._conn.execute(
                 "UPDATE tasks SET status = 'snoozed', next_remind_at = ? WHERE id = ?",
-                (next_remind_iso, task_id),
+                (next_utc, task_id),
             )
             self._conn.commit()
 
     def advance_task_nudge(self, task_id: int, next_remind_iso: str) -> None:
+        next_utc = normalize_iso_utc(next_remind_iso)
         with self._lock:
             self._conn.execute(
                 "UPDATE tasks SET status = 'pending', next_remind_at = ? WHERE id = ? AND status IN ('pending', 'snoozed')",
-                (next_remind_iso, task_id),
+                (next_utc, task_id),
             )
             self._conn.commit()
 
     def complete_task(self, task_id: int, completed_iso: str | None = None) -> None:
-        ts = completed_iso or _now_iso()
+        ts = normalize_iso_utc(completed_iso) if completed_iso else _now_iso()
         with self._lock:
             self._conn.execute(
                 "UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?",
@@ -1245,8 +1287,10 @@ class Database:
             cur = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not cur:
                 return
-            new_remind = remind_at if remind_at is not None else cur["remind_at"]
-            new_next = remind_at if remind_at is not None else cur["next_remind_at"]
+            norm_due = normalize_iso_utc(due_at) if due_at is not None else cur["due_at"]
+            norm_rem = normalize_iso_utc(remind_at) if remind_at is not None else None
+            new_remind = norm_rem if norm_rem is not None else cur["remind_at"]
+            new_next = norm_rem if norm_rem is not None else cur["next_remind_at"]
             self._conn.execute(
                 """
                 UPDATE tasks
@@ -1257,7 +1301,7 @@ class Database:
                 (
                     title.strip() if title is not None else cur["title"],
                     priority if priority is not None else cur["priority"],
-                    due_at if due_at is not None else cur["due_at"],
+                    norm_due,
                     new_remind,
                     new_next,
                     description if description is not None else cur["description"],
@@ -1302,12 +1346,14 @@ class Database:
             self._conn.commit()
 
     def get_dashboard_counts(self, now_iso: str | None = None) -> dict[str, int]:
-        ts = now_iso or _now_iso()
-        today_prefix = ts[:10]
+        ts_utc = normalize_iso_utc(now_iso) if now_iso else _now_iso()
+        local_day = datetime.now().strftime("%Y-%m-%d")
+        today_s, today_e = _local_day_bounds_utc(local_day)
         with self._lock:
             total_emails = self._conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
             today_emails = self._conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE substr(received_at, 1, 10) = ?", (today_prefix,)
+                "SELECT COUNT(*) FROM emails WHERE received_at >= ? AND received_at <= ?",
+                (today_s, today_e),
             ).fetchone()[0]
             unreplied = self._conn.execute(
                 "SELECT COUNT(*) FROM emails WHERE reply_state = 'unreplied'"
@@ -1320,7 +1366,7 @@ class Database:
             ).fetchone()[0]
             overdue_tasks = self._conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND due_at != '' AND due_at < ?",
-                (ts,),
+                (ts_utc,),
             ).fetchone()[0]
             appointments = self._conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND task_type = 'appointment'"

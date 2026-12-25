@@ -28,11 +28,12 @@ def normalize_thread_key(subject: str, customer_id: int | None) -> str:
 def _parse_iso_dt(iso_str: str, fallback_dt: datetime) -> datetime:
     if not iso_str:
         return fallback_dt
+    target_tz = fallback_dt.tzinfo or timezone.utc
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=fallback_dt.tzinfo or timezone.utc)
-        return dt
+            dt = dt.replace(tzinfo=target_tz)
+        return dt.astimezone(target_tz)
     except Exception:
         return fallback_dt
 
@@ -94,11 +95,14 @@ def recompute_thread_states_and_sla_tasks(
         cust_sla, is_vip = cust_sla_map.get(cust_id, (0.0, False)) if cust_id else (0.0, False)
         target_sla_h = cust_sla if cust_sla > 0 else float(settings.default_sla_reply_hours)
 
+        from datetime import timedelta
+
+        ai_window_cutoff = now - timedelta(days=max(1, int(settings.ai_scan_days or 7)))
         if latest["direction"] == "inbound":
             eligible_recipient = bool(latest["is_direct_to_me"]) or bool(settings.alert_on_cc)
             is_newsletter = latest["ai_category"] == "fyi_newsletter"
             needs_reply = bool(latest["needs_user_reply"]) or (
-                latest["ai_status"] == "pending" and not is_newsletter
+                latest["ai_status"] == "pending" and rec_dt >= ai_window_cutoff and not is_newsletter
             )
             if eligible_recipient and needs_reply and not is_newsletter:
                 elapsed_h = working_hours_elapsed(rec_dt, now, schedule)
@@ -147,6 +151,10 @@ def recompute_thread_states_and_sla_tasks(
                         source="sla_tracker",
                     )
                     waiting_count += 1
+            else:
+                if latest["reply_state"] == "waiting_reply":
+                    _set_email_reply_state(db, latest["id"], "none")
+                _complete_auto_tasks_for_email(db, latest["id"], "followup", now.isoformat(timespec="seconds"))
 
     return {
         "unreplied": unreplied_count,

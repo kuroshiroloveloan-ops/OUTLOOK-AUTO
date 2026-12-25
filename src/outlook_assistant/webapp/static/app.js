@@ -21,6 +21,7 @@
     onboardingConnector: 'classic_com',
     discoveredFolders: [],
     graphTokenBundle: '',
+    graphPollTimer: null,
     downloadContext: { mode: 'attachments', attachmentIds: [], emailIds: [] },
     lastSavedFolder: '',
     environment: {},
@@ -75,10 +76,21 @@
 
   function fmtDate(iso) {
     if (!iso) return '';
-    const s = String(iso);
-    const today = new Date().toISOString().slice(0, 10);
-    if (s.startsWith(today)) return s.slice(11, 16);
-    return s.slice(0, 16).replace('T', ' ');
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const isToday = d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (isToday) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function isPastDue(iso) {
+    if (!iso) return false;
+    const t = new Date(iso).getTime();
+    return !Number.isNaN(t) && t < Date.now();
   }
 
   function fmtBytes(bytes) {
@@ -160,10 +172,12 @@
   }
 
   // ---------------- Center List Modes ----------------
-  async function refreshCenterPane() {
-    state.checkedEmailIds.clear();
-    state.checkedGalleryAttIds.clear();
-    document.getElementById('chkSelectAll').checked = false;
+  async function refreshCenterPane(preserveSelection = false) {
+    if (!preserveSelection) {
+      state.checkedEmailIds.clear();
+      state.checkedGalleryAttIds.clear();
+      document.getElementById('chkSelectAll').checked = false;
+    }
     updateBatchBar();
 
     const isAttGallery = state.view === 'attachments_gallery';
@@ -275,9 +289,8 @@
       return;
     }
 
-    const nowIso = new Date().toISOString();
     for (const t of state.tasks) {
-      const isOverdue = t.due_at && t.due_at < nowIso;
+      const isOverdue = isPastDue(t.due_at);
       const card = mkEl('div', 'mail-row');
       const inner = mkEl('div', 'mail-row-body');
 
@@ -380,7 +393,9 @@
   // ---------------- Right Detail Inspector ----------------
   async function selectEmail(emailId) {
     state.selectedEmailId = emailId;
-    renderEmailList();
+    if (!['tasks_board', 'appointments', 'attachments_gallery'].includes(state.view)) {
+      renderEmailList();
+    }
     const data = await api(`/api/emails/${emailId}?hydrate=true`);
     const em = data.email;
     state.currentEmail = em;
@@ -426,7 +441,10 @@
       chip.addEventListener('click', () => {
         document.getElementById('globalSearchInput').value = refCode;
         state.searchQuery = refCode;
+        state.customerId = null;
+        state.customerName = '';
         state.view = 'all';
+        refreshNavigationHighlight();
         refreshCenterPane();
       });
       refsRow.appendChild(chip);
@@ -487,10 +505,9 @@
       box.appendChild(mkEl('div', 'helper-text', 'Chưa có nhắc hẹn nào gắn với mail này. Bạn có thể bấm "+ Nhắc sau 30p" hoặc "+ Đặt lịch hẹn".'));
       return;
     }
-    const nowIso = new Date().toISOString();
     for (const t of tasks) {
       const isDone = t.status === 'completed';
-      const isOverdue = !isDone && t.due_at && t.due_at < nowIso;
+      const isOverdue = !isDone && isPastDue(t.due_at);
       const row = mkEl('div', 'task-item-card' + (isOverdue ? ' overdue' : ''));
       const left = mkEl('div');
       const title = mkEl('div', '', (isDone ? '✓ ' : '') + t.title);
@@ -640,7 +657,17 @@
     document.getElementById('onbOpenAiCompatRow').classList.toggle('hidden', p !== 'openai_compat');
   });
 
+  function stopGraphPollTimer() {
+    if (state.graphPollTimer) {
+      clearInterval(state.graphPollTimer);
+      state.graphPollTimer = null;
+    }
+  }
+
+  document.getElementById('onboardingDialog').addEventListener('close', stopGraphPollTimer);
+
   document.getElementById('btnStartGraphDeviceCode').addEventListener('click', async () => {
+    stopGraphPollTimer();
     const cid = document.getElementById('onbGraphClientId').value.trim();
     const tenant = document.getElementById('onbGraphTenant').value.trim() || 'common';
     const st = document.getElementById('graphDeviceCodeStatus');
@@ -650,15 +677,23 @@
         json: { client_id: cid, tenant },
       });
       st.textContent = dc.message || `Mở ${dc.verification_uri} và nhập mã: ${dc.user_code}`;
-      const timer = setInterval(async () => {
-        const poll = await api('/api/connectors/graph/poll-token', {
-          method: 'POST',
-          json: { client_id: cid, device_code: dc.device_code, tenant },
-        });
-        if (poll.access_token) {
-          clearInterval(timer);
-          state.graphTokenBundle = JSON.stringify(poll);
-          st.textContent = 'Đăng nhập Microsoft 365 thành công! Hãy bấm Bước 2 bên dưới.';
+      state.graphPollTimer = setInterval(async () => {
+        try {
+          const poll = await api('/api/connectors/graph/poll-token', {
+            method: 'POST',
+            json: { client_id: cid, device_code: dc.device_code, tenant },
+          });
+          if (poll.access_token) {
+            stopGraphPollTimer();
+            state.graphTokenBundle = JSON.stringify(poll);
+            st.textContent = 'Đăng nhập Microsoft 365 thành công! Hãy bấm Bước 2 bên dưới.';
+          } else if (['expired_token', 'authorization_declined', 'bad_verification_code'].includes(poll.error)) {
+            stopGraphPollTimer();
+            st.textContent = `Phiên đăng nhập kết thúc: ${poll.error}`;
+          }
+        } catch (pollErr) {
+          stopGraphPollTimer();
+          st.textContent = `Lỗi kiểm tra OAuth: ${pollErr.message}`;
         }
       }, 4500);
     } catch (err) {
@@ -1215,12 +1250,19 @@
     location.reload();
   });
 
+  document.getElementById('btnRetryOomGuard').addEventListener('click', async () => {
+    await api('/api/connectors/reset-oom-guard', { method: 'POST' });
+    document.getElementById('oomGuardBanner').classList.add('hidden');
+    await api('/api/sync/run', { method: 'POST', json: { async_run: true } });
+    showToast('Đã mở lại chế độ nạp chi tiết thân mail và bắt đầu đồng bộ...');
+  });
+
   document.getElementById('btnDismissOomBanner').addEventListener('click', () => {
     document.getElementById('oomGuardBanner').classList.add('hidden');
   });
 
   // ---------------- Bootstrap & SSE Live Stream ----------------
-  async function refreshAll() {
+  async function refreshAll(preserveSelection = false) {
     const [envRes, setRes, tplRes, healthRes] = await Promise.all([
       api('/api/environment'),
       api('/api/settings'),
@@ -1257,7 +1299,7 @@
 
     updateCounts(healthRes.counts);
     await loadCustomers();
-    await refreshCenterPane();
+    await refreshCenterPane(preserveSelection);
 
     if (!envRes.onboarding_completed) {
       document.getElementById('envDetectSummary').textContent = state.environment.summary || '';
@@ -1274,7 +1316,8 @@
     es.addEventListener('sync_completed', async (e) => {
       const d = JSON.parse(e.data || '{}');
       if (d.oom_guarded) document.getElementById('oomGuardBanner').classList.remove('hidden');
-      await refreshAll();
+      const hasChecked = state.checkedEmailIds.size > 0 || state.checkedGalleryAttIds.size > 0;
+      await refreshAll(hasChecked);
     });
     es.addEventListener('counts_updated', (e) => {
       updateCounts(JSON.parse(e.data || '{}'));

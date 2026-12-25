@@ -8,6 +8,9 @@ _DPAPI_PREFIX = "dpapi:"
 
 _FORBIDDEN_TAGS = {
     "script",
+    "style",
+    "svg",
+    "math",
     "iframe",
     "frame",
     "frameset",
@@ -25,9 +28,12 @@ _FORBIDDEN_TAGS = {
     "noscript",
 }
 
-_URL_ATTRS = {"href", "src", "action", "formaction", "xlink:href", "background", "poster"}
-_DANGEROUS_URI_RE = re.compile(r"^\s*(?:javascript|vbscript)\s*:|^\s*data\s*:\s*text/html", re.IGNORECASE)
-_DANGEROUS_STYLE_RE = re.compile(r"expression\s*\(|javascript\s*:|vbscript\s*:|@import", re.IGNORECASE)
+_URL_ATTRS = {"href", "src", "srcset", "action", "formaction", "xlink:href", "background", "poster"}
+_SAFE_SCHEME_RE = re.compile(
+    r"^(?:https?://|mailto:|tel:|cid:|#|/|data:image/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$)",
+    re.IGNORECASE,
+)
+_DANGEROUS_STYLE_RE = re.compile(r"expression\s*\(|javascript\s*:|vbscript\s*:|@import|url\s*\(", re.IGNORECASE)
 
 
 def dpapi_encrypt(plaintext: str) -> str:
@@ -59,8 +65,24 @@ def dpapi_decrypt(token: str) -> str:
         return ""
 
 
+def _is_safe_url_value(attr_name: str, raw_val: str) -> bool:
+    compact = re.sub(r"[\x00-\x20]+", "", raw_val or "")
+    if not compact:
+        return True
+    if attr_name == "srcset":
+        for candidate in raw_val.split(","):
+            tok = candidate.strip().split()[0] if candidate.strip() else ""
+            tok_compact = re.sub(r"[\x00-\x20]+", "", tok)
+            if tok_compact and ":" in tok_compact and not tok_compact.lower().startswith(("http://", "https://")):
+                return False
+        return True
+    if ":" not in compact:
+        return True
+    return bool(_SAFE_SCHEME_RE.match(compact))
+
+
 def sanitize_email_html(raw_html: str) -> str:
-    """Sanitize untrusted email HTML by stripping scripts, iframes, event handlers, and unsafe URLs."""
+    """Sanitize untrusted email HTML by stripping scripts, styles, SVGs, iframes, event handlers, and unsafe URLs."""
     if not raw_html or not raw_html.strip():
         return ""
 
@@ -82,11 +104,11 @@ def sanitize_email_html(raw_html: str) -> str:
                 continue
 
             val_str = " ".join(attr_val) if isinstance(attr_val, list) else str(attr_val or "")
-            if lower_attr in _URL_ATTRS and _DANGEROUS_URI_RE.search(val_str):
+            if lower_attr in _URL_ATTRS and not _is_safe_url_value(lower_attr, val_str):
                 attrs_to_remove.append(attr_name)
                 continue
 
-            if lower_attr == "style" and _DANGEROUS_STYLE_RE.search(val_str):
+            if lower_attr == "style" and _DANGEROUS_STYLE_RE.search(re.sub(r"[\x00-\x20]+", "", val_str)):
                 attrs_to_remove.append(attr_name)
                 continue
 

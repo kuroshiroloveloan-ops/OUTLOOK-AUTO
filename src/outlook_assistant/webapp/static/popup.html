@@ -61,7 +61,14 @@
         meta.className = 'rem-meta';
         const parts = [];
         if (item.customer_name) parts.push(`Khách: ${item.customer_name}`);
-        if (item.due_at) parts.push(`Hạn: ${item.due_at.replace('T', ' ').slice(0, 16)}`);
+    if (item.due_at) {
+          const d = new Date(item.due_at);
+          const pad = (n) => String(n).padStart(2, '0');
+          const localLbl = Number.isNaN(d.getTime())
+            ? item.due_at.replace('T', ' ').slice(0, 16)
+            : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+          parts.push(`Hạn: ${localLbl}`);
+        }
         if (item.email_subject) parts.push(`Mail: ${item.email_subject}`);
         meta.textContent = parts.join(' • ');
 

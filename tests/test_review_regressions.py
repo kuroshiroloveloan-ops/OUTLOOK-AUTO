@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from outlook_assistant.analyzer import analyze_email_offline
+from outlook_assistant.config import AppSettings, save_settings
+from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
+from outlook_assistant.customer_resolver import (
+    classify_participants_and_resolve_customer,
+    merge_customers,
+)
+from outlook_assistant.db import Database, normalize_iso_utc
+from outlook_assistant.exporters import sanitize_windows_filename
+from outlook_assistant.followup_tracker import (
+    normalize_thread_key,
+    recompute_thread_states_and_sla_tasks,
+)
+from outlook_assistant.models import RawAttachmentMeta, RawMailDetail, RawMailHeader
+from outlook_assistant.security import sanitize_email_html
+from outlook_assistant.webapp.app import create_app
+
+TZ_VN = timezone(timedelta(hours=7))
+
+
+def test_critical1_classic_com_eml_export_prevents_temp_attachment_path_traversal(tmp_path: Path) -> None:
+    saved_paths: list[Path] = []
+
+    def fake_rpc(cmd: str, payload: dict, timeout: float = 5.0) -> dict:
+        if cmd == "save_attachment":
+            p = Path(payload["dest_path"])
+            saved_paths.append(p)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"SAFE-CONTENT")
+            return {"ok": True, "dest_path": str(p)}
+        return {"ok": True}
+
+    conn = ClassicOutlookComConnector(rpc_runner=fake_rpc)
+    export_dir = tmp_path / "chosen_export"
+    evil_record = {
+        "store_id": "s1",
+        "entry_id": "e1",
+        "subject": "Test export",
+        "sender_email": "a@b.com",
+        "body_text": "Hello",
+        "attachments": [
+            {"att_index": 1, "filename": r"..\..\..\evil_startup.bat", "is_inline_noise": False},
+        ],
+    }
+    out_eml = conn.export_message_to(evil_record, "eml", export_dir / "safe.eml")
+    assert out_eml.is_file()
+    assert len(saved_paths) == 1
+    # Temp attachment MUST NOT escape into parent directories of export_dir
+    assert "evil_startup.bat" == saved_paths[0].name or saved_paths[0].name.endswith("evil_startup.bat")
+    assert export_dir.parent not in saved_paths[0].parents or saved_paths[0].parent != tmp_path.parent
+    assert not (tmp_path.parent / "evil_startup.bat").exists()
+    assert not saved_paths[0].exists()  # cleaned up after building EML
+
+
+def test_critical2_mixed_utc_z_and_local_offset_timestamps_compare_accurately(tmp_path: Path) -> None:
+    db = Database(tmp_path / "assistant.db")
+    # 15:30+07:00 == 08:30Z
+    assert normalize_iso_utc("2026-12-25T15:30:00+07:00") == "2026-12-25T08:30:00Z"
+    assert normalize_iso_utc("2026-12-25T08:30:00.000Z") == "2026-12-25T08:30:00Z"
+
+    # Frontend creates task using UTC .000Z string for 15:30+07:00 (08:30Z)
+    tid = db.create_task(
+        title="Họp chốt đơn lúc 15:30 chiều",
+        due_at="2026-12-25T08:30:00.000Z",
+        remind_at="2026-12-25T08:30:00.000Z",
+    )
+    # Scheduler checking at 15:00+07:00 (08:00Z) MUST NOT fire 30 minutes early!
+    assert db.list_due_reminders("2026-12-25T15:00:00+07:00") == []
+    # Scheduler checking at 15:31+07:00 (08:31Z) MUST fire!
+    due = db.list_due_reminders("2026-12-25T15:31:00+07:00")
+    assert [t["id"] for t in due] == [tid]
+
+
+def test_critical3_header_resync_preserves_hydrated_customer_cc_and_thread_key(tmp_path: Path) -> None:
+    db = Database(tmp_path / "assistant.db")
+    acc_id = db.upsert_account("Classic", "classic_com", "me@firm.vn", {}, "")
+    c1 = db.upsert_customer("UNHYDRATED GUESS", primary_domain="guess.com")
+    c_real = db.upsert_customer("REAL HYDRATED CLIENT", primary_domain="realclient.com")
+
+    hdr = RawMailHeader(
+        message_uid="msg-hyd-1",
+        connector_type="classic_com",
+        store_id="s1",
+        folder_id="f1",
+        entry_id="e1",
+        internet_msg_id="<h1@real>",
+        in_reply_to="",
+        conversation_topic="Order 55",
+        subject="Order 55",
+        sender_name="Sender",
+        sender_email="s@guess.com",
+    )
+    eid = db.upsert_email_header(acc_id, hdr, c1, "inbound", True, "cust:1:order 55")
+
+    # Hydrate with true CC-only & real customer
+    detail = RawMailDetail(header=hdr, body_text="Full body", body_status="hydrated")
+    db.save_email_detail(
+        eid,
+        detail,
+        customer_id=c_real,
+        direction="outbound_teammate",
+        is_direct_to_me=False,
+        thread_key=f"cust:{c_real}:order 55",
+    )
+
+    # Subsequent Tier 1 header re-sync passes unhydrated fallback values -> MUST NOT overwrite hydrated identity!
+    db.upsert_email_header(acc_id, hdr, c1, "inbound", True, "cust:1:order 55")
+    saved = db.get_email(eid)
+    assert saved["customer_id"] == c_real
+    assert saved["direction"] == "outbound_teammate"
+    assert saved["is_direct_to_me"] == 0
+    assert saved["thread_key"] == f"cust:{c_real}:order 55"
+
+
+def test_important1_and_2_merge_updates_thread_key_and_old_pending_mails_do_not_alarm(tmp_path: Path) -> None:
+    db = Database(tmp_path / "assistant.db")
+    acc_id = db.upsert_account("Classic", "classic_com", "me@firm.vn", {}, "")
+    settings = AppSettings(my_emails=["me@firm.vn"], internal_domains=["firm.vn"], ai_scan_days=7)
+    now_dt = datetime(2026, 12, 25, 15, 0, tzinfo=TZ_VN)
+
+    c_main = db.upsert_customer("PIONEER", primary_domain="pioneer.example")
+    c_fwd = db.upsert_customer("FORWARDER", primary_domain="fwd.example")
+
+    # Old unanalyzed email (30 days old, ai_status='pending') MUST NOT trigger unreplied SLA alarm
+    old_iso = (now_dt - timedelta(days=30)).isoformat(timespec="seconds")
+    e_old = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="old-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="eo1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Old FYI",
+            subject="Old FYI",
+            sender_name="P",
+            sender_email="p@pioneer.example",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso=old_iso,
+        ),
+        c_main,
+        "inbound",
+        True,
+        normalize_thread_key("Old FYI", c_main),
+    )
+    recompute_thread_states_and_sla_tasks(db, settings, now_dt=now_dt)
+    assert db.get_email(e_old)["reply_state"] != "unreplied"
+
+    # Thread split across c_fwd (inbound question) and c_main (outbound reply), then merged!
+    t_in = (now_dt - timedelta(hours=6)).isoformat(timespec="seconds")
+    t_out = (now_dt - timedelta(hours=5)).isoformat(timespec="seconds")
+    e_in = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="merge-in",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="emi",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Booking PO-77",
+            subject="Booking PO-77",
+            sender_name="Fwd",
+            sender_email="op@fwd.example",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso=t_in,
+        ),
+        c_fwd,
+        "inbound",
+        True,
+        normalize_thread_key("Booking PO-77", c_fwd),
+    )
+    db.save_email_analysis(e_in, "analyzed", "Ask", "shipping_docs", "high", [], "", needs_user_reply=True)
+
+    db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="merge-out",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f2",
+            entry_id="emo",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Booking PO-77",
+            subject="RE: Booking PO-77",
+            sender_name="Me",
+            sender_email="me@firm.vn",
+            to_recipients=[{"name": "P", "email": "p@pioneer.example"}],
+            received_at_iso=t_out,
+        ),
+        c_main,
+        "outbound",
+        False,
+        normalize_thread_key("RE: Booking PO-77", c_main),
+    )
+
+    merge_customers(db, target_customer_id=c_main, source_customer_id=c_fwd)
+    recompute_thread_states_and_sla_tasks(db, settings, now_dt=now_dt)
+    assert db.get_email(e_in)["reply_state"] == "replied"
+
+
+def test_important3_and_6_marketing_order_not_dropped_and_html_sanitizer_blocks_svg_style_tab_uri() -> None:
+    rec_dt = datetime(2026, 12, 25, 10, 0, tzinfo=TZ_VN)
+    order = analyze_email_offline(
+        subject="Urgent quotation for our Q1 marketing campaign PO-2026-88",
+        body_text="Please send quotation for 500 promotional speaker units before 16:00 tomorrow.",
+        attachment_texts="",
+        direction="inbound",
+        received_at=rec_dt,
+        sender_email="buyer@retail-client.com",
+    )
+    assert order.category != "fyi_newsletter"
+    assert order.needs_user_reply is True
+    assert len(order.tasks) == 1
+
+    dirty_html = """
+    <style>.meta { display: none !important; }</style>
+    <svg onload="alert(1)"><script>alert(2)</script></svg>
+    <a href="java&#x09;script:alert(3)">Tab JS</a>
+    <img src="data:image/svg+xml;base64,PHN2Zz4=" srcset="javascript:alert(4)">
+    <p>Safe text</p>
+    """
+    clean = sanitize_email_html(dirty_html)
+    assert "<style" not in clean.lower()
+    assert "<svg" not in clean.lower()
+    assert "script:" not in clean.lower()
+    assert "data:image/svg" not in clean.lower()
+    assert "srcset" not in clean.lower()
+    assert "Safe text" in clean
+    assert sanitize_windows_filename("CON.tar.gz") == "_CON.tar.gz"
+
+
+def test_important7_and_11_csrf_origin_guard_open_folder_dir_only_and_settings_whitelist(tmp_path: Path) -> None:
+    save_settings(tmp_path, AppSettings(onboarding_completed=True))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    # Cross-origin POST from external website MUST be blocked with 403
+    r_csrf = client.post("/api/profile/reset", headers={"Origin": "https://evil.example.com"})
+    assert r_csrf.status_code == 403
+
+    # open-folder MUST reject regular files (preventing arbitrary .exe/.bat execution via os.startfile)
+    some_file = tmp_path / "script.bat"
+    some_file.write_text("@echo off", encoding="utf-8")
+    r_file = client.post("/api/desktop/open-folder", json={"path": str(some_file)})
+    assert r_file.status_code == 400
+
+    # PUT /api/settings MUST ignore method names like effective_ai_api_key
+    r_set = client.put(
+        "/api/settings",
+        json={"effective_ai_api_key": "hacked", "detail_hydration_days": -50},
+    )
+    assert r_set.status_code == 200
+    assert r_set.json()["settings"]["detail_hydration_days"] >= 1

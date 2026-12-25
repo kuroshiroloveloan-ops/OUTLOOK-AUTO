@@ -243,13 +243,11 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
             limit = int(payload.get("limit") or 300)
 
             folder = ns.GetFolderFromID(folder_id, store_id) if store_id else ns.GetFolderFromID(folder_id)
-            jet_filter = ""
+            since_utc = ""
             if since_iso:
-                try:
-                    dt = datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
-                    jet_filter = f"[ReceivedTime] >= '{dt.strftime('%m/%d/%Y %H:%M')}'"
-                except Exception:
-                    jet_filter = ""
+                from outlook_assistant.db import normalize_iso_utc
+
+                since_utc = normalize_iso_utc(since_iso)
 
             optional_props = [
                 _PROP_HASATTACH,
@@ -262,10 +260,7 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 _PROP_TEXT_PREVIEW,
             ]
 
-            try:
-                tbl2 = folder.GetTable(jet_filter, 0) if jet_filter else folder.GetTable()
-            except Exception:
-                tbl2 = folder.GetTable()
+            tbl2 = folder.GetTable()
             tbl2.Columns.RemoveAll()
             base_cols = [
                 "EntryID",
@@ -309,6 +304,11 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 raw_sender_addr = str(row_map.get(_PROP_SENDER_EMAIL) or "").strip()
                 sender_email = normalize_email(raw_smtp) or normalize_email(raw_sender_addr)
                 rec_iso = _com_dt_to_iso(row_map.get("ReceivedTime") or row_map.get("CreationTime"))
+                if since_utc and rec_iso:
+                    from outlook_assistant.db import normalize_iso_utc
+
+                    if normalize_iso_utc(rec_iso) < since_utc:
+                        break
                 disp_to = str(row_map.get(_PROP_DISPLAY_TO) or "").strip()
                 disp_cc = str(row_map.get(_PROP_DISPLAY_CC) or "").strip()
 
@@ -727,20 +727,28 @@ class ClassicOutlookComConnector(MailConnector):
             dest_path.write_text(build_html_export_from_record(message_ref), encoding="utf-8")
             return dest_path
 
-        # .eml export: gather attachments via temp buffer if present
+        # .eml export: gather attachments inside an isolated temporary directory with sanitized filenames
+        import tempfile
+        import uuid
+        from outlook_assistant.exporters import sanitize_windows_filename
+
         atts_bytes: list[tuple[str, bytes]] = []
-        for att in message_ref.get("attachments") or []:
-            if att.get("is_inline_noise"):
-                continue
-            tmp_att = dest_path.parent / f".tmp_att_{att['att_index']}_{att['filename']}"
-            try:
-                self.save_attachment_to(message_ref, int(att["att_index"]), tmp_att)
-                if tmp_att.is_file():
-                    atts_bytes.append((str(att["filename"]), tmp_att.read_bytes()))
-            except Exception:
-                pass
-            finally:
-                tmp_att.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="owa_eml_att_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            for att in message_ref.get("attachments") or []:
+                if att.get("is_inline_noise"):
+                    continue
+                raw_fname = str(att.get("filename") or f"attachment_{att.get('att_index', 1)}.bin")
+                safe_fname = sanitize_windows_filename(raw_fname)
+                tmp_att = tmp_dir / f"tmp_{uuid.uuid4().hex}_{safe_fname}"
+                try:
+                    self.save_attachment_to(message_ref, int(att["att_index"]), tmp_att)
+                    if tmp_att.is_file():
+                        atts_bytes.append((safe_fname, tmp_att.read_bytes()))
+                except Exception:
+                    pass
+                finally:
+                    tmp_att.unlink(missing_ok=True)
 
         eml_data = build_eml_bytes_from_record(message_ref, atts_bytes)
         dest_path.write_bytes(eml_data)

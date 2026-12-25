@@ -16,8 +16,12 @@ _EXCLUDED_MODEL_RE = re.compile(
 )
 _DEPRECATED_GEMINI_RE = re.compile(r"^gemini-(?:1\.|2\.0|4-argon)", re.IGNORECASE)
 
-_NEWSLETTER_RE = re.compile(
-    r"\b(?:unsubscribe|newsletter|promotional|marketing|no-?reply|noreply|do[-_]?not[-_]?reply|hủy đăng ký|bản tin khuyến mãi)\b",
+_BULK_SENDER_RE = re.compile(
+    r"(?:^|[._\-+])(?:no-?reply|noreply|do[-_]?not[-_]?reply|mailer-daemon|newsletter|bounces?)@",
+    re.IGNORECASE,
+)
+_UNSUBSCRIBE_BODY_RE = re.compile(
+    r"\b(?:unsubscribe|click here to opt[- ]?out)\b|hủy đăng ký nhận tin|bản tin khuyến mãi",
     re.IGNORECASE,
 )
 _URGENT_RE = re.compile(
@@ -345,7 +349,16 @@ def analyze_email_offline(
     att = (attachment_texts or "").strip()
     combined = f"{subj}\n{body[:3000]}\n{att[:2000]}".strip()
 
-    if _NEWSLETTER_RE.search(sender_email) or _NEWSLETTER_RE.search(combined):
+    if _BULK_SENDER_RE.search(sender_email or "") and _UNSUBSCRIBE_BODY_RE.search(combined):
+        is_bulk_newsletter = True
+    elif _BULK_SENDER_RE.search(sender_email or "") and not _ACTION_REQUEST_RE.search(combined):
+        is_bulk_newsletter = True
+    elif _UNSUBSCRIBE_BODY_RE.search(combined) and not _PO_REF_RE.search(combined):
+        is_bulk_newsletter = True
+    else:
+        is_bulk_newsletter = False
+
+    if is_bulk_newsletter:
         return AnalysisResult(
             summary=f"Thông báo / bản tin tự động: {subj[:100]}",
             category="fyi_newsletter",

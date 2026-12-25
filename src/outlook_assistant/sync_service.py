@@ -59,6 +59,9 @@ class SyncService:
     def oom_guarded(self) -> bool:
         return self._classic_com.oom_guarded
 
+    def reset_oom_guard(self) -> None:
+        self._classic_com.reset_circuit_breaker()
+
     def get_connector_for_account(self, account_row: dict[str, Any] | None) -> MailConnector | None:
         if not account_row:
             return None
@@ -78,10 +81,19 @@ class SyncService:
                 use_ssl=bool(cfg.get("use_ssl", True)),
             )
         if ctype == "graph_oauth":
+            acc_id = int(account_row["id"])
             return GraphOAuthConnector(
                 client_id=str(cfg.get("client_id") or ""),
                 token_bundle_json=secret,
                 tenant=str(cfg.get("tenant") or "common"),
+                on_token_refreshed=lambda new_secret: self.db.upsert_account(
+                    account_name=str(account_row.get("account_name") or "Microsoft 365"),
+                    connector_type="graph_oauth",
+                    email_address=str(account_row.get("email_address") or ""),
+                    config=cfg,
+                    secret=new_secret,
+                    account_id=acc_id,
+                ),
             )
         return None
 
@@ -174,10 +186,15 @@ class SyncService:
             to_analyze = self.db.list_emails_needing_analysis(ai_cutoff, limit=30)
             model_before = settings.ai_model
             for em in to_analyze:
-                self._analyze_email_row(int(em["id"]), settings, accounts, now)
-                analyzed_count += 1
+                try:
+                    self._analyze_email_row(int(em["id"]), settings, accounts, now)
+                    analyzed_count += 1
+                except Exception as exc:
+                    errors.append(f"analyze #{em.get('id')}: {exc}")
             if settings.ai_model != model_before:
-                save_settings(self.data_dir, settings)
+                latest_settings = load_settings(self.data_dir)
+                latest_settings.ai_model = settings.ai_model
+                save_settings(self.data_dir, latest_settings)
 
             # Step 4: Bidirectional SLA & Follow-up Tracker
             sla_stats = recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
@@ -260,10 +277,13 @@ class SyncService:
                         save_attachment_from_eml(sp, att_idx, dest)
                     elif sp.suffix.lower() == ".msg":
                         save_attachment_from_msg(sp, att_idx, dest)
-                elif conn is not None:
+                elif conn is not None and not getattr(conn, "oom_guarded", False):
                     conn.save_attachment_to(email_full, att_idx, dest)
 
-            txt = extract_with_temp_cleanup(temp_dir=temp_dir, filename=fname, loader_fn=_loader, max_chars=8000)
+            try:
+                txt = extract_with_temp_cleanup(temp_dir=temp_dir, filename=fname, loader_fn=_loader, max_chars=8000)
+            except Exception:
+                txt = ""
             self.db.set_cached_attachment_text(cache_key, txt)
             self.db.update_attachment_extracted_text(int(email_full["id"]), att_idx, txt)
             if txt:
@@ -495,6 +515,12 @@ class SyncService:
         organize_by_customer: bool = False,
     ) -> BatchExportReport:
         fmt_low = fmt.strip().lower().lstrip(".")
+        if fmt_low not in {"eml", "msg", "html", "xlsx"}:
+            return BatchExportReport(
+                ok=False,
+                errors=[f"Định dạng xuất không hợp lệ: {fmt}"],
+                target_dir=str(target_dir),
+            )
         target_dir.mkdir(parents=True, exist_ok=True)
         email_rows = [e for eid in email_ids if (e := self.db.get_email(int(eid))) is not None]
         if not email_rows:

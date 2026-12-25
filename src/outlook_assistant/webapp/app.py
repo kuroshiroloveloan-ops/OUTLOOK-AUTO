@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
 import threading
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from outlook_assistant.analyzer import detect_best_gemini_model
@@ -103,6 +104,25 @@ def create_app(
     app.state.scheduler = scheduler
     app.state.event_bus = bus
     app.state.data_dir = data_dir
+
+    _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
+
+    @app.middleware("http")
+    async def _loopback_csrf_guard(request: Request, call_next):
+        if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
+            if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+                return JSONResponse({"ok": False, "error": "Blocked cross-site request"}, status_code=403)
+            origin = request.headers.get("origin", "").strip()
+            if origin:
+                parsed_host = (urlparse(origin).hostname or "").lower()
+                if parsed_host not in _ALLOWED_LOCAL_HOSTS:
+                    return JSONResponse({"ok": False, "error": "Blocked untrusted Origin"}, status_code=403)
+            referer = request.headers.get("referer", "").strip()
+            if referer and not origin:
+                ref_host = (urlparse(referer).hostname or "").lower()
+                if ref_host and ref_host not in _ALLOWED_LOCAL_HOSTS:
+                    return JSONResponse({"ok": False, "error": "Blocked untrusted Referer"}, status_code=403)
+        return await call_next(request)
 
     if start_background_scheduler:
         scheduler.start()
@@ -305,6 +325,8 @@ def create_app(
         d["has_effective_api_key"] = bool(settings.effective_ai_api_key())
         return {"ok": True, "settings": d}
 
+    _SETTINGS_MUTABLE_FIELDS = {f.name for f in fields(AppSettings)} - {"ai_api_key"}
+
     @app.put("/api/settings")
     def api_update_settings(payload: dict[str, Any]) -> dict[str, Any]:
         settings = load_settings(data_dir)
@@ -314,13 +336,24 @@ def create_app(
                     settings.ai_api_key = str(val).strip()
                 elif payload.get("clear_api_key"):
                     settings.ai_api_key = ""
-            elif hasattr(settings, key):
+            elif key in _SETTINGS_MUTABLE_FIELDS:
                 setattr(settings, key, val)
 
+        settings.detail_hydration_days = max(1, int(settings.detail_hydration_days or 90))
+        settings.ai_scan_days = max(1, int(settings.ai_scan_days or 7))
+        settings.sync_interval_seconds = max(30, int(settings.sync_interval_seconds or 60))
+        settings.default_sla_reply_hours = max(0.25, float(settings.default_sla_reply_hours or 4.0))
+        settings.default_followup_hours = max(0.5, float(settings.default_followup_hours or 24.0))
+        settings.reminder_repeat_minutes = max(5, int(settings.reminder_repeat_minutes or 30))
         settings.ai_enabled = settings.ai_provider != "offline"
         save_settings(data_dir, settings)
         recompute_thread_states_and_sla_tasks(db, settings)
         return api_get_settings()
+
+    @app.post("/api/connectors/reset-oom-guard")
+    def api_reset_oom_guard() -> dict[str, Any]:
+        sync_service.reset_oom_guard()
+        return {"ok": True, "oom_guarded": sync_service.oom_guarded}
 
     @app.post("/api/ai/detect-best-model")
     def api_detect_best_model(payload: dict[str, Any]) -> dict[str, Any]:
@@ -383,10 +416,15 @@ def create_app(
     @app.post("/api/desktop/open-folder")
     def api_open_folder(payload: dict[str, Any]) -> dict[str, Any]:
         target = str(payload.get("path") or "").strip()
-        if target and Path(target).exists():
-            open_file_or_url_on_windows(target)
-            return {"ok": True}
-        raise HTTPException(404, "Thư mục không tồn tại.")
+        if not target:
+            raise HTTPException(400, "Đường dẫn thư mục trống.")
+        p = Path(target)
+        if not p.exists():
+            raise HTTPException(404, "Thư mục không tồn tại.")
+        if not p.is_dir():
+            raise HTTPException(400, "Chỉ cho phép mở thư mục, không mở trực tiếp file thực thi.")
+        open_file_or_url_on_windows(str(p))
+        return {"ok": True}
 
     @app.post("/api/desktop/focus-email")
     def api_focus_email(payload: dict[str, Any]) -> dict[str, Any]:
@@ -564,6 +602,8 @@ def create_app(
         target_id = int(payload["target_customer_id"])
         source_id = int(payload["source_customer_id"])
         merge_customers(db, target_customer_id=target_id, source_customer_id=source_id)
+        recompute_thread_states_and_sla_tasks(db, load_settings(data_dir))
+        bus.publish("counts_updated", db.get_dashboard_counts())
         return {"ok": True}
 
     @app.post("/api/customers/{customer_id}/rules")
@@ -707,16 +747,18 @@ def create_app(
 
     @app.get("/api/briefing")
     def api_daily_briefing() -> dict[str, Any]:
-        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        counts = db.get_dashboard_counts(now_iso)
+        from outlook_assistant.db import normalize_iso_utc
+
+        now_utc = normalize_iso_utc(datetime.now(timezone.utc).isoformat())
+        counts = db.get_dashboard_counts(now_utc)
         open_tasks = db.list_tasks(status_filter="open", limit=20)
-        overdue = [t for t in open_tasks if t.get("due_at") and str(t["due_at"]) < now_iso]
-        upcoming = [t for t in open_tasks if not (t.get("due_at") and str(t["due_at"]) < now_iso)][:10]
+        overdue = [t for t in open_tasks if t.get("due_at") and str(t["due_at"]) < now_utc]
+        upcoming = [t for t in open_tasks if not (t.get("due_at") and str(t["due_at"]) < now_utc)][:10]
         unreplied_emails = db.list_emails(view="unreplied", limit=10)
         top_customers = db.list_customers_with_stats()[:8]
         return {
             "ok": True,
-            "generated_at": now_iso,
+            "generated_at": now_utc,
             "counts": counts,
             "overdue_tasks": overdue,
             "upcoming_tasks": upcoming,

@@ -155,9 +155,11 @@ def classify_participants_and_resolve_customer(
         if to_emails_set:
             is_direct_to_me = bool(to_emails_set & my_set)
         else:
-            # Display-name fallback if SMTP address wasn't exposed yet
-            cc_emails_set = {e for e, _ in cc_parsed if e}
-            is_direct_to_me = not bool(cc_emails_set & my_set)
+            # Display-name fallback for unhydrated headers without SMTP addresses:
+            # Only treat as direct-to-me if a display name in To matches one of my_emails / local-parts
+            my_tokens = set(my_set) | {me.split("@", 1)[0].lower() for me in my_set if "@" in me}
+            to_names_low = " ; ".join(n.lower() for _, n in to_parsed if n)
+            is_direct_to_me = any(tok and tok in to_names_low for tok in my_tokens) if to_names_low else False
 
     # 1. Check explicit customer_rules first (subject_keyword -> email -> domain)
     rules = db.list_customer_rules()
@@ -209,11 +211,20 @@ def merge_customers(db: Database, target_customer_id: int, source_customer_id: i
     if not src or not tgt:
         return
 
+    from outlook_assistant.followup_tracker import normalize_thread_key
+
     with db._lock:
         db._conn.execute(
             "UPDATE emails SET customer_id = ? WHERE customer_id = ?",
             (target_customer_id, source_customer_id),
         )
+        moved_rows = db._conn.execute(
+            "SELECT id, subject FROM emails WHERE customer_id = ?",
+            (target_customer_id,),
+        ).fetchall()
+        for mr in moved_rows:
+            new_tkey = normalize_thread_key(str(mr["subject"] or ""), target_customer_id)
+            db._conn.execute("UPDATE emails SET thread_key = ? WHERE id = ?", (new_tkey, int(mr["id"])))
         db._conn.execute(
             "UPDATE tasks SET customer_id = ? WHERE customer_id = ?",
             (target_customer_id, source_customer_id),

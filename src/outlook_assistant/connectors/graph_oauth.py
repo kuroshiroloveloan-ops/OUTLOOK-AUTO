@@ -48,25 +48,46 @@ def exchange_microsoft_device_code(client_id: str, device_code: str, tenant: str
 class GraphOAuthConnector(MailConnector):
     connector_type = "graph_oauth"
 
-    def __init__(self, client_id: str, token_bundle_json: str, tenant: str = "common") -> None:
+    def __init__(
+        self,
+        client_id: str,
+        token_bundle_json: str,
+        tenant: str = "common",
+        on_token_refreshed: Any = None,
+    ) -> None:
         import json
+        import time
 
         self.client_id = client_id.strip()
         self.tenant = (tenant or "common").strip()
+        self._on_token_refreshed = on_token_refreshed
+        self._verified_until: float = 0.0
         try:
             self._tokens = json.loads(token_bundle_json) if token_bundle_json else {}
         except Exception:
             self._tokens = {"access_token": token_bundle_json}
+        if self._tokens.get("expires_at"):
+            try:
+                self._verified_until = float(self._tokens["expires_at"]) - 60.0
+            except Exception:
+                self._verified_until = 0.0
 
     def _access_token(self, http: httpx.Client) -> str:
+        import json
+        import time
+
         acc = str(self._tokens.get("access_token") or "")
         ref = str(self._tokens.get("refresh_token") or "")
+        now_m = time.time()
+        if acc and now_m < self._verified_until:
+            return acc
         if acc:
             probe = http.get(
                 "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
                 headers={"Authorization": f"Bearer {acc}"},
             )
             if probe.status_code == 200:
+                self._verified_until = now_m + 300.0
                 return acc
         if ref and self.client_id:
             t_resp = http.post(
@@ -80,7 +101,14 @@ class GraphOAuthConnector(MailConnector):
             )
             if t_resp.status_code == 200:
                 new_t = t_resp.json()
+                new_t["expires_at"] = now_m + float(new_t.get("expires_in") or 3600)
                 self._tokens.update(new_t)
+                self._verified_until = float(new_t["expires_at"]) - 60.0
+                if callable(self._on_token_refreshed):
+                    try:
+                        self._on_token_refreshed(json.dumps(self._tokens, ensure_ascii=False))
+                    except Exception:
+                        pass
                 return str(new_t.get("access_token") or "")
         return acc
 

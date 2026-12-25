@@ -381,3 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.smoke_test:
             inst_file.unlink(missing_ok=True)
         bg_server.stop()
+        try:
+            app.state.db.close()
+        except Exception:
+            pass

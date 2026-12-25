@@ -36,8 +36,9 @@ def sanitize_windows_filename(name: str, fallback: str = "file") -> str:
     p = Path(cleaned)
     stem = p.stem
     suffix = p.suffix
-    if stem.upper() in _RESERVED_WIN_NAMES:
-        stem = f"_{stem}"
+    first_token = cleaned.split(".", 1)[0]
+    if stem.upper() in _RESERVED_WIN_NAMES or first_token.upper() in _RESERVED_WIN_NAMES:
+        return f"_{cleaned}"[:165]
     stem = stem[:140].rstrip(" .") or fallback
     return f"{stem}{suffix[:20]}"
 
@@ -225,6 +226,13 @@ def build_ics_calendar_file(task_row: dict[str, Any], dest_path: Path) -> Path:
     return dest_path
 
 
+def _safe_excel_str(val: Any) -> str:
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@"):
+        return f"'{s}"
+    return s
+
+
 def batch_export_emails_to_xlsx(
     email_rows: list[dict[str, Any]],
     dest_path: Path,
@@ -262,16 +270,16 @@ def batch_export_emails_to_xlsx(
         refs = r.get("extracted_refs") or []
         ws.append(
             [
-                str(r.get("received_at") or ""),
-                str(r.get("customer_name") or "Chưa phân nhóm"),
-                str(r.get("direction") or ""),
-                str(r.get("reply_state") or ""),
-                str(r.get("ai_priority") or "normal"),
-                str(r.get("sender_name") or ""),
-                str(r.get("sender_email") or ""),
-                str(r.get("subject") or ""),
-                str(r.get("ai_summary") or r.get("preview_text") or ""),
-                ", ".join(refs) if isinstance(refs, list) else str(refs),
+                _safe_excel_str(r.get("received_at") or ""),
+                _safe_excel_str(r.get("customer_name") or "Chưa phân nhóm"),
+                _safe_excel_str(r.get("direction") or ""),
+                _safe_excel_str(r.get("reply_state") or ""),
+                _safe_excel_str(r.get("ai_priority") or "normal"),
+                _safe_excel_str(r.get("sender_name") or ""),
+                _safe_excel_str(r.get("sender_email") or ""),
+                _safe_excel_str(r.get("subject") or ""),
+                _safe_excel_str(r.get("ai_summary") or r.get("preview_text") or ""),
+                _safe_excel_str(", ".join(refs) if isinstance(refs, list) else str(refs)),
             ]
         )
 
@@ -286,13 +294,13 @@ def batch_export_emails_to_xlsx(
             ws_t.append(
                 [
                     t.get("id", ""),
-                    str(t.get("status") or ""),
-                    str(t.get("task_type") or ""),
-                    str(t.get("priority") or ""),
-                    str(t.get("customer_name") or ""),
-                    str(t.get("title") or ""),
-                    str(t.get("due_at") or ""),
-                    str(t.get("next_remind_at") or ""),
+                    _safe_excel_str(t.get("status") or ""),
+                    _safe_excel_str(t.get("task_type") or ""),
+                    _safe_excel_str(t.get("priority") or ""),
+                    _safe_excel_str(t.get("customer_name") or ""),
+                    _safe_excel_str(t.get("title") or ""),
+                    _safe_excel_str(t.get("due_at") or ""),
+                    _safe_excel_str(t.get("next_remind_at") or ""),
                 ]
             )
 
