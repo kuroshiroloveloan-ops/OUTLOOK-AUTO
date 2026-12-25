@@ -1,0 +1,1342 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+from typing import Any
+
+from outlook_assistant.models import RawAttachmentMeta, RawMailDetail, RawMailHeader
+from outlook_assistant.security import dpapi_decrypt, dpapi_encrypt, sanitize_email_html
+
+_DEFAULT_TEMPLATES = [
+    (
+        "Xác nhận đã nhận yêu cầu (Tiếng Việt)",
+        "vi",
+        "Chào Anh/Chị,\n\nMình đã nhận được email và thông tin đính kèm của bên mình. Mình đang kiểm tra chi tiết với bộ phận liên quan và sẽ phản hồi lại Anh/Chị sớm nhất.\n\nTrân trọng,",
+    ),
+    (
+        "Gửi báo giá / chứng từ (Tiếng Việt)",
+        "vi",
+        "Chào Anh/Chị,\n\nMình xin gửi đính kèm hồ sơ / báo giá theo yêu cầu của Quý công ty. Nhờ Anh/Chị kiểm tra và xác nhận lại giúp mình nhé.\n\nTrân trọng,",
+    ),
+    (
+        "Nhắc xác nhận đơn / lịch hàng (Follow-up TV)",
+        "vi",
+        "Chào Anh/Chị,\n\nMình xin phép hỏi thăm tiến độ kiểm tra nội dung ở email trước để bên mình chủ động sắp xếp kế hoạch kịp tiến độ cho bên mình ạ.\n\nTrân trọng,",
+    ),
+    (
+        "Acknowledge Receipt (English)",
+        "en",
+        "Dear Team,\n\nThank you for your email. We have safely received your message and documents, and we are reviewing the details now. We will get back to you with a confirmation shortly.\n\nBest regards,",
+    ),
+    (
+        "Polite Follow-up on Pending Confirmation (English)",
+        "en",
+        "Dear Team,\n\nI hope you are having a great week. Just following up gently on our previous email regarding the schedule/documents below. Could you kindly confirm at your earliest convenience so we can lock in the arrangement on time?\n\nBest regards,",
+    ),
+]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._init_schema()
+            self._seed_defaults()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_name TEXT NOT NULL,
+                connector_type TEXT NOT NULL,
+                email_address TEXT NOT NULL DEFAULT '',
+                config_json TEXT NOT NULL DEFAULT '{}',
+                encrypted_secret_blob TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS monitored_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                connector_type TEXT NOT NULL,
+                store_id TEXT NOT NULL DEFAULT '',
+                store_name TEXT NOT NULL DEFAULT '',
+                folder_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                folder_role TEXT NOT NULL DEFAULT 'inbox',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync_at TEXT NOT NULL DEFAULT '',
+                sync_cursor TEXT NOT NULL DEFAULT '',
+                UNIQUE(account_id, store_id, folder_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                display_name TEXT NOT NULL,
+                primary_domain TEXT NOT NULL DEFAULT '',
+                is_vip INTEGER NOT NULL DEFAULT 0,
+                sla_reply_hours REAL NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                color_tag TEXT NOT NULL DEFAULT '#0D9488',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_customers_domain ON customers(primary_domain);
+
+            CREATE TABLE IF NOT EXISTS customer_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                match_type TEXT NOT NULL, -- 'email' | 'domain' | 'subject_keyword'
+                match_value TEXT NOT NULL,
+                UNIQUE(match_type, match_value)
+            );
+
+            CREATE TABLE IF NOT EXISTS emails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                message_uid TEXT NOT NULL UNIQUE,
+                connector_type TEXT NOT NULL,
+                store_id TEXT NOT NULL DEFAULT '',
+                folder_id TEXT NOT NULL DEFAULT '',
+                entry_id TEXT NOT NULL DEFAULT '',
+                internet_msg_id TEXT NOT NULL DEFAULT '',
+                in_reply_to TEXT NOT NULL DEFAULT '',
+                thread_key TEXT NOT NULL DEFAULT '',
+                customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                direction TEXT NOT NULL DEFAULT 'inbound',
+                is_direct_to_me INTEGER NOT NULL DEFAULT 1,
+                subject TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                sender_email TEXT NOT NULL DEFAULT '',
+                recipients_json TEXT NOT NULL DEFAULT '{}',
+                received_at TEXT NOT NULL DEFAULT '',
+                is_unread INTEGER NOT NULL DEFAULT 0,
+                importance INTEGER NOT NULL DEFAULT 1,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                real_attachment_count INTEGER NOT NULL DEFAULT 0,
+                preview_text TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                body_html TEXT NOT NULL DEFAULT '',
+                body_status TEXT NOT NULL DEFAULT 'preview_only',
+                ai_status TEXT NOT NULL DEFAULT 'pending',
+                ai_summary TEXT NOT NULL DEFAULT '',
+                ai_category TEXT NOT NULL DEFAULT '',
+                ai_priority TEXT NOT NULL DEFAULT 'normal',
+                needs_user_reply INTEGER NOT NULL DEFAULT 0,
+                expects_their_reply INTEGER NOT NULL DEFAULT 0,
+                extracted_refs_json TEXT NOT NULL DEFAULT '[]',
+                suggested_reply TEXT NOT NULL DEFAULT '',
+                reply_state TEXT NOT NULL DEFAULT 'none',
+                raw_meta_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_emails_customer ON emails(customer_id, received_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_emails_thread ON emails(thread_key, received_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_emails_reply_state ON emails(reply_state);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_id INTEGER NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
+                att_index INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                ext TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                content_id TEXT NOT NULL DEFAULT '',
+                is_inline_noise INTEGER NOT NULL DEFAULT 0,
+                extracted_text TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL DEFAULT '',
+                UNIQUE(email_id, att_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments(email_id);
+
+            CREATE TABLE IF NOT EXISTS attachment_text_cache (
+                cache_key TEXT PRIMARY KEY,
+                extracted_text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_id INTEGER REFERENCES emails(id) ON DELETE CASCADE,
+                customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                task_type TEXT NOT NULL DEFAULT 'todo',
+                priority TEXT NOT NULL DEFAULT 'normal',
+                due_at TEXT NOT NULL DEFAULT '',
+                remind_at TEXT NOT NULL DEFAULT '',
+                next_remind_at TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                source TEXT NOT NULL DEFAULT 'manual',
+                synced_to_outlook INTEGER NOT NULL DEFAULT 0,
+                completed_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_status_remind ON tasks(status, next_remind_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_email ON tasks(email_id);
+
+            CREATE TABLE IF NOT EXISTS reply_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                language TEXT NOT NULL DEFAULT 'vi',
+                body_template TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
+                subject,
+                sender_name,
+                sender_email,
+                body_text,
+                ai_summary,
+                attachment_names,
+                attachment_texts,
+                tokenize='unicode61'
+            );
+            """
+        )
+        self._conn.commit()
+
+    def _seed_defaults(self) -> None:
+        cnt = self._conn.execute("SELECT COUNT(*) FROM reply_templates").fetchone()[0]
+        if cnt == 0:
+            now = _now_iso()
+            self._conn.executemany(
+                "INSERT INTO reply_templates(title, language, body_template, created_at) VALUES (?, ?, ?, ?)",
+                [(title, lang, body, now) for title, lang, body in _DEFAULT_TEMPLATES],
+            )
+            self._conn.commit()
+
+    def reset_profile(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                DELETE FROM emails_fts;
+                DELETE FROM tasks;
+                DELETE FROM attachments;
+                DELETE FROM attachment_text_cache;
+                DELETE FROM emails;
+                DELETE FROM customer_rules;
+                DELETE FROM customers;
+                DELETE FROM monitored_folders;
+                DELETE FROM accounts;
+                """
+            )
+            self._conn.commit()
+
+    # ---------------- Accounts & Folders ----------------
+    def upsert_account(
+        self,
+        account_name: str,
+        connector_type: str,
+        email_address: str = "",
+        config: dict[str, Any] | None = None,
+        secret: str = "",
+        account_id: int | None = None,
+        enabled: bool = True,
+    ) -> int:
+        enc_secret = dpapi_encrypt(secret) if secret else ""
+        cfg_json = json.dumps(config or {}, ensure_ascii=False)
+        email_norm = email_address.strip().lower()
+        with self._lock:
+            if account_id is not None:
+                existing = self._conn.execute(
+                    "SELECT encrypted_secret_blob FROM accounts WHERE id = ?", (account_id,)
+                ).fetchone()
+                keep_secret = enc_secret if secret else (existing["encrypted_secret_blob"] if existing else "")
+                self._conn.execute(
+                    """
+                    UPDATE accounts
+                    SET account_name = ?, connector_type = ?, email_address = ?,
+                        config_json = ?, encrypted_secret_blob = ?, enabled = ?
+                    WHERE id = ?
+                    """,
+                    (account_name, connector_type, email_norm, cfg_json, keep_secret, int(enabled), account_id),
+                )
+                self._conn.commit()
+                return account_id
+
+            existing_same = self._conn.execute(
+                "SELECT id, encrypted_secret_blob FROM accounts WHERE connector_type = ? AND email_address = ?",
+                (connector_type, email_norm),
+            ).fetchone()
+            if existing_same:
+                aid = int(existing_same["id"])
+                keep_secret = enc_secret if secret else existing_same["encrypted_secret_blob"]
+                self._conn.execute(
+                    """
+                    UPDATE accounts
+                    SET account_name = ?, config_json = ?, encrypted_secret_blob = ?, enabled = ?
+                    WHERE id = ?
+                    """,
+                    (account_name, cfg_json, keep_secret, int(enabled), aid),
+                )
+                self._conn.commit()
+                return aid
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO accounts(account_name, connector_type, email_address, config_json, encrypted_secret_blob, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (account_name, connector_type, email_norm, cfg_json, enc_secret, int(enabled), _now_iso()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_account(self, account_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            return self._account_row_to_dict(row) if row else None
+
+    def list_accounts(self, only_enabled: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM accounts"
+        if only_enabled:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+            return [self._account_row_to_dict(r) for r in rows]
+
+    def delete_account(self, account_id: int) -> None:
+        with self._lock:
+            email_ids = [
+                r[0]
+                for r in self._conn.execute("SELECT id FROM emails WHERE account_id = ?", (account_id,)).fetchall()
+            ]
+            for eid in email_ids:
+                self._conn.execute("DELETE FROM emails_fts WHERE rowid = ?", (eid,))
+            self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            self._conn.commit()
+
+    def _account_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["config"] = json.loads(d.get("config_json") or "{}")
+        enc = d.pop("encrypted_secret_blob", "")
+        d["secret"] = dpapi_decrypt(enc) if enc else ""
+        d["has_secret"] = bool(enc)
+        return d
+
+    def upsert_monitored_folder(
+        self,
+        account_id: int,
+        connector_type: str,
+        store_id: str,
+        store_name: str,
+        folder_id: str,
+        folder_path: str,
+        folder_role: str = "inbox",
+        enabled: bool = True,
+    ) -> int:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO monitored_folders(
+                    account_id, connector_type, store_id, store_name, folder_id, folder_path, folder_role, enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, store_id, folder_id) DO UPDATE SET
+                    store_name = excluded.store_name,
+                    folder_path = excluded.folder_path,
+                    folder_role = excluded.folder_role,
+                    enabled = excluded.enabled
+                """,
+                (account_id, connector_type, store_id, store_name, folder_id, folder_path, folder_role, int(enabled)),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM monitored_folders WHERE account_id = ? AND store_id = ? AND folder_id = ?",
+                (account_id, store_id, folder_id),
+            ).fetchone()
+            self._conn.commit()
+            return int(row["id"])
+
+    def replace_monitored_folders(self, account_id: int, connector_type: str, folders: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE monitored_folders SET enabled = 0 WHERE account_id = ?", (account_id,))
+            for f in folders:
+                self.upsert_monitored_folder(
+                    account_id=account_id,
+                    connector_type=connector_type,
+                    store_id=str(f.get("store_id", "")),
+                    store_name=str(f.get("store_name", "")),
+                    folder_id=str(f.get("folder_id", "")),
+                    folder_path=str(f.get("folder_path", "")),
+                    folder_role=str(f.get("folder_role", "inbox")),
+                    enabled=bool(f.get("enabled", True)),
+                )
+
+    def list_monitored_folders(self, account_id: int | None = None, only_enabled: bool = True) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if only_enabled:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM monitored_folders {where} ORDER BY id ASC", params).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_folder_sync_state(self, folder_row_id: int, last_sync_at: str, sync_cursor: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE monitored_folders SET last_sync_at = ?, sync_cursor = ? WHERE id = ?",
+                (last_sync_at, sync_cursor, folder_row_id),
+            )
+            self._conn.commit()
+
+    # ---------------- Customers & Rules ----------------
+    def upsert_customer(
+        self,
+        display_name: str,
+        primary_domain: str = "",
+        is_vip: bool = False,
+        sla_reply_hours: float = 0.0,
+        notes: str = "",
+        color_tag: str = "#0D9488",
+    ) -> int:
+        dom = primary_domain.strip().lower()
+        clean_name = display_name.strip() or dom or "Khách hàng chưa đặt tên"
+        with self._lock:
+            if dom:
+                existing = self._conn.execute(
+                    "SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)
+                ).fetchone()
+                if existing:
+                    return int(existing["id"])
+            existing_name = self._conn.execute(
+                "SELECT id FROM customers WHERE lower(display_name) = ?", (clean_name.lower(),)
+            ).fetchone()
+            if existing_name:
+                return int(existing_name["id"])
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO customers(display_name, primary_domain, is_vip, sla_reply_hours, notes, color_tag, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clean_name, dom, int(is_vip), float(sla_reply_hours), notes, color_tag, _now_iso()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_customer(self, customer_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["rules"] = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM customer_rules WHERE customer_id = ? ORDER BY id ASC", (customer_id,)
+                ).fetchall()
+            ]
+            return d
+
+    def update_customer(
+        self,
+        customer_id: int,
+        display_name: str | None = None,
+        is_vip: bool | None = None,
+        sla_reply_hours: float | None = None,
+        notes: str | None = None,
+        color_tag: str | None = None,
+    ) -> None:
+        with self._lock:
+            cur_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            if not cur_row:
+                return
+            self._conn.execute(
+                """
+                UPDATE customers
+                SET display_name = ?, is_vip = ?, sla_reply_hours = ?, notes = ?, color_tag = ?
+                WHERE id = ?
+                """,
+                (
+                    display_name.strip() if display_name is not None else cur_row["display_name"],
+                    int(is_vip) if is_vip is not None else cur_row["is_vip"],
+                    float(sla_reply_hours) if sla_reply_hours is not None else cur_row["sla_reply_hours"],
+                    notes if notes is not None else cur_row["notes"],
+                    color_tag if color_tag is not None else cur_row["color_tag"],
+                    customer_id,
+                ),
+            )
+            self._conn.commit()
+
+    def add_customer_rule(self, customer_id: int, match_type: str, match_value: str) -> int:
+        val_norm = match_value.strip().lower().lstrip("@") if match_type == "domain" else match_value.strip().lower()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO customer_rules(customer_id, match_type, match_value)
+                VALUES (?, ?, ?)
+                ON CONFLICT(match_type, match_value) DO UPDATE SET customer_id = excluded.customer_id
+                """,
+                (customer_id, match_type, val_norm),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM customer_rules WHERE match_type = ? AND match_value = ?",
+                (match_type, val_norm),
+            ).fetchone()
+            self._conn.commit()
+            return int(row["id"])
+
+    def delete_customer_rule(self, rule_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM customer_rules WHERE id = ?", (rule_id,))
+            self._conn.commit()
+
+    def list_customer_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM customer_rules ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def find_customer_by_domain(self, domain: str) -> int | None:
+        dom = domain.strip().lower().lstrip("@")
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)).fetchone()
+            return int(row["id"]) if row else None
+
+    def list_customers_with_stats(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    c.*,
+                    COUNT(DISTINCT e.id) AS email_count,
+                    SUM(CASE WHEN e.reply_state = 'unreplied' THEN 1 ELSE 0 END) AS unreplied_count,
+                    SUM(CASE WHEN e.reply_state = 'waiting_reply' THEN 1 ELSE 0 END) AS waiting_count,
+                    MAX(e.received_at) AS last_email_at,
+                    (
+                        SELECT COUNT(*) FROM tasks t
+                        WHERE t.customer_id = c.id AND t.status IN ('pending', 'snoozed')
+                    ) AS open_task_count
+                FROM customers c
+                LEFT JOIN emails e ON e.customer_id = c.id
+                GROUP BY c.id
+                ORDER BY c.is_vip DESC, unreplied_count DESC, last_email_at DESC, c.display_name ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------------- Emails, Attachments & FTS5 ----------------
+    def _refresh_email_fts(self, email_id: int) -> None:
+        row = self._conn.execute(
+            "SELECT subject, sender_name, sender_email, body_text, preview_text, ai_summary FROM emails WHERE id = ?",
+            (email_id,),
+        ).fetchone()
+        self._conn.execute("DELETE FROM emails_fts WHERE rowid = ?", (email_id,))
+        if not row:
+            return
+        att_rows = self._conn.execute(
+            "SELECT filename, extracted_text FROM attachments WHERE email_id = ?",
+            (email_id,),
+        ).fetchall()
+        att_names = " ".join(r["filename"] for r in att_rows if r["filename"])
+        att_texts = "\n".join(r["extracted_text"] for r in att_rows if r["extracted_text"])
+        searchable_body = row["body_text"] or row["preview_text"] or ""
+        self._conn.execute(
+            """
+            INSERT INTO emails_fts(rowid, subject, sender_name, sender_email, body_text, ai_summary, attachment_names, attachment_texts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                email_id,
+                row["subject"] or "",
+                row["sender_name"] or "",
+                row["sender_email"] or "",
+                searchable_body,
+                row["ai_summary"] or "",
+                att_names,
+                att_texts,
+            ),
+        )
+
+    def upsert_email_header(
+        self,
+        account_id: int,
+        header: RawMailHeader,
+        customer_id: int | None,
+        direction: str,
+        is_direct_to_me: bool,
+        thread_key: str,
+    ) -> int:
+        recipients_payload = json.dumps(
+            {"to": header.to_recipients, "cc": header.cc_recipients},
+            ensure_ascii=False,
+        )
+        raw_meta_str = json.dumps(header.raw_meta or {}, ensure_ascii=False)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, body_status, customer_id, recipients_json FROM emails WHERE message_uid = ?",
+                (header.message_uid,),
+            ).fetchone()
+            if existing:
+                eid = int(existing["id"])
+                keep_cust = customer_id if customer_id is not None else existing["customer_id"]
+                keep_recips = (
+                    existing["recipients_json"]
+                    if existing["body_status"] == "hydrated"
+                    else recipients_payload
+                )
+                self._conn.execute(
+                    """
+                    UPDATE emails
+                    SET folder_id = ?, entry_id = ?, is_unread = ?, importance = ?,
+                        has_attachments = ?, customer_id = ?, direction = ?,
+                        is_direct_to_me = ?, thread_key = ?, recipients_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        header.folder_id,
+                        header.entry_id,
+                        int(header.is_unread),
+                        int(header.importance),
+                        int(header.has_attachments),
+                        keep_cust,
+                        direction,
+                        int(is_direct_to_me),
+                        thread_key,
+                        keep_recips,
+                        eid,
+                    ),
+                )
+                self._refresh_email_fts(eid)
+                self._conn.commit()
+                return eid
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO emails(
+                    account_id, message_uid, connector_type, store_id, folder_id, entry_id,
+                    internet_msg_id, in_reply_to, thread_key, customer_id, direction, is_direct_to_me,
+                    subject, sender_name, sender_email, recipients_json, received_at,
+                    is_unread, importance, has_attachments, preview_text, body_text,
+                    body_status, ai_status, raw_meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preview_only', 'pending', ?)
+                """,
+                (
+                    account_id,
+                    header.message_uid,
+                    header.connector_type,
+                    header.store_id,
+                    header.folder_id,
+                    header.entry_id,
+                    header.internet_msg_id,
+                    header.in_reply_to,
+                    thread_key,
+                    customer_id,
+                    direction,
+                    int(is_direct_to_me),
+                    header.subject,
+                    header.sender_name,
+                    header.sender_email.strip().lower(),
+                    recipients_payload,
+                    header.received_at_iso,
+                    int(header.is_unread),
+                    int(header.importance),
+                    int(header.has_attachments),
+                    header.preview_text,
+                    header.preview_text,
+                    raw_meta_str,
+                ),
+            )
+            eid = int(cur.lastrowid)
+            self._refresh_email_fts(eid)
+            self._conn.commit()
+            return eid
+
+    def save_email_detail(
+        self,
+        email_id: int,
+        detail: RawMailDetail,
+        customer_id: int | None = None,
+        direction: str | None = None,
+        is_direct_to_me: bool | None = None,
+        thread_key: str | None = None,
+    ) -> None:
+        clean_html = sanitize_email_html(detail.body_html) if detail.body_html else ""
+        real_att_count = sum(1 for a in detail.attachments if not a.is_inline_noise)
+        recipients_payload = json.dumps(
+            {"to": detail.header.to_recipients, "cc": detail.header.cc_recipients},
+            ensure_ascii=False,
+        )
+        with self._lock:
+            cur_row = self._conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
+            if not cur_row:
+                return
+            body_text = detail.body_text or cur_row["body_text"] or cur_row["preview_text"]
+            self._conn.execute(
+                """
+                UPDATE emails
+                SET body_text = ?, body_html = ?, body_status = ?,
+                    has_attachments = ?, real_attachment_count = ?,
+                    recipients_json = ?,
+                    sender_email = COALESCE(NULLIF(?, ''), sender_email),
+                    internet_msg_id = COALESCE(NULLIF(?, ''), internet_msg_id),
+                    in_reply_to = COALESCE(NULLIF(?, ''), in_reply_to),
+                    customer_id = ?, direction = ?, is_direct_to_me = ?, thread_key = ?
+                WHERE id = ?
+                """,
+                (
+                    body_text,
+                    clean_html,
+                    detail.body_status,
+                    int(bool(detail.attachments) or bool(cur_row["has_attachments"])),
+                    real_att_count,
+                    recipients_payload,
+                    detail.header.sender_email.strip().lower(),
+                    detail.header.internet_msg_id,
+                    detail.header.in_reply_to,
+                    customer_id if customer_id is not None else cur_row["customer_id"],
+                    direction if direction is not None else cur_row["direction"],
+                    int(is_direct_to_me) if is_direct_to_me is not None else cur_row["is_direct_to_me"],
+                    thread_key if thread_key is not None else cur_row["thread_key"],
+                    email_id,
+                ),
+            )
+            for att in detail.attachments:
+                self._conn.execute(
+                    """
+                    INSERT INTO attachments(email_id, att_index, filename, ext, size_bytes, content_id, is_inline_noise)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(email_id, att_index) DO UPDATE SET
+                        filename = excluded.filename,
+                        ext = excluded.ext,
+                        size_bytes = excluded.size_bytes,
+                        content_id = excluded.content_id,
+                        is_inline_noise = excluded.is_inline_noise
+                    """,
+                    (
+                        email_id,
+                        att.att_index,
+                        att.filename,
+                        att.ext.lower(),
+                        att.size_bytes,
+                        att.content_id,
+                        int(att.is_inline_noise),
+                    ),
+                )
+            self._refresh_email_fts(email_id)
+            self._conn.commit()
+
+    def mark_email_body_status(self, email_id: int, body_status: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE emails SET body_status = ? WHERE id = ?", (body_status, email_id))
+            self._conn.commit()
+
+    def update_attachment_extracted_text(
+        self, email_id: int, att_index: int, extracted_text: str, sha256: str = ""
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE attachments SET extracted_text = ?, sha256 = COALESCE(NULLIF(?, ''), sha256) WHERE email_id = ? AND att_index = ?",
+                (extracted_text, sha256, email_id, att_index),
+            )
+            self._refresh_email_fts(email_id)
+            self._conn.commit()
+
+    def get_cached_attachment_text(self, cache_key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT extracted_text FROM attachment_text_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+            return str(row["extracted_text"]) if row else None
+
+    def set_cached_attachment_text(self, cache_key: str, extracted_text: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO attachment_text_cache(cache_key, extracted_text, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET extracted_text = excluded.extracted_text
+                """,
+                (cache_key, extracted_text, _now_iso()),
+            )
+            self._conn.commit()
+
+    def save_email_analysis(
+        self,
+        email_id: int,
+        ai_status: str,
+        summary: str,
+        category: str,
+        priority: str,
+        extracted_refs: list[str],
+        suggested_reply: str,
+        needs_user_reply: bool = False,
+        expects_their_reply: bool = False,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE emails
+                SET ai_status = ?, ai_summary = ?, ai_category = ?, ai_priority = ?,
+                    extracted_refs_json = ?, suggested_reply = ?,
+                    needs_user_reply = ?, expects_their_reply = ?
+                WHERE id = ?
+                """,
+                (
+                    ai_status,
+                    summary,
+                    category,
+                    priority,
+                    json.dumps(extracted_refs, ensure_ascii=False),
+                    suggested_reply,
+                    int(needs_user_reply),
+                    int(expects_their_reply),
+                    email_id,
+                ),
+            )
+            self._refresh_email_fts(email_id)
+            self._conn.commit()
+
+    def get_email(self, email_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+                FROM emails e
+                LEFT JOIN customers c ON c.id = e.customer_id
+                WHERE e.id = ?
+                """,
+                (email_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = self._email_row_to_dict(row)
+            d["attachments"] = [
+                dict(a)
+                for a in self._conn.execute(
+                    "SELECT * FROM attachments WHERE email_id = ? ORDER BY att_index ASC", (email_id,)
+                ).fetchall()
+            ]
+            d["tasks"] = [
+                dict(t)
+                for t in self._conn.execute(
+                    "SELECT * FROM tasks WHERE email_id = ? ORDER BY id ASC", (email_id,)
+                ).fetchall()
+            ]
+            return d
+
+    def _email_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["recipients"] = json.loads(d.get("recipients_json") or '{"to":[],"cc":[]}')
+        d["extracted_refs"] = json.loads(d.get("extracted_refs_json") or "[]")
+        return d
+
+    def search_emails_fts(
+        self, query: str, customer_id: int | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        tokens = [re.sub(r'[^\w\-]', '', tok) for tok in query.strip().split()]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            return self.list_emails(customer_id=customer_id, limit=limit)
+        fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
+        sql = """
+            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+            FROM emails_fts f
+            JOIN emails e ON e.id = f.rowid
+            LEFT JOIN customers c ON c.id = e.customer_id
+            WHERE emails_fts MATCH ?
+        """
+        params: list[Any] = [fts_expr]
+        if customer_id is not None:
+            sql += " AND e.customer_id = ?"
+            params.append(customer_id)
+        sql += " ORDER BY e.received_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._email_row_to_dict(r) for r in rows]
+
+    def list_emails(
+        self,
+        view: str = "all",
+        customer_id: int | None = None,
+        search_query: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        limit: int = 150,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if search_query.strip():
+            results = self.search_emails_fts(search_query, customer_id=customer_id, limit=limit)
+            return self._filter_emails_in_memory(results, view=view, date_from=date_from, date_to=date_to)
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if customer_id is not None:
+            clauses.append("e.customer_id = ?")
+            params.append(customer_id)
+        if view == "unreplied":
+            clauses.append("e.reply_state = 'unreplied'")
+        elif view == "waiting_reply":
+            clauses.append("e.reply_state = 'waiting_reply'")
+        elif view == "internal":
+            clauses.append("e.direction = 'internal'")
+        elif view == "has_attachments":
+            clauses.append("(e.real_attachment_count > 0 OR e.has_attachments = 1)")
+        elif view == "urgent":
+            clauses.append("(e.ai_priority IN ('urgent', 'high') OR e.importance = 2)")
+        elif view == "today":
+            today_prefix = datetime.now().strftime("%Y-%m-%d")
+            clauses.append("substr(e.received_at, 1, 10) = ?")
+            params.append(today_prefix)
+
+        if date_from:
+            clauses.append("e.received_at >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("e.received_at <= ?")
+            params.append(date_to)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+            FROM emails e
+            LEFT JOIN customers c ON c.id = e.customer_id
+            {where}
+            ORDER BY e.received_at DESC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([limit, offset])
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._email_row_to_dict(r) for r in rows]
+
+    def _filter_emails_in_memory(
+        self, items: list[dict[str, Any]], view: str, date_from: str, date_to: str
+    ) -> list[dict[str, Any]]:
+        out = []
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        for it in items:
+            if view == "unreplied" and it.get("reply_state") != "unreplied":
+                continue
+            if view == "waiting_reply" and it.get("reply_state") != "waiting_reply":
+                continue
+            if view == "internal" and it.get("direction") != "internal":
+                continue
+            if view == "has_attachments" and not (it.get("real_attachment_count", 0) > 0 or it.get("has_attachments")):
+                continue
+            if view == "today" and not str(it.get("received_at", "")).startswith(today_prefix):
+                continue
+            if date_from and str(it.get("received_at", "")) < date_from:
+                continue
+            if date_to and str(it.get("received_at", "")) > date_to:
+                continue
+            out.append(it)
+        return out
+
+    def list_emails_needing_hydration(self, since_iso: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM emails
+                WHERE body_status = 'preview_only' AND received_at >= ?
+                ORDER BY received_at DESC LIMIT ?
+                """,
+                (since_iso, limit),
+            ).fetchall()
+            return [self._email_row_to_dict(r) for r in rows]
+
+    def list_emails_needing_analysis(self, since_iso: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM emails
+                WHERE ai_status = 'pending' AND received_at >= ?
+                ORDER BY received_at DESC LIMIT ?
+                """,
+                (since_iso, limit),
+            ).fetchall()
+            return [self._email_row_to_dict(r) for r in rows]
+
+    def list_attachments_gallery(
+        self,
+        customer_id: int | None = None,
+        ext_filter: str = "",
+        hide_noise: bool = True,
+        search_query: str = "",
+        email_ids: list[int] | None = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if hide_noise:
+            clauses.append("a.is_inline_noise = 0")
+        if customer_id is not None:
+            clauses.append("e.customer_id = ?")
+            params.append(customer_id)
+        if email_ids:
+            placeholders = ",".join("?" for _ in email_ids)
+            clauses.append(f"a.email_id IN ({placeholders})")
+            params.extend(email_ids)
+        if ext_filter:
+            ext_map = {
+                "excel": [".xlsx", ".xls", ".xlsm", ".csv"],
+                "pdf": [".pdf"],
+                "word": [".docx", ".doc"],
+                "image": [".png", ".jpg", ".jpeg", ".webp", ".bmp"],
+                "archive": [".zip", ".rar", ".7z"],
+            }
+            exts = ext_map.get(ext_filter.lower(), [ext_filter.lower()])
+            placeholders = ",".join("?" for _ in exts)
+            clauses.append(f"lower(a.ext) IN ({placeholders})")
+            params.extend(exts)
+        if search_query.strip():
+            q = f"%{search_query.strip()}%"
+            clauses.append("(a.filename LIKE ? OR e.subject LIKE ? OR c.display_name LIKE ?)")
+            params.extend([q, q, q])
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                a.*,
+                e.subject AS email_subject,
+                e.received_at AS email_received_at,
+                e.sender_name AS sender_name,
+                e.sender_email AS sender_email,
+                e.customer_id AS customer_id,
+                e.account_id AS account_id,
+                e.connector_type AS connector_type,
+                e.store_id AS store_id,
+                e.folder_id AS folder_id,
+                e.entry_id AS entry_id,
+                e.message_uid AS message_uid,
+                COALESCE(c.display_name, 'Chưa phân nhóm') AS customer_name
+            FROM attachments a
+            JOIN emails e ON e.id = a.email_id
+            LEFT JOIN customers c ON c.id = e.customer_id
+            {where}
+            ORDER BY e.received_at DESC, a.att_index ASC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_attachments_by_ids(self, attachment_ids: list[int]) -> list[dict[str, Any]]:
+        if not attachment_ids:
+            return []
+        placeholders = ",".join("?" for _ in attachment_ids)
+        sql = f"""
+            SELECT
+                a.*,
+                e.subject AS email_subject,
+                e.received_at AS email_received_at,
+                e.customer_id AS customer_id,
+                e.account_id AS account_id,
+                e.connector_type AS connector_type,
+                e.store_id AS store_id,
+                e.folder_id AS folder_id,
+                e.entry_id AS entry_id,
+                e.message_uid AS message_uid,
+                e.raw_meta_json AS raw_meta_json,
+                COALESCE(c.display_name, 'Chung') AS customer_name
+            FROM attachments a
+            JOIN emails e ON e.id = a.email_id
+            LEFT JOIN customers c ON c.id = e.customer_id
+            WHERE a.id IN ({placeholders})
+            ORDER BY e.received_at DESC, a.att_index ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, attachment_ids).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------------- Tasks & Reminders ----------------
+    def create_task(
+        self,
+        title: str,
+        task_type: str = "todo",
+        priority: str = "normal",
+        due_at: str = "",
+        remind_at: str = "",
+        description: str = "",
+        email_id: int | None = None,
+        customer_id: int | None = None,
+        source: str = "manual",
+    ) -> int:
+        effective_remind = remind_at or due_at
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO tasks(
+                    email_id, customer_id, title, description, task_type, priority,
+                    due_at, remind_at, next_remind_at, status, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    email_id,
+                    customer_id,
+                    title.strip(),
+                    description.strip(),
+                    task_type,
+                    priority,
+                    due_at,
+                    effective_remind,
+                    effective_remind,
+                    source,
+                    _now_iso(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def upsert_auto_task(
+        self,
+        email_id: int,
+        customer_id: int | None,
+        title: str,
+        task_type: str,
+        priority: str,
+        due_at: str,
+        remind_at: str,
+        description: str = "",
+        source: str = "ai",
+    ) -> int:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id FROM tasks WHERE email_id = ? AND task_type = ? AND lower(title) = ?",
+                (email_id, task_type, title.strip().lower()),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+            return self.create_task(
+                title=title,
+                task_type=task_type,
+                priority=priority,
+                due_at=due_at,
+                remind_at=remind_at,
+                description=description,
+                email_id=email_id,
+                customer_id=customer_id,
+                source=source,
+            )
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT t.*, c.display_name AS customer_name, e.subject AS email_subject
+                FROM tasks t
+                LEFT JOIN customers c ON c.id = t.customer_id
+                LEFT JOIN emails e ON e.id = t.email_id
+                WHERE t.id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_tasks(
+        self,
+        status_filter: str = "open",
+        customer_id: int | None = None,
+        task_type: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status_filter == "open":
+            clauses.append("t.status IN ('pending', 'snoozed')")
+        elif status_filter == "completed":
+            clauses.append("t.status = 'completed'")
+        if customer_id is not None:
+            clauses.append("t.customer_id = ?")
+            params.append(customer_id)
+        if task_type:
+            clauses.append("t.task_type = ?")
+            params.append(task_type)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT t.*, c.display_name AS customer_name, e.subject AS email_subject, e.entry_id AS email_entry_id
+            FROM tasks t
+            LEFT JOIN customers c ON c.id = t.customer_id
+            LEFT JOIN emails e ON e.id = t.email_id
+            {where}
+            ORDER BY
+                CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+                CASE WHEN t.due_at = '' THEN '9999' ELSE t.due_at END ASC,
+                t.id DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.*, c.display_name AS customer_name, e.subject AS email_subject
+                FROM tasks t
+                LEFT JOIN customers c ON c.id = t.customer_id
+                LEFT JOIN emails e ON e.id = t.email_id
+                WHERE t.status IN ('pending', 'snoozed')
+                  AND t.next_remind_at != ''
+                  AND t.next_remind_at <= ?
+                ORDER BY t.next_remind_at ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def snooze_task(self, task_id: int, next_remind_iso: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tasks SET status = 'snoozed', next_remind_at = ? WHERE id = ?",
+                (next_remind_iso, task_id),
+            )
+            self._conn.commit()
+
+    def advance_task_nudge(self, task_id: int, next_remind_iso: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tasks SET status = 'pending', next_remind_at = ? WHERE id = ? AND status IN ('pending', 'snoozed')",
+                (next_remind_iso, task_id),
+            )
+            self._conn.commit()
+
+    def complete_task(self, task_id: int, completed_iso: str | None = None) -> None:
+        ts = completed_iso or _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?",
+                (ts, task_id),
+            )
+            self._conn.commit()
+
+    def update_task(
+        self,
+        task_id: int,
+        title: str | None = None,
+        priority: str | None = None,
+        due_at: str | None = None,
+        remind_at: str | None = None,
+        description: str | None = None,
+        synced_to_outlook: bool | None = None,
+    ) -> None:
+        with self._lock:
+            cur = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not cur:
+                return
+            new_remind = remind_at if remind_at is not None else cur["remind_at"]
+            new_next = remind_at if remind_at is not None else cur["next_remind_at"]
+            self._conn.execute(
+                """
+                UPDATE tasks
+                SET title = ?, priority = ?, due_at = ?, remind_at = ?, next_remind_at = ?,
+                    description = ?, synced_to_outlook = ?
+                WHERE id = ?
+                """,
+                (
+                    title.strip() if title is not None else cur["title"],
+                    priority if priority is not None else cur["priority"],
+                    due_at if due_at is not None else cur["due_at"],
+                    new_remind,
+                    new_next,
+                    description if description is not None else cur["description"],
+                    int(synced_to_outlook) if synced_to_outlook is not None else cur["synced_to_outlook"],
+                    task_id,
+                ),
+            )
+            self._conn.commit()
+
+    def delete_task(self, task_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            self._conn.commit()
+
+    # ---------------- Templates & Dashboard ----------------
+    def list_reply_templates(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM reply_templates ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_reply_template(
+        self, title: str, language: str, body_template: str, template_id: int | None = None
+    ) -> int:
+        with self._lock:
+            if template_id is not None:
+                self._conn.execute(
+                    "UPDATE reply_templates SET title = ?, language = ?, body_template = ? WHERE id = ?",
+                    (title.strip(), language, body_template, template_id),
+                )
+                self._conn.commit()
+                return template_id
+            cur = self._conn.execute(
+                "INSERT INTO reply_templates(title, language, body_template, created_at) VALUES (?, ?, ?, ?)",
+                (title.strip(), language, body_template, _now_iso()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def delete_reply_template(self, template_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM reply_templates WHERE id = ?", (template_id,))
+            self._conn.commit()
+
+    def get_dashboard_counts(self, now_iso: str | None = None) -> dict[str, int]:
+        ts = now_iso or _now_iso()
+        today_prefix = ts[:10]
+        with self._lock:
+            total_emails = self._conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
+            today_emails = self._conn.execute(
+                "SELECT COUNT(*) FROM emails WHERE substr(received_at, 1, 10) = ?", (today_prefix,)
+            ).fetchone()[0]
+            unreplied = self._conn.execute(
+                "SELECT COUNT(*) FROM emails WHERE reply_state = 'unreplied'"
+            ).fetchone()[0]
+            waiting_reply = self._conn.execute(
+                "SELECT COUNT(*) FROM emails WHERE reply_state = 'waiting_reply'"
+            ).fetchone()[0]
+            open_tasks = self._conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed')"
+            ).fetchone()[0]
+            overdue_tasks = self._conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND due_at != '' AND due_at < ?",
+                (ts,),
+            ).fetchone()[0]
+            appointments = self._conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND task_type = 'appointment'"
+            ).fetchone()[0]
+            attachments_cnt = self._conn.execute(
+                "SELECT COUNT(*) FROM attachments WHERE is_inline_noise = 0"
+            ).fetchone()[0]
+            customers_cnt = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+            return {
+                "total_emails": int(total_emails),
+                "today_emails": int(today_emails),
+                "unreplied": int(unreplied),
+                "waiting_reply": int(waiting_reply),
+                "open_tasks": int(open_tasks),
+                "overdue_tasks": int(overdue_tasks),
+                "appointments": int(appointments),
+                "attachments": int(attachments_cnt),
+                "customers": int(customers_cnt),
+            }
