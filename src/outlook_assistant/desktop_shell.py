@@ -45,6 +45,48 @@ def ensure_ico_file(data_dir: Path) -> Path:
     return ico_path
 
 
+def create_desktop_shortcut(
+    target_path: Path | None = None,
+    ico_path: Path | None = None,
+    shortcut_name: str = "Trợ Lý Outlook AI.lnk",
+    desktop_dir_override: Path | None = None,
+) -> Path:
+    """Create a Windows Desktop shortcut (.lnk) supporting full Vietnamese Unicode names on non-UTF8 ANSI locales."""
+    import uuid
+    import win32com.client
+
+    bundle_dir = resolve_app_bundle_dir()
+    if target_path is None:
+        if getattr(sys, "frozen", False):
+            target_path = Path(sys.executable).resolve()
+        else:
+            cand_exe = bundle_dir / "dist" / "OutlookWorkAssistant" / "OutlookWorkAssistant.exe"
+            target_path = cand_exe if cand_exe.is_file() else (bundle_dir / "Chay_Tro_Ly_Outlook.bat")
+
+    data_dir = resolve_data_dir()
+    icon_file = ico_path if (ico_path and ico_path.is_file()) else ensure_ico_file(data_dir)
+
+    shell = win32com.client.Dispatch("WScript.Shell")
+    desktop_dir = Path(desktop_dir_override) if desktop_dir_override else Path(str(shell.SpecialFolders("Desktop")))
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save to temporary ASCII .lnk first so WshShortcut.Save never mangles non-CP1252 Vietnamese chars ('ợ', 'ư'),
+    # then atomically rename with Win32 MoveFileExW (Path.replace) to full Unicode name!
+    ascii_tmp_lnk = desktop_dir / f"OutlookWorkAssistant_{uuid.uuid4().hex[:8]}.lnk"
+    final_lnk = desktop_dir / shortcut_name
+    try:
+        shortcut = shell.CreateShortCut(str(ascii_tmp_lnk))
+        shortcut.Targetpath = str(target_path)
+        shortcut.WorkingDirectory = str(target_path.parent)
+        shortcut.Description = "Outlook Work Assistant - Tro Ly Mail & Nhac Viec"
+        shortcut.IconLocation = f"{icon_file},0"
+        shortcut.save()
+        ascii_tmp_lnk.replace(final_lnk)
+    finally:
+        ascii_tmp_lnk.unlink(missing_ok=True)
+    return final_lnk
+
+
 def ensure_windowed_stdio(log_dir: Path) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "desktop_app.log"
@@ -233,10 +275,27 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
+    def pick_pst_dialog(default_dir: str) -> str:
+        win = state_holder.get("main_window")
+        if win is not None:
+            try:
+                open_mode = getattr(webview, "OPEN_DIALOG", 10)
+                result = win.create_file_dialog(
+                    open_mode,
+                    directory=default_dir or "",
+                    file_types=("Outlook Data Files (*.pst)", "All files (*.*)"),
+                )
+                if result:
+                    return str(result[0]) if isinstance(result, (list, tuple)) else str(result)
+            except Exception:
+                pass
+        return ""
+
     app = create_app(
         data_dir=data_dir,
         static_dir=resolve_static_dir(),
         pick_folder_fn=pick_folder_dialog,
+        pick_pst_fn=pick_pst_dialog,
         show_popup_fn=show_reminder_popup,
         focus_main_fn=show_main_window,
         start_background_scheduler=not args.smoke_test,

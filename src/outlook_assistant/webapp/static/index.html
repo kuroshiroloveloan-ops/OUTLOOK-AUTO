@@ -34,11 +34,11 @@
           <span>Quét ngay</span>
         </button>
 
-        <label class="btn clickable" title="Nhập trực tiếp file .eml hoặc .msg từ máy">
+        <button type="button" class="btn" id="btnLocalArchive" title="Đồng bộ mail cũ đã xóa trên Outlook nhưng lưu trên ổ cứng (.PST, thư mục .MSG / .EML)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>Nhập .EML/.MSG</span>
-          <input type="file" id="fileImportInput" accept=".eml,.msg" multiple class="hidden">
-        </label>
+          <span>Kho Mail Trên Máy</span>
+        </button>
+        <input type="file" id="fileImportInput" accept=".eml,.msg" multiple class="hidden">
 
         <button type="button" class="btn" id="btnNewTask" title="Tạo nhắc hẹn / công việc mới">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -703,8 +703,8 @@
           <label class="clickable"><input type="checkbox" id="setMinimizeToTray"> Thu gọn xuống Khay hệ thống (System Tray) khi bấm dấu X đóng cửa sổ</label>
         </div>
 
-        <div style="border-top:1px solid var(--color-border);padding-top:12px;display:flex;justify-content:space-between;align-items:center;">
-          <span class="helper-text">Đổi người sử dụng trên máy này? Xóa sạch dữ liệu cục bộ để thiết lập lại từ đầu (không ảnh hưởng Outlook gốc).</span>
+        <div style="border-top:1px solid var(--color-border);padding-top:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="btnCreateDesktopShortcut">Tạo Icon ngoài màn hình Desktop</button>
           <button type="button" class="btn btn-sm btn-danger" id="btnResetProfile">Đặt lại Hồ sơ mới</button>
         </div>
       </div>
@@ -713,6 +713,54 @@
       <button type="button" class="btn" id="btnTestReminderPopup">Thử Popup Nhắc việc</button>
       <button type="button" class="btn" data-close-dialog="settingsDialog">Hủy</button>
       <button type="button" class="btn btn-primary" id="btnSaveSettings">Lưu cài đặt</button>
+    </div>
+  </dialog>
+
+  <!-- 7. Local Saved Mail Archive Sync Dialog (.PST / Folder of .MSG & .EML) -->
+  <dialog id="localArchiveDialog" closedby="any" aria-labelledby="localArchiveTitle">
+    <div class="dialog-header">
+      <h1 id="localArchiveTitle">Đồng Bộ Mail Đã Lưu Trên Máy Tính (Khi Outlook Đã Xóa Bớt)</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="localArchiveDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="ai-box" style="font-size:12.5px;">
+          <strong>Mẹo giải phóng dung lượng:</strong> Các mail đã đồng bộ lên App sẽ được giữ lại chỉ mục và nội dung vĩnh viễn trên App kể cả khi sau này bạn xóa bớt trên máy chủ Outlook. Với những mail cũ đã xóa trên Outlook nhưng bạn lưu ở ổ cứng máy tính, hãy đồng bộ lên bằng 1 trong 3 cách dưới đây:
+        </div>
+
+        <div class="card">
+          <h3 class="card-title" style="margin-bottom:6px;">Cách 1: Quét cả Thư mục chứa file .MSG / .EML lưu trên ổ cứng</h3>
+          <div class="helper-text" style="margin-bottom:8px;">Tự động quét xuyên suốt mọi thư mục con, lập chỉ mục tìm kiếm, chia khách hàng và đọc file đính kèm tại chỗ (không nhân đôi dung lượng ổ cứng).</div>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="localArchiveFolderInput" style="flex:1;" placeholder="VD: D:\Backup_Mail_Cu">
+            <button type="button" class="btn" id="btnBrowseLocalArchiveFolder">Chọn thư mục...</button>
+            <button type="button" class="btn btn-primary" id="btnSyncLocalArchiveFolder">Đồng bộ Thư mục</button>
+          </div>
+          <div id="localFolderSyncResult" class="helper-text" style="margin-top:6px;font-weight:600;color:var(--color-primary);"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title" style="margin-bottom:6px;">Cách 2: Đồng bộ File dữ liệu lưu trữ Outlook (.PST) trên ổ cứng</h3>
+          <div class="helper-text" style="margin-bottom:8px;">Nếu file <code>.PST</code> đã gắn sẵn trong Outlook (như kho <em>Archives</em>), bạn chỉ cần bấm <em>Chọn từ kho Outlook</em> để tích đồng bộ. Nếu file <code>.PST</code> nằm rời trên ổ đĩa chưa gắn vào Outlook, hãy chọn file <code>.PST</code> bên dưới:</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="text" id="localPstPathInput" style="flex:1;" placeholder="VD: D:\MAIL ARCHIVE.pst">
+            <button type="button" class="btn" id="btnBrowsePstFile">Chọn file .PST...</button>
+            <button type="button" class="btn btn-primary" id="btnAttachAndOpenPst">Gắn .PST & Chọn đồng bộ</button>
+          </div>
+          <div id="pstAttachResult" class="helper-text" style="margin-top:6px;font-weight:600;"></div>
+        </div>
+
+        <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-weight:700;">Cách 3: Chọn lẻ vài file .EML / .MSG rời</div>
+            <div class="helper-text">Dùng khi bạn chỉ muốn nạp nhanh một vài file email đơn lẻ vừa tải về.</div>
+          </div>
+          <button type="button" class="btn" id="btnPickIndividualMailFiles">Chọn file lẻ...</button>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="localArchiveDialog">Đóng</button>
     </div>
   </dialog>
 

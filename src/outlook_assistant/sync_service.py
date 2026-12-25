@@ -457,6 +457,110 @@ class SyncService:
         self._emit("counts_updated", self.db.get_dashboard_counts())
         return {"ok": True, "imported_count": len(imported_ids), "email_ids": imported_ids}
 
+    def import_local_directory(
+        self,
+        folder_path: Path,
+        max_files: int = 3000,
+        run_ai: bool = False,
+    ) -> dict[str, Any]:
+        """Recursively index .eml and .msg backup files stored anywhere inside folder_path without duplicating disk space."""
+        root = Path(folder_path)
+        if not root.is_dir():
+            raise FileNotFoundError(f"Thư mục không tồn tại: {root}")
+
+        settings = load_settings(self.data_dir)
+        effective_settings = load_settings(self.data_dir)
+        if not run_ai:
+            effective_settings.ai_provider = "offline"
+            effective_settings.ai_enabled = False
+
+        accounts = self.db.list_accounts(only_enabled=False)
+        file_acc = next((a for a in accounts if a["connector_type"] == "file_import"), None)
+        acc_id = (
+            int(file_acc["id"])
+            if file_acc
+            else self.db.upsert_account("Kho Mail Lưu Trên Máy", "file_import", "", {}, "")
+        )
+
+        imported_ids: list[int] = []
+        skipped_existing = 0
+        errors: list[str] = []
+        now = datetime.now(timezone.utc).astimezone()
+        scanned = 0
+
+        for candidate in root.rglob("*"):
+            if scanned >= max_files:
+                break
+            if not candidate.is_file():
+                continue
+            ext = candidate.suffix.lower()
+            if ext not in {".eml", ".msg"}:
+                continue
+            scanned += 1
+            try:
+                raw_bytes = candidate.read_bytes()
+                if not raw_bytes:
+                    continue
+                sha = hashlib.sha1(raw_bytes).hexdigest()
+                uid = f"localfile:{sha}"
+                with self.db._lock:
+                    exists = self.db._conn.execute(
+                        "SELECT id FROM emails WHERE message_uid = ? OR message_uid = ?",
+                        (uid, f"file:{sha}"),
+                    ).fetchone()
+                if exists:
+                    skipped_existing += 1
+                    continue
+
+                resolved_src = str(candidate.resolve())
+                if ext == ".eml":
+                    detail = parse_eml_bytes(raw_bytes, message_uid=uid, source_path=resolved_src)
+                else:
+                    detail = parse_msg_file(candidate, message_uid=uid)
+                    detail.header.raw_meta["source_path"] = resolved_src
+
+                ident = classify_participants_and_resolve_customer(
+                    db=self.db,
+                    sender_email=detail.header.sender_email,
+                    sender_name=detail.header.sender_name,
+                    to_list=detail.header.to_recipients,
+                    cc_list=detail.header.cc_recipients,
+                    subject=detail.header.subject,
+                    my_emails=settings.my_emails,
+                    internal_domains=settings.internal_domains,
+                )
+                tkey = normalize_thread_key(detail.header.subject, ident.customer_id)
+                eid = self.db.upsert_email_header(
+                    account_id=acc_id,
+                    header=detail.header,
+                    customer_id=ident.customer_id,
+                    direction=ident.direction,
+                    is_direct_to_me=ident.is_direct_to_me,
+                    thread_key=tkey,
+                )
+                self.db.save_email_detail(
+                    email_id=eid,
+                    detail=detail,
+                    customer_id=ident.customer_id,
+                    direction=ident.direction,
+                    is_direct_to_me=ident.is_direct_to_me,
+                    thread_key=tkey,
+                )
+                self._analyze_email_row(eid, effective_settings, {acc_id: self.db.get_account(acc_id) or {}}, now)
+                imported_ids.append(eid)
+            except Exception as exc:
+                errors.append(f"{candidate.name}: {exc}")
+
+        recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+        self._emit("counts_updated", self.db.get_dashboard_counts())
+        return {
+            "ok": True,
+            "scanned_files": scanned,
+            "imported_count": len(imported_ids),
+            "skipped_existing": skipped_existing,
+            "errors": errors[:20],
+        }
+
     def manual_download_attachments(
         self,
         attachment_ids: list[int],

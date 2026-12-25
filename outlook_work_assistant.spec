@@ -53,6 +53,8 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+icon_file = project_root / "assets" / "outlook-assistant.ico"
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -65,6 +67,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=True,
+    icon=str(icon_file) if icon_file.is_file() else None,
 )
 
 coll = COLLECT(

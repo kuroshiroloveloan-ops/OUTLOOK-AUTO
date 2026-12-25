@@ -65,6 +65,7 @@ def create_app(
     data_dir: Path,
     static_dir: Path | None = None,
     pick_folder_fn: Callable[[str], str] | None = None,
+    pick_pst_fn: Callable[[str], str] | None = None,
     show_popup_fn: Callable[[list[dict[str, Any]]], None] | None = None,
     focus_main_fn: Callable[[int | None], None] | None = None,
     start_background_scheduler: bool = False,
@@ -399,6 +400,45 @@ def create_app(
             raw = await uf.read()
             items.append((uf.filename or "mail.eml", raw))
         return sync_service.import_uploaded_files(items)
+
+    @app.post("/api/import/local-folder")
+    def api_import_local_folder(payload: dict[str, Any]) -> dict[str, Any]:
+        folder_str = str(payload.get("folder_path") or "").strip()
+        if not folder_str:
+            raise HTTPException(400, "Vui lòng chọn thư mục chứa mail lưu trên máy.")
+        folder_p = Path(folder_str)
+        if not folder_p.is_dir():
+            raise HTTPException(404, f"Không tìm thấy thư mục: {folder_str}")
+        return sync_service.import_local_directory(
+            folder_path=folder_p,
+            max_files=int(payload.get("max_files") or 3000),
+            run_ai=bool(payload.get("run_ai", False)),
+        )
+
+    @app.post("/api/connectors/attach-pst")
+    def api_attach_pst(payload: dict[str, Any]) -> dict[str, Any]:
+        pst_str = str(payload.get("pst_path") or "").strip()
+        if not pst_str or not Path(pst_str).is_file():
+            raise HTTPException(400, "Vui lòng chọn đúng đường dẫn file .PST trên máy.")
+        conn = ClassicOutlookComConnector()
+        folders = [asdict(f) for f in conn.attach_pst_store(Path(pst_str))]
+        return {"ok": True, "pst_path": pst_str, "folders": folders}
+
+    @app.post("/api/desktop/pick-pst")
+    def api_pick_pst() -> dict[str, Any]:
+        if pick_pst_fn is not None:
+            chosen = pick_pst_fn(str(Path.home()))
+            if chosen:
+                return {"ok": True, "pst_path": chosen}
+            return {"ok": False, "cancelled": True, "pst_path": ""}
+        return {"ok": False, "pst_path": ""}
+
+    @app.post("/api/desktop/create-shortcut")
+    def api_create_desktop_shortcut() -> dict[str, Any]:
+        from outlook_assistant.desktop_shell import create_desktop_shortcut
+
+        lnk = create_desktop_shortcut()
+        return {"ok": True, "shortcut_path": str(lnk)}
 
     @app.post("/api/desktop/pick-folder")
     def api_pick_folder() -> dict[str, Any]:

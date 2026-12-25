@@ -263,3 +263,71 @@ def test_important7_and_11_csrf_origin_guard_open_folder_dir_only_and_settings_w
     )
     assert r_set.status_code == 200
     assert r_set.json()["settings"]["detail_hydration_days"] >= 1
+
+
+def test_local_backup_directory_recursive_sync_keeps_files_in_place(tmp_path: Path) -> None:
+    from email.message import EmailMessage
+
+    backup_root = tmp_path / "D_Drive_Mail_Backup"
+    sub1 = backup_root / "2025" / "Pioneer"
+    sub2 = backup_root / "2026" / "Sony"
+    sub1.mkdir(parents=True)
+    sub2.mkdir(parents=True)
+
+    for folder, subj, sender, att_name in [
+        (sub1, "Old PO-2025-10", "ken@pioneer-arch.co.jp", "Spec_2025.txt"),
+        (sub2, "Archived PO-2026-20", "aya@sony-arch.co.jp", "Spec_2026.txt"),
+    ]:
+        msg = EmailMessage()
+        msg["Subject"] = subj
+        msg["From"] = sender
+        msg["To"] = "me@firm.vn"
+        msg["Date"] = "Mon, 10 Nov 2025 09:00:00 +0700"
+        msg.set_content(f"Archived local mail for {subj}")
+        msg.add_attachment(b"ARCHIVE_ATTACHMENT_DATA", maintype="text", subtype="plain", filename=att_name)
+        (folder / f"{att_name}.eml").write_bytes(msg.as_bytes())
+
+    app_data = tmp_path / "app_data"
+    save_settings(app_data, AppSettings(onboarding_completed=True, my_emails=["me@firm.vn"], internal_domains=["firm.vn"]))
+    app = create_app(data_dir=app_data)
+    client = TestClient(app)
+
+    r_sync = client.post("/api/import/local-folder", json={"folder_path": str(backup_root)})
+    assert r_sync.status_code == 200
+    body = r_sync.json()
+    assert body["ok"] is True
+    assert body["imported_count"] == 2
+    assert body["skipped_existing"] == 0
+
+    # Re-scanning same backup directory skips already-indexed files
+    r_sync2 = client.post("/api/import/local-folder", json={"folder_path": str(backup_root)})
+    assert r_sync2.json()["imported_count"] == 0
+    assert r_sync2.json()["skipped_existing"] == 2
+
+    # In-place reference: did NOT duplicate files into app_data/imported_mails, yet manual download still works!
+    assert not (app_data / "imported_mails").exists() or list((app_data / "imported_mails").iterdir()) == []
+    atts = client.get("/api/attachments").json()["attachments"]
+    assert len(atts) == 2
+
+    dl_out = tmp_path / "DownloadedFromLocalBackup"
+    r_dl = client.post(
+        "/api/attachments/download",
+        json={"attachment_ids": [atts[0]["id"]], "target_dir": str(dl_out), "organize_by_customer": False},
+    )
+    assert r_dl.json()["ok"] is True
+    assert len(r_dl.json()["saved_files"]) == 1
+    assert Path(r_dl.json()["saved_files"][0]).read_bytes() == b"ARCHIVE_ATTACHMENT_DATA"
+
+    # Vietnamese Unicode Desktop shortcut ('ợ') must save without WshShortcut ANSI mangling
+    from outlook_assistant.desktop_shell import create_desktop_shortcut
+
+    fake_desktop = tmp_path / "DesktopTest"
+    lnk = create_desktop_shortcut(
+        target_path=Path(__file__).resolve(),
+        shortcut_name="Trợ Lý Outlook AI.lnk",
+        desktop_dir_override=fake_desktop,
+    )
+    assert lnk.is_file()
+    assert lnk.name == "Trợ Lý Outlook AI.lnk"
+
+

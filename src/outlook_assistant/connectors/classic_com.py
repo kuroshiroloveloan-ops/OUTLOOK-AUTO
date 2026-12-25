@@ -505,6 +505,13 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 tsk.Save()
             return {"ok": True}
 
+        if cmd == "attach_pst":
+            pst_path = str(payload.get("pst_path") or "").strip()
+            if not pst_path or not Path(pst_path).is_file():
+                return {"ok": False, "error": f"Không tìm thấy file PST: {pst_path}"}
+            ns.AddStore(pst_path)
+            return {"ok": True, "pst_path": pst_path}
+
         return {"ok": False, "error": f"Unknown COM command: {cmd}"}
     finally:
         pythoncom.CoUninitialize()
@@ -599,6 +606,10 @@ class ClassicOutlookComConnector(MailConnector):
             )
             for f in (res.get("folders") or [])
         ]
+
+    def attach_pst_store(self, pst_path: Path) -> list[MailFolderInfo]:
+        self._rpc("attach_pst", {"pst_path": str(pst_path)}, 20.0)
+        return self.list_mail_folders()
 
     def fetch_headers(
         self,

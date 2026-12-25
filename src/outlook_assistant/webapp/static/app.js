@@ -1025,6 +1025,79 @@
     showToast('Đang đồng bộ hộp thư và kiểm tra việc cần nhắc...');
   });
 
+  document.getElementById('btnLocalArchive').addEventListener('click', () => {
+    document.getElementById('localFolderSyncResult').textContent = '';
+    document.getElementById('pstAttachResult').textContent = '';
+    document.getElementById('localArchiveDialog').showModal();
+  });
+
+  document.getElementById('btnPickIndividualMailFiles').addEventListener('click', () => {
+    document.getElementById('fileImportInput').click();
+  });
+
+  document.getElementById('btnBrowseLocalArchiveFolder').addEventListener('click', async () => {
+    const res = await api('/api/desktop/pick-folder', { method: 'POST' });
+    if (res.ok && res.folder) {
+      document.getElementById('localArchiveFolderInput').value = res.folder;
+    }
+  });
+
+  document.getElementById('btnSyncLocalArchiveFolder').addEventListener('click', async () => {
+    const folder = document.getElementById('localArchiveFolderInput').value.trim();
+    const outEl = document.getElementById('localFolderSyncResult');
+    if (!folder) {
+      outEl.textContent = 'Vui lòng chọn hoặc dán đường dẫn thư mục chứa mail cũ (.MSG / .EML).';
+      return;
+    }
+    outEl.textContent = 'Đang quét toàn bộ thư mục và các thư mục con...';
+    try {
+      const res = await api('/api/import/local-folder', { method: 'POST', json: { folder_path: folder } });
+      outEl.textContent = `Hoàn tất! Đã quét ${res.scanned_files} file → đồng bộ mới ${res.imported_count} mail (${res.skipped_existing} mail đã có sẵn).`;
+      await refreshAll();
+    } catch (err) {
+      outEl.textContent = `Lỗi: ${err.message}`;
+    }
+  });
+
+  document.getElementById('btnBrowsePstFile').addEventListener('click', async () => {
+    const res = await api('/api/desktop/pick-pst', { method: 'POST' });
+    if (res.ok && res.pst_path) {
+      document.getElementById('localPstPathInput').value = res.pst_path;
+    }
+  });
+
+  document.getElementById('btnAttachAndOpenPst').addEventListener('click', async () => {
+    const pstPath = document.getElementById('localPstPathInput').value.trim();
+    const outEl = document.getElementById('pstAttachResult');
+    if (!pstPath) {
+      document.getElementById('localArchiveDialog').close();
+      setOnboardingConnector('classic_com');
+      document.getElementById('onboardingDialog').showModal();
+      document.getElementById('btnProbeAndLoadFolders').click();
+      return;
+    }
+    outEl.textContent = 'Đang gắn kho .PST vào Outlook và tải danh sách thư mục...';
+    try {
+      await api('/api/connectors/attach-pst', { method: 'POST', json: { pst_path: pstPath } });
+      document.getElementById('localArchiveDialog').close();
+      setOnboardingConnector('classic_com');
+      document.getElementById('onboardingDialog').showModal();
+      document.getElementById('btnProbeAndLoadFolders').click();
+      showToast('Đã gắn file .PST thành công! Hãy tích chọn kho vừa gắn để đồng bộ.');
+    } catch (err) {
+      outEl.textContent = `Lỗi gắn .PST: ${err.message}`;
+    }
+  });
+
+  document.getElementById('btnCreateDesktopShortcut').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/desktop/create-shortcut', { method: 'POST' });
+      showToast(`Đã tạo biểu tượng ngoài màn hình Desktop: ${res.shortcut_path}`);
+    } catch (err) {
+      showToast(`Lỗi tạo shortcut: ${err.message}`);
+    }
+  });
+
   document.getElementById('fileImportInput').addEventListener('change', async (e) => {
     const files = e.target.files;
     if (!files || !files.length) return;
