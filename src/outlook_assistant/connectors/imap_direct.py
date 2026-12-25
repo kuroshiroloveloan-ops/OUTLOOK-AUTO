@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timedelta, timezone
+import imaplib
+from pathlib import Path
+import re
+from typing import Any
+from urllib.parse import quote
+
+from outlook_assistant.connectors.base import MailConnector, open_file_or_url_on_windows
+from outlook_assistant.connectors.file_importer import parse_eml_bytes, save_attachment_from_eml
+from outlook_assistant.customer_resolver import PUBLIC_FREEMAIL_DOMAINS, extract_domain, normalize_email
+from outlook_assistant.exporters import (
+    build_eml_bytes_from_record,
+    build_html_export_from_record,
+    build_ics_calendar_file,
+)
+from outlook_assistant.models import (
+    ConnectionStatus,
+    MailFolderInfo,
+    RawMailDetail,
+    RawMailHeader,
+)
+
+_LIST_LINE_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+"?(?P<delim>[^"\s]+)"?\s+(?P<name>.+)$')
+
+
+def decode_imap_utf7(s: str) -> str:
+    """Decode IMAP Modified UTF-7 folder names (RFC 3501) into readable Unicode."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "&":
+            end = s.find("-", i + 1)
+            if end == -1:
+                out.append(s[i:])
+                break
+            if end == i + 1:
+                out.append("&")
+            else:
+                b64 = s[i + 1 : end].replace(",", "/")
+                pad = (-len(b64)) % 4
+                try:
+                    raw = base64.b64decode(b64 + ("=" * pad))
+                    out.append(raw.decode("utf-16-be", errors="replace"))
+                except Exception:
+                    out.append(s[i : end + 1])
+            i = end + 1
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+class DirectImapConnector(MailConnector):
+    connector_type = "imap_direct"
+
+    def __init__(
+        self,
+        host: str,
+        email_address: str,
+        password: str,
+        port: int = 993,
+        use_ssl: bool = True,
+    ) -> None:
+        self.host = host.strip()
+        self.email_address = normalize_email(email_address) or email_address.strip()
+        self.password = password
+        self.port = int(port or 993)
+        self.use_ssl = bool(use_ssl)
+
+    def _connect(self) -> imaplib.IMAP4:
+        if self.use_ssl or self.port == 993:
+            conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(self.host, self.port, timeout=20)
+        else:
+            conn = imaplib.IMAP4(self.host, self.port, timeout=20)
+            conn.starttls()
+        conn.login(self.email_address, self.password)
+        return conn
+
+    def test_connection(self) -> ConnectionStatus:
+        if not self.host or not self.email_address or not self.password:
+            return ConnectionStatus(
+                ok=False,
+                connector_type=self.connector_type,
+                message="Vui lòng nhập đầy đủ Máy chủ IMAP, Email và Mật khẩu / App Password.",
+            )
+        try:
+            conn = self._connect()
+            try:
+                conn.noop()
+            finally:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+            dom = extract_domain(self.email_address)
+            doms = [dom] if dom and dom not in PUBLIC_FREEMAIL_DOMAINS else []
+            return ConnectionStatus(
+                ok=True,
+                connector_type=self.connector_type,
+                message=f"Kết nối IMAP thành công tới {self.host}:{self.port} ({self.email_address})",
+                detected_emails=[self.email_address],
+                detected_domains=doms,
+            )
+        except Exception as exc:
+            return ConnectionStatus(
+                ok=False,
+                connector_type=self.connector_type,
+                message=f"Đăng nhập IMAP thất bại: {exc}",
+            )
+
+    def list_mail_folders(self) -> list[MailFolderInfo]:
+        conn = self._connect()
+        try:
+            typ, lines = conn.list()
+            if typ != "OK" or not lines:
+                return []
+            folders: list[MailFolderInfo] = []
+            for raw_line in lines:
+                if not isinstance(raw_line, bytes):
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                m = _LIST_LINE_RE.match(line)
+                if not m:
+                    continue
+                flags = m.group("flags").lower()
+                if "\\noselect" in flags:
+                    continue
+                raw_name = m.group("name").strip().strip('"')
+                readable = decode_imap_utf7(raw_name)
+                low = readable.lower()
+                if "\\trash" in flags or "\\junk" in flags or any(x in low for x in ("trash", "junk", "spam", "deleted")):
+                    continue
+                if "\\sent" in flags or low in {"sent", "sent items", "sent messages"} or low.endswith("/sent"):
+                    role = "sent"
+                elif "\\archive" in flags or "archive" in low:
+                    role = "archive"
+                elif low == "inbox":
+                    role = "inbox"
+                else:
+                    role = "other"
+
+                cnt = 0
+                try:
+                    st_typ, _ = conn.select(f'"{raw_name}"', readonly=True)
+                    if st_typ == "OK":
+                        _, uid_data = conn.uid("SEARCH", None, "ALL")
+                        if uid_data and uid_data[0]:
+                            cnt = len(uid_data[0].split())
+                except Exception:
+                    cnt = 0
+
+                folders.append(
+                    MailFolderInfo(
+                        store_id=self.email_address,
+                        store_name=self.email_address,
+                        folder_id=raw_name,
+                        folder_path=f"{self.email_address} / {readable}",
+                        folder_role=role,
+                        item_count=cnt,
+                    )
+                )
+            return folders
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+    def fetch_headers(
+        self,
+        store_id: str,
+        folder_id: str,
+        since_iso: str = "",
+        limit: int = 200,
+    ) -> list[RawMailHeader]:
+        conn = self._connect()
+        try:
+            typ, _ = conn.select(f'"{folder_id}"', readonly=True)
+            if typ != "OK":
+                return []
+
+            if since_iso:
+                try:
+                    dt = datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
+                except Exception:
+                    dt = datetime.now(timezone.utc) - timedelta(days=90)
+            else:
+                dt = datetime.now(timezone.utc) - timedelta(days=90)
+
+            imap_date = dt.strftime("%d-%b-%Y")
+            s_typ, data = conn.uid("SEARCH", None, f"(SINCE {imap_date})")
+            if s_typ != "OK" or not data or not data[0]:
+                return []
+
+            uids = [u.decode("ascii") for u in data[0].split()]
+            recent_uids = list(reversed(uids[-limit:]))
+            headers: list[RawMailHeader] = []
+
+            for uid in recent_uids:
+                f_typ, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER] FLAGS)")
+                if f_typ != "OK" or not msg_data:
+                    continue
+                hdr_bytes = b""
+                is_unread = True
+                for part in msg_data:
+                    if isinstance(part, tuple) and len(part) >= 2:
+                        if b"\\Seen" in part[0]:
+                            is_unread = False
+                        hdr_bytes = part[1]
+                if not hdr_bytes:
+                    continue
+                parsed = parse_eml_bytes(
+                    hdr_bytes,
+                    message_uid=f"imap:{self.email_address}:{folder_id}:{uid}",
+                    connector_type=self.connector_type,
+                    store_id=self.email_address,
+                    folder_id=folder_id,
+                )
+                parsed.header.entry_id = uid
+                parsed.header.is_unread = is_unread
+                headers.append(parsed.header)
+            return headers
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+    def _fetch_raw_rfc822(self, folder_id: str, uid: str) -> bytes:
+        conn = self._connect()
+        try:
+            typ, _ = conn.select(f'"{folder_id}"', readonly=True)
+            if typ != "OK":
+                raise RuntimeError(f"Cannot select IMAP folder {folder_id}")
+            f_typ, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+            if f_typ != "OK" or not msg_data:
+                raise RuntimeError(f"Cannot fetch IMAP UID {uid}")
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
+                    return part[1]
+            raise RuntimeError(f"Empty RFC822 body for UID {uid}")
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+    def fetch_full_detail(
+        self,
+        message_ref: dict[str, Any],
+        is_background: bool = False,
+    ) -> RawMailDetail:
+        folder_id = str(message_ref.get("folder_id") or "INBOX")
+        uid = str(message_ref.get("entry_id") or "")
+        raw_bytes = self._fetch_raw_rfc822(folder_id, uid)
+        detail = parse_eml_bytes(
+            raw_bytes,
+            message_uid=str(message_ref.get("message_uid") or f"imap:{self.email_address}:{folder_id}:{uid}"),
+            connector_type=self.connector_type,
+            store_id=self.email_address,
+            folder_id=folder_id,
+        )
+        detail.header.entry_id = uid
+        return detail
+
+    def save_attachment_to(
+        self,
+        message_ref: dict[str, Any],
+        att_index: int,
+        dest_path: Path,
+    ) -> Path:
+        folder_id = str(message_ref.get("folder_id") or "INBOX")
+        uid = str(message_ref.get("entry_id") or "")
+        raw_bytes = self._fetch_raw_rfc822(folder_id, uid)
+        return save_attachment_from_eml(raw_bytes, att_index=att_index, dest_path=dest_path)
+
+    def export_message_to(
+        self,
+        message_ref: dict[str, Any],
+        fmt: str,
+        dest_path: Path,
+    ) -> Path:
+        fmt_low = fmt.lower().lstrip(".")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if fmt_low == "msg":
+            raise ValueError("Định dạng .msg chỉ hỗ trợ khi máy có Outlook Classic. Vui lòng chọn .eml (mở được trên mọi bản Outlook).")
+        if fmt_low == "html":
+            dest_path.write_text(build_html_export_from_record(message_ref), encoding="utf-8")
+            return dest_path
+
+        folder_id = str(message_ref.get("folder_id") or "")
+        uid = str(message_ref.get("entry_id") or "")
+        if folder_id and uid:
+            try:
+                raw_bytes = self._fetch_raw_rfc822(folder_id, uid)
+                dest_path.write_bytes(raw_bytes)
+                return dest_path
+            except Exception:
+                pass
+        dest_path.write_bytes(build_eml_bytes_from_record(message_ref))
+        return dest_path
+
+    def open_in_client(
+        self,
+        message_ref: dict[str, Any],
+        action: str = "view",
+        draft_body: str = "",
+    ) -> dict[str, Any]:
+        sender = str(message_ref.get("sender_email") or "")
+        subj = str(message_ref.get("subject") or "")
+        if not subj.lower().startswith("re:"):
+            subj = f"RE: {subj}"
+        body_q = quote(draft_body[:1500]) if draft_body else ""
+        mailto_url = f"mailto:{quote(sender)}?subject={quote(subj)}&body={body_q}"
+        open_file_or_url_on_windows(mailto_url)
+        return {"ok": True, "mode": "mailto"}
+
+    def push_reminder_to_client(self, task_row: dict[str, Any], temp_dir: Path) -> dict[str, Any]:
+        ics_file = build_ics_calendar_file(task_row, temp_dir / f"reminder_{task_row.get('id', 0)}.ics")
+        open_file_or_url_on_windows(str(ics_file))
+        return {"ok": True, "mode": "ics", "path": str(ics_file)}
