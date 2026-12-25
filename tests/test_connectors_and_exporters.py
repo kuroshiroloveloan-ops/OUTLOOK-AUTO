@@ -139,3 +139,71 @@ def test_classic_com_circuit_breaker_trips_after_two_oom_guard_failures() -> Non
     assert d3.body_status == "oom_guarded"
     assert d3.body_text == "Preview 3"
     assert calls["detail"] == 2
+
+
+def test_com_table_iter_uses_get_next_row_when_get_rows_unsupported_and_skips_trash() -> None:
+    from outlook_assistant.connectors.classic_com import _iter_com_table_rows, _should_skip_folder
+
+    assert _should_skip_folder("Trash") is True
+    assert _should_skip_folder("spam") is True
+    assert _should_skip_folder("Drafts (This computer only)") is True
+    assert _should_skip_folder("Deleted Items") is True
+    assert _should_skip_folder("Inbox") is False
+    assert _should_skip_folder("Sent") is False
+
+    class FakeRow:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def GetValues(self):
+            return self._vals
+
+    class FakeDynamicTable:
+        def __init__(self, rows):
+            self._rows = list(rows)
+            self._idx = 0
+
+        @property
+        def EndOfTable(self):
+            return self._idx >= len(self._rows)
+
+        def GetRows(self, _n):
+            raise RuntimeError("GetTable.GetRows dynamic SAFEARRAY unsupported")
+
+        def GetNextRow(self):
+            if self.EndOfTable:
+                return None
+            r = FakeRow(self._rows[self._idx])
+            self._idx += 1
+            return r
+
+    tbl = FakeDynamicTable([("e1", "Subj 1"), ("e2", "Subj 2"), ("e3", "Subj 3")])
+    collected = list(_iter_com_table_rows(tbl, max_rows=2))
+    assert collected == [("e1", "Subj 1"), ("e2", "Subj 2")]
+
+
+def test_com_worker_cli_file_ipc_works_when_stdin_stdout_are_none(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import sys
+    import outlook_assistant.connectors.classic_com as cmod
+
+    # Simulate PyInstaller console=False (runw.exe / pythonw.exe) where stdin & stdout are None!
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(
+        cmod,
+        "execute_com_operation_in_process",
+        lambda cmd, payload: {"ok": True, "echo_cmd": cmd, "echo_payload": payload},
+    )
+
+    req_file = tmp_path / "req.json"
+    resp_file = tmp_path / "resp.json"
+    req_file.write_text("\ufeff" + json.dumps({"cmd": "test_connection", "payload": {"x": 1}}), encoding="utf-8")
+
+    rc = cmod.run_com_worker_cli(["--com-worker", "--req-file", str(req_file), "--resp-file", str(resp_file)])
+    assert rc == 0
+    out = json.loads(resp_file.read_text(encoding="utf-8"))
+    assert out["ok"] is True
+    assert out["echo_cmd"] == "test_connection"
+
+

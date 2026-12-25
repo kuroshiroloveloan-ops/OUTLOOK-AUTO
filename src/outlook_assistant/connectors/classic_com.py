@@ -43,6 +43,15 @@ _SKIP_SYSTEM_FOLDERS = {
     "externalcontacts",
     "files",
     "yammer root",
+    "trash",
+    "deleted items",
+    "thùng rác",
+    "spam",
+    "junk",
+    "junk email",
+    "junk e-mail",
+    "drafts",
+    "nháp",
 }
 
 _PROP_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
@@ -100,6 +109,19 @@ def _should_skip_folder(folder_name: str) -> bool:
         if fn == prefix or fn.startswith(f"{prefix} (") or fn.startswith(f"{prefix}1"):
             return True
     return False
+
+
+def _iter_com_table_rows(tbl: Any, max_rows: int = 500):
+    """Safely iterate Outlook MAPI Table rows using 1D GetNextRow().GetValues() across all dynamic IDispatch bindings."""
+    yielded = 0
+    while not tbl.EndOfTable and yielded < max_rows:
+        row = tbl.GetNextRow()
+        if row is None:
+            break
+        vals = row.GetValues()
+        if vals is not None:
+            yield tuple(vals)
+            yielded += 1
 
 
 def _get_outlook_app_and_ns():
@@ -229,11 +251,6 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 except Exception:
                     jet_filter = ""
 
-            try:
-                tbl = folder.GetTable(jet_filter, 0) if jet_filter else folder.GetTable()
-            except Exception:
-                tbl = folder.GetTable()
-
             optional_props = [
                 _PROP_HASATTACH,
                 _PROP_SENDER_EMAIL,
@@ -244,23 +261,11 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 _PROP_IN_REPLY_TO,
                 _PROP_TEXT_PREVIEW,
             ]
-            added_flags: list[bool] = []
-            for prop in optional_props:
-                try:
-                    tbl.Columns.Add(prop)
-                    added_flags.append(True)
-                except Exception:
-                    added_flags.append(False)
 
             try:
-                tbl.Sort("[ReceivedTime]", True)
+                tbl2 = folder.GetTable(jet_filter, 0) if jet_filter else folder.GetTable()
             except Exception:
-                pass
-
-            # Default columns in GetTable (1-based in Row, 0-based tuple from GetRows):
-            # 0: EntryID, 1: Subject, 2: CreationTime, 3: LastModificationTime, 4: MessageClass
-            # Wait: Better to Rebuild Columns explicitly so tuple indices are 100% deterministic across ALL Outlook versions!
-            tbl2 = folder.GetTable(jet_filter, 0) if jet_filter else folder.GetTable()
+                tbl2 = folder.GetTable()
             tbl2.Columns.RemoveAll()
             base_cols = [
                 "EntryID",
@@ -292,59 +297,57 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 pass
 
             headers: list[dict[str, Any]] = []
-            while not tbl2.EndOfTable and len(headers) < limit:
-                batch = tbl2.GetRows(min(200, limit - len(headers) + 20))
-                for row_vals in batch:
-                    row_map = dict(zip(col_names, row_vals))
-                    msg_cls = str(row_map.get("MessageClass") or "IPM.Note")
-                    if not msg_cls.upper().startswith("IPM.NOTE"):
-                        continue
-                    entry_id = str(row_map.get("EntryID") or "")
-                    if not entry_id:
-                        continue
-                    raw_smtp = str(row_map.get(_PROP_SENDER_SMTP) or "").strip()
-                    raw_sender_addr = str(row_map.get(_PROP_SENDER_EMAIL) or "").strip()
-                    sender_email = normalize_email(raw_smtp) or normalize_email(raw_sender_addr)
-                    rec_iso = _com_dt_to_iso(row_map.get("ReceivedTime") or row_map.get("CreationTime"))
-                    disp_to = str(row_map.get(_PROP_DISPLAY_TO) or "").strip()
-                    disp_cc = str(row_map.get(_PROP_DISPLAY_CC) or "").strip()
+            for row_vals in _iter_com_table_rows(tbl2, max_rows=limit + 50):
+                row_map = dict(zip(col_names, row_vals))
+                msg_cls = str(row_map.get("MessageClass") or "IPM.Note")
+                if not msg_cls.upper().startswith("IPM.NOTE"):
+                    continue
+                entry_id = str(row_map.get("EntryID") or "")
+                if not entry_id:
+                    continue
+                raw_smtp = str(row_map.get(_PROP_SENDER_SMTP) or "").strip()
+                raw_sender_addr = str(row_map.get(_PROP_SENDER_EMAIL) or "").strip()
+                sender_email = normalize_email(raw_smtp) or normalize_email(raw_sender_addr)
+                rec_iso = _com_dt_to_iso(row_map.get("ReceivedTime") or row_map.get("CreationTime"))
+                disp_to = str(row_map.get(_PROP_DISPLAY_TO) or "").strip()
+                disp_cc = str(row_map.get(_PROP_DISPLAY_CC) or "").strip()
 
-                    to_recips = [
-                        {"name": p.strip(), "email": normalize_email(p)}
-                        for p in disp_to.split(";")
-                        if p.strip()
-                    ]
-                    cc_recips = [
-                        {"name": p.strip(), "email": normalize_email(p)}
-                        for p in disp_cc.split(";")
-                        if p.strip()
-                    ]
-                    inet_id = str(row_map.get(_PROP_INTERNET_MSG_ID) or "").strip()
-                    uid = f"com:{inet_id}" if inet_id else f"com:{store_id[-24:]}:{entry_id}"
-                    headers.append(
-                        {
-                            "message_uid": uid,
-                            "connector_type": "classic_com",
-                            "store_id": store_id,
-                            "folder_id": folder_id,
-                            "entry_id": entry_id,
-                            "internet_msg_id": inet_id,
-                            "in_reply_to": str(row_map.get(_PROP_IN_REPLY_TO) or "").strip(),
-                            "conversation_topic": str(row_map.get("ConversationTopic") or ""),
-                            "subject": str(row_map.get("Subject") or ""),
-                            "sender_name": str(row_map.get("SenderName") or ""),
-                            "sender_email": sender_email,
-                            "to_recipients": to_recips,
-                            "cc_recipients": cc_recips,
-                            "received_at_iso": rec_iso,
-                            "is_unread": bool(row_map.get("UnRead")),
-                            "importance": int(row_map.get("Importance") or 1),
-                            "has_attachments": bool(row_map.get(_PROP_HASATTACH)),
-                            "preview_text": str(row_map.get(_PROP_TEXT_PREVIEW) or "").strip(),
-                        }
-                    )
-                    if len(headers) >= limit:
-                        break
+                to_recips = [
+                    {"name": p.strip(), "email": normalize_email(p)}
+                    for p in disp_to.split(";")
+                    if p.strip()
+                ]
+                cc_recips = [
+                    {"name": p.strip(), "email": normalize_email(p)}
+                    for p in disp_cc.split(";")
+                    if p.strip()
+                ]
+                inet_id = str(row_map.get(_PROP_INTERNET_MSG_ID) or "").strip()
+                uid = f"com:{inet_id}" if inet_id else f"com:{store_id[-24:]}:{entry_id}"
+                headers.append(
+                    {
+                        "message_uid": uid,
+                        "connector_type": "classic_com",
+                        "store_id": store_id,
+                        "folder_id": folder_id,
+                        "entry_id": entry_id,
+                        "internet_msg_id": inet_id,
+                        "in_reply_to": str(row_map.get(_PROP_IN_REPLY_TO) or "").strip(),
+                        "conversation_topic": str(row_map.get("ConversationTopic") or ""),
+                        "subject": str(row_map.get("Subject") or ""),
+                        "sender_name": str(row_map.get("SenderName") or ""),
+                        "sender_email": sender_email,
+                        "to_recipients": to_recips,
+                        "cc_recipients": cc_recips,
+                        "received_at_iso": rec_iso,
+                        "is_unread": bool(row_map.get("UnRead")),
+                        "importance": int(row_map.get("Importance") or 1),
+                        "has_attachments": bool(row_map.get(_PROP_HASATTACH)),
+                        "preview_text": str(row_map.get(_PROP_TEXT_PREVIEW) or "").strip(),
+                    }
+                )
+                if len(headers) >= limit:
+                    break
 
             return {"ok": True, "headers": headers}
 
@@ -508,27 +511,44 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
 
 
 def _default_subprocess_rpc(cmd: str, payload: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
-    req_bytes = json.dumps({"cmd": cmd, "payload": payload}, ensure_ascii=False).encode("utf-8")
-    if getattr(sys, "frozen", False):
-        worker_argv = [sys.executable, "--com-worker"]
-    else:
-        worker_argv = [sys.executable, "-m", "outlook_assistant.connectors.classic_com", "--com-worker"]
+    import tempfile
+    import uuid
 
-    proc = subprocess.run(
-        worker_argv,
-        input=req_bytes,
-        capture_output=True,
-        timeout=timeout,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    stdout_txt = proc.stdout.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 or not stdout_txt:
-        stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(stderr_txt or stdout_txt or f"COM worker exited with code {proc.returncode}")
-    data = json.loads(stdout_txt.splitlines()[-1])
-    if not data.get("ok"):
-        raise RuntimeError(str(data.get("error") or "COM command failed"))
-    return data
+    tmp_root = Path(tempfile.gettempdir())
+    token = uuid.uuid4().hex
+    req_file = tmp_root / f"owa_com_req_{token}.json"
+    resp_file = tmp_root / f"owa_com_resp_{token}.json"
+
+    try:
+        req_file.write_text(json.dumps({"cmd": cmd, "payload": payload}, ensure_ascii=False), encoding="utf-8")
+        if getattr(sys, "frozen", False):
+            worker_argv = [sys.executable, "--com-worker", "--req-file", str(req_file), "--resp-file", str(resp_file)]
+        else:
+            worker_argv = [
+                sys.executable,
+                "-m",
+                "outlook_assistant.connectors.classic_com",
+                "--com-worker",
+                "--req-file",
+                str(req_file),
+                "--resp-file",
+                str(resp_file),
+            ]
+
+        proc = subprocess.run(
+            worker_argv,
+            timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if not resp_file.is_file():
+            raise RuntimeError(f"COM worker exited with code {proc.returncode} without producing response.")
+        data = json.loads(resp_file.read_text(encoding="utf-8-sig"))
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "COM command failed"))
+        return data
+    finally:
+        req_file.unlink(missing_ok=True)
+        resp_file.unlink(missing_ok=True)
 
 
 class ClassicOutlookComConnector(MailConnector):
@@ -752,18 +772,46 @@ class ClassicOutlookComConnector(MailConnector):
             return {"ok": True, "fallback": "ics", "path": str(ics_file)}
 
 
-def run_com_worker_cli() -> int:
+def run_com_worker_cli(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    req_path: Path | None = None
+    resp_path: Path | None = None
+    for idx, tok in enumerate(args):
+        if tok == "--req-file" and idx + 1 < len(args):
+            req_path = Path(args[idx + 1])
+        elif tok == "--resp-file" and idx + 1 < len(args):
+            resp_path = Path(args[idx + 1])
+
     try:
-        raw_in = sys.stdin.buffer.read().decode("utf-8")
+        if req_path is not None:
+            raw_in = req_path.read_text(encoding="utf-8-sig")
+        elif sys.stdin is not None:
+            raw_in = sys.stdin.buffer.read().decode("utf-8")
+        else:
+            raise RuntimeError("No --req-file and sys.stdin is None")
+
         req = json.loads(raw_in)
         res = execute_com_operation_in_process(str(req["cmd"]), req.get("payload") or {})
-        sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
+        out_str = json.dumps(res, ensure_ascii=False)
+        if resp_path is not None:
+            resp_path.write_text(out_str, encoding="utf-8")
+        elif sys.stdout is not None:
+            sys.stdout.buffer.write((out_str + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
         return 0
     except Exception as exc:
-        err_payload = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n"
-        sys.stdout.buffer.write(err_payload.encode("utf-8"))
-        sys.stdout.buffer.flush()
+        err_str = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        if resp_path is not None:
+            try:
+                resp_path.write_text(err_str, encoding="utf-8")
+            except Exception:
+                pass
+        elif sys.stdout is not None:
+            try:
+                sys.stdout.buffer.write((err_str + "\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
+            except Exception:
+                pass
         return 1
 
 
