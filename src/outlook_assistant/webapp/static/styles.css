@@ -1126,6 +1126,38 @@ dialog::backdrop {
   min-width: 0;
 }
 
+.adv-filter-cell .contact-suggest-dropdown {
+  min-width: 245px;
+  max-width: 310px;
+  width: max-content;
+  max-height: 230px;
+}
+
+#filterSenderSuggest {
+  left: 0;
+  right: auto;
+}
+
+#filterRecipientSuggest {
+  right: 0;
+  left: auto;
+}
+
+.contact-suggest-item.filter-mail-only-item {
+  padding: 5px 9px;
+  justify-content: flex-start;
+}
+
+.filter-mail-only-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: 100%;
+}
+
 .adv-filter-cell > input[type="text"] {
   width: 100%;
   min-width: 0;

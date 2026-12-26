@@ -3136,6 +3136,31 @@ def test_electron_bridge_callbacks_host_exe_shortcut_and_single_exe_packaging_co
     assert "../dist/OutlookWorkAssistant" in extra_froms
 
 
+def test_filter_sender_recipient_autocomplete_displays_pure_email_without_company_or_dept_clutter(
+    tmp_path: Path,
+) -> None:
+    save_settings(tmp_path, AppSettings(onboarding_completed=True, my_emails=["sales3@firm.vn"]))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    js_txt = client.get("/static/app.js").text
+    css_txt = client.get("/static/styles.css").text
+
+    fn_start = js_txt.index("function wireFilterContactAutocomplete")
+    fn_end = js_txt.index("let searchTimer = null;", fn_start)
+    fn_body = js_txt[fn_start:fn_end]
+
+    # Must render pure email address with .filter-mail-only-text and NO company/department meta span inside filter dropdown
+    assert "filter-mail-only-text" in fn_body
+    assert "rightSpan" not in fn_body
+    assert "`${c.name} <${c.email}>`" not in fn_body
+
+    # CSS must widen .adv-filter-cell .contact-suggest-dropdown and right-align #filterRecipientSuggest so full emails are visible
+    assert "#filterRecipientSuggest" in css_txt
+    assert ".filter-mail-only-text" in css_txt
+
+
+
 
 
 

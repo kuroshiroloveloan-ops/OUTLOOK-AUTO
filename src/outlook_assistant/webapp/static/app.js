@@ -2131,34 +2131,27 @@
 
   function collectKnownFilterContacts() {
     const byEmail = new Map();
-    for (const myEm of state.settings.my_emails || []) {
-      const clean = String(myEm || '').trim().toLowerCase();
-      if (clean) {
-        byEmail.set(clean, {
-          email: clean,
-          name: 'Hộp thư của tôi',
-          meta: 'Email của bạn',
-        });
+    const pushEmail = (rawEmail, name = '', meta = '') => {
+      const clean = String(rawEmail || '').trim().toLowerCase();
+      if (!clean || !clean.includes('@')) return;
+      if (!byEmail.has(clean)) {
+        byEmail.set(clean, { email: clean, name: String(name || ''), meta: String(meta || '') });
       }
+    };
+
+    // Prioritize email addresses from the currently displayed email list first
+    for (const em of state.emails || []) {
+      pushEmail(em.sender_email, em.sender_name, em.customer_name);
+      const rec = em.recipients || {};
+      for (const r of [...(rec.to || []), ...(rec.cc || [])]) {
+        if (r && r.email) pushEmail(r.email, r.name, em.customer_name);
+      }
+    }
+    for (const myEm of state.settings.my_emails || []) {
+      pushEmail(myEm, 'Hộp thư của tôi', '');
     }
     for (const c of state.contacts || []) {
-      const clean = String(c.email || '').trim().toLowerCase();
-      if (!clean) continue;
-      byEmail.set(clean, {
-        email: clean,
-        name: c.name || '',
-        meta: [c.company_name, c.department].filter(Boolean).join(' • ') || entityTypeLabel(c.entity_type),
-      });
-    }
-    for (const em of state.emails || []) {
-      const sEm = String(em.sender_email || '').trim().toLowerCase();
-      if (sEm && !byEmail.has(sEm)) {
-        byEmail.set(sEm, {
-          email: sEm,
-          name: em.sender_name || '',
-          meta: em.customer_name || '',
-        });
-      }
+      pushEmail(c.email, c.name, [c.company_name, c.department].filter(Boolean).join(' '));
     }
     return Array.from(byEmail.values());
   }
@@ -2180,12 +2173,11 @@
         if (
           !lastTok ||
           foldViTextJs(c.email).includes(lastTok) ||
-          foldViTextJs(c.name).includes(lastTok) ||
-          foldViTextJs(c.meta).includes(lastTok)
+          foldViTextJs(c.name).includes(lastTok)
         ) {
           matches.push(c);
         }
-        if (matches.length >= 10) break;
+        if (matches.length >= 40) break;
       }
       if (!matches.length) {
         closeSuggest();
@@ -2193,14 +2185,10 @@
       }
       dropEl.replaceChildren();
       for (const c of matches) {
-        const btn = mkEl('button', 'contact-suggest-item');
+        const btn = mkEl('button', 'contact-suggest-item filter-mail-only-item');
         btn.type = 'button';
-        const disp = c.name && c.name.toLowerCase() !== c.email ? `${c.name} <${c.email}>` : c.email;
-        const leftSpan = mkEl('span', '', disp);
-        leftSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-weight:600;';
-        const rightSpan = mkEl('span', 'helper-text', c.meta || '');
-        rightSpan.style.cssText = 'flex-shrink:0;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-        btn.append(leftSpan, rightSpan);
+        btn.title = c.name && c.name.toLowerCase() !== c.email ? `${c.email} (${c.name})` : c.email;
+        btn.appendChild(mkEl('span', 'filter-mail-only-text', c.email));
         btn.addEventListener('mousedown', (ev) => {
           ev.preventDefault();
           const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean);
