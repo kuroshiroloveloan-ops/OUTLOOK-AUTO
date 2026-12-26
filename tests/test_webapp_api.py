@@ -146,3 +146,16 @@ def test_modern_web_ui_assets_dialogs_sandbox_and_tray_icon(tmp_path: Path) -> N
     icon_img = build_tray_icon_image()
     assert icon_img.size == (64, 64)
 
+    from outlook_assistant.desktop_shell import create_desktop_shortcut, ensure_ico_file
+
+    ico_out = ensure_ico_file(tmp_path)
+    assert ico_out.is_file()
+    assert ico_out.stat().st_size > 1000
+    lnk_out = create_desktop_shortcut(
+        target_path=ico_out,
+        ico_path=ico_out,
+        desktop_dir_override=tmp_path,
+    )
+    assert lnk_out.is_file()
+    assert lnk_out.name == "Trợ Lý Outlook AI.lnk"
+

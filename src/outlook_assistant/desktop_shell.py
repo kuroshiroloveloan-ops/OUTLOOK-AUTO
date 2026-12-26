@@ -56,8 +56,35 @@ def build_tray_icon_image(size: int = 64) -> Image.Image:
     return img
 
 
+def _resolve_bundled_ico() -> Path | None:
+    bundle_dir = resolve_app_bundle_dir()
+    candidates = [
+        bundle_dir / "outlook-ai-logo.ico",
+        bundle_dir / "assets" / "outlook-ai-logo.ico",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        candidates.extend([mp / "assets" / "outlook-ai-logo.ico", mp / "outlook-ai-logo.ico"])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
 def ensure_ico_file(data_dir: Path) -> Path:
-    ico_path = data_dir / "outlook_ai_logo_v2.ico"
+    import shutil
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    ico_path = data_dir / "outlook-ai-logo.ico"
+    bundled = _resolve_bundled_ico()
+    if bundled is not None:
+        try:
+            if not ico_path.is_file() or ico_path.stat().st_size != bundled.stat().st_size:
+                shutil.copy2(bundled, ico_path)
+            return ico_path
+        except Exception:
+            pass
     img = build_tray_icon_image(256)
     img.save(str(ico_path), format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
     return ico_path
@@ -67,6 +94,18 @@ def refresh_windows_icon_cache() -> None:
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
+        try:
+            import subprocess
+
+            subprocess.run(
+                ["ie4uinit.exe", "-show"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
         except Exception:
             pass
 
@@ -90,10 +129,8 @@ def create_desktop_shortcut(
             target_path = cand_exe if cand_exe.is_file() else (bundle_dir / "Chay_Tro_Ly_Outlook.bat")
 
     data_dir = resolve_data_dir()
-    bundled_ico = bundle_dir / "outlook-ai-logo.ico"
-    if not bundled_ico.is_file():
-        bundled_ico = bundle_dir / "assets" / "outlook-ai-logo.ico"
-    icon_file = ico_path if (ico_path and ico_path.is_file()) else (bundled_ico if bundled_ico.is_file() else ensure_ico_file(data_dir))
+    persisted_ico = ensure_ico_file(data_dir)
+    icon_file = ico_path if (ico_path and ico_path.is_file()) else persisted_ico
 
     shell = win32com.client.Dispatch("WScript.Shell")
     desktop_dir = Path(desktop_dir_override) if desktop_dir_override else Path(str(shell.SpecialFolders("Desktop")))
@@ -235,7 +272,13 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = Path(args.data_dir) if args.data_dir else resolve_data_dir()
     ensure_windowed_stdio(data_dir / "logs")
-    ensure_ico_file(data_dir)
+    app_ico_path = ensure_ico_file(data_dir)
+
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OutlookWorkAssistant.Desktop.App.v2")
+        except Exception:
+            pass
 
     if not args.smoke_test and _focus_existing_instance(data_dir):
         return 0
@@ -453,10 +496,10 @@ def main(argv: list[str] | None = None) -> int:
                 state_holder["is_quitting"] = True
                 win.destroy()
 
-            webview.start(_smoke_worker, main_win, gui="edgechromium")
+            webview.start(_smoke_worker, main_win, gui="edgechromium", icon=str(app_ico_path))
         else:
             _start_system_tray()
-            webview.start(gui="edgechromium")
+            webview.start(gui="edgechromium", icon=str(app_ico_path))
         return 0
     finally:
         state_holder["is_quitting"] = True

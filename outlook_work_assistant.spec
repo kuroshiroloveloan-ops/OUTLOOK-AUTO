@@ -1,13 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
+import shutil
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 project_root = Path(SPECPATH)
 static_src = project_root / "src" / "outlook_assistant" / "webapp" / "static"
+icon_file = project_root / "assets" / "outlook-ai-logo.ico"
 
 datas = [
     (str(static_src), "outlook_assistant/webapp/static"),
 ]
+if icon_file.is_file():
+    datas.append((str(icon_file), "assets"))
 datas += collect_data_files("webview")
 datas += collect_data_files("pythonnet")
 datas += collect_data_files("clr_loader")
@@ -79,3 +83,13 @@ coll = COLLECT(
     upx_exclude=[],
     name="OutlookWorkAssistant",
 )
+
+dist_bundle = Path(DISTPATH) / "OutlookWorkAssistant"
+if dist_bundle.is_dir():
+    if icon_file.is_file():
+        shutil.copy2(icon_file, dist_bundle / "outlook-ai-logo.ico")
+        (dist_bundle / "assets").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(icon_file, dist_bundle / "assets" / "outlook-ai-logo.ico")
+    shortcut_bat = project_root / "Tao_Icon_Desktop.bat"
+    if shortcut_bat.is_file():
+        shutil.copy2(shortcut_bat, dist_bundle / "Tao_Icon_Desktop.bat")
