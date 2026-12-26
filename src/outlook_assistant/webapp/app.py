@@ -544,6 +544,11 @@ def create_app(
         group_threads: bool = False,
         entity_type: str = "",
         department: str = "",
+        sender: str = "",
+        recipient: str = "",
+        direction_filter: str = "",
+        attachment_filter: str = "",
+        search_scope: str = "all",
     ) -> dict[str, Any]:
         emails = db.list_emails(
             view=view,
@@ -556,6 +561,11 @@ def create_app(
             group_threads=group_threads,
             entity_type=entity_type,
             department=department,
+            sender=sender,
+            recipient=recipient,
+            direction_filter=direction_filter,
+            attachment_filter=attachment_filter,
+            search_scope=search_scope,
         )
         return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
 

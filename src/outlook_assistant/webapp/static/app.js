@@ -6,6 +6,12 @@
     customerId: null,
     customerName: '',
     searchQuery: '',
+    searchScope: 'all',
+    filterSender: '',
+    filterRecipient: '',
+    filterDirection: '',
+    filterAttachment: '',
+    advFiltersOpen: true,
     dateFrom: '',
     dateTo: '',
     emails: [],
@@ -535,8 +541,14 @@
     }
     if (state.departmentFilter) params.set('department', state.departmentFilter);
     if (state.searchQuery) params.set('q', state.searchQuery);
+    if (state.searchScope && state.searchScope !== 'all') params.set('search_scope', state.searchScope);
+    if (state.filterSender) params.set('sender', state.filterSender);
+    if (state.filterRecipient) params.set('recipient', state.filterRecipient);
+    if (state.filterDirection) params.set('direction_filter', state.filterDirection);
+    if (state.filterAttachment) params.set('attachment_filter', state.filterAttachment);
     if (state.dateFrom) params.set('date_from', state.dateFrom);
     if (state.dateTo) params.set('date_to', state.dateTo + 'T23:59:59');
+    updateAdvFilterIndicator();
 
     const data = await api(`/api/emails?${params.toString()}`);
     state.emails = data.emails || [];
@@ -578,8 +590,10 @@
       : (em.sender_name || em.sender_email || 'Không rõ người gửi');
     top.append(mkEl('div', 'mail-sender', senderLabel), mkEl('div', 'mail-time', fmtDate(em.received_at)));
 
-    const subj = mkEl('div', 'mail-subject', em.subject || '(Không tiêu đề)');
-    const sum = mkEl('div', 'mail-summary', em.ai_summary || em.preview_text || '');
+    const subj = mkEl('div', 'mail-subject');
+    appendHighlightedText(subj, em.subject || '(Không tiêu đề)', state.searchQuery);
+    const sum = mkEl('div', 'mail-summary');
+    appendHighlightedText(sum, em.search_snippet || em.ai_summary || em.preview_text || '', state.searchQuery);
 
     const chips = mkEl('div', 'chip-row');
     if ((em.thread_count || 1) > 1) {
@@ -633,9 +647,18 @@
     }
 
     if (!visibleEmails.length) {
-      const emptyTxt = state.view === 'starred'
+      const hasExtraFilter = Boolean(
+        state.searchQuery ||
+        state.filterSender ||
+        state.filterRecipient ||
+        state.filterDirection ||
+        state.filterAttachment ||
+        state.dateFrom ||
+        state.dateTo
+      );
+      const emptyTxt = state.view === 'starred' && !hasExtraFilter
         ? 'Chưa có email quan trọng nào khớp bộ lọc. Hãy bấm biểu tượng ngôi sao trên bất kỳ email hoặc luồng mail nào để lưu vào đây.'
-        : 'Không có email nào khớp bộ lọc hiện tại.';
+        : 'Không có email nào khớp từ khóa / bộ lọc hiện tại. Bấm "Xóa lọc" để đặt lại.';
       box.appendChild(mkEl('div', 'empty-state', emptyTxt));
       return;
     }
@@ -949,7 +972,8 @@
       hdr.append(left, right);
 
       const bodyPreview = (m.body_text || m.ai_summary || m.preview_text || '(Bấm "Xem chi tiết & Ảnh / File" để nạp toàn bộ nội dung email cũ này)').trim();
-      const bodyBox = mkEl('div', 'thread-msg-body', bodyPreview);
+      const bodyBox = mkEl('div', 'thread-msg-body');
+      appendHighlightedText(bodyBox, bodyPreview, state.searchQuery);
       card.append(hdr, bodyBox);
       cardsBox.appendChild(card);
     }
@@ -974,7 +998,8 @@
     setDetailTab(preferredTab || (isSameEmail ? state.detailTab : 'mail'));
 
     const subjEl = document.getElementById('detailSubject');
-    subjEl.textContent = em.subject || '(Không tiêu đề)';
+    subjEl.replaceChildren();
+    appendHighlightedText(subjEl, em.subject || '(Không tiêu đề)', state.searchQuery);
     subjEl.title = em.subject || '';
 
     const isEmStarred = Boolean(em.is_starred);
@@ -1166,10 +1191,12 @@
     btnHandled.classList.toggle('is-active', isFullyDone);
     document.getElementById('replyDraftInput').value = em.suggested_reply || '';
 
-    // Tab 1: Full-Height Sandboxed Email Body Viewer
+    // Tab 1: Full-Height Sandboxed Email Body Viewer (with safe word-by-word search highlight)
     const iframe = document.getElementById('emailBodyFrame');
+    const hlCss = 'mark.owa-hl{background:#fef08a;color:#0f172a;padding:0 2px;border-radius:2px;box-shadow:0 0 0 1px rgba(202,138,4,0.28);}';
     if (em.body_html && em.body_html.trim()) {
-      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}td,th{padding:4px 8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #cbd5e1;color:#475569;}</style></head><body>${em.body_html}</body></html>`;
+      const renderedHtml = state.searchQuery ? highlightHtmlWithQuery(em.body_html, state.searchQuery) : em.body_html;
+      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}td,th{padding:4px 8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #cbd5e1;color:#475569;}${hlCss}</style></head><body>${renderedHtml}</body></html>`;
     } else {
       const isSilentPreview = (em.body_status === 'oom_guarded' || (em.body_status === 'preview_only' && state.settings.classic_com_no_popup_mode));
       const rawBody = em.body_text || em.preview_text || '(Chưa tải chi tiết thân mail để tránh bật bảng xác nhận Outlook — bấm "Mở Outlook" ở góc trên hoặc bấm "Kết nối Trực tiếp" để tự động tải full nội dung)';
@@ -1177,10 +1204,11 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
+      const renderedTxt = state.searchQuery ? highlightHtmlWithQuery(`<div>${escaped}</div>`, state.searchQuery) : escaped;
       const noteBanner = isSilentPreview
         ? `<div style="margin-bottom:12px;padding:8px 11px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e;font-size:12px;"><strong>Chế độ Êm đang bật:</strong> Đang hiển thị bản xem trước không chạm vùng bảo mật Outlook (không bật bảng xác nhận). Bấm <b>Mở Outlook</b> để xem cửa sổ gốc, hoặc bấm <b>Kết nối Trực tiếp</b> trên thanh thông báo để tải 100% nội dung HTML &amp; đính kèm tự động.</div>`
         : '';
-      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}.txt{white-space:pre-wrap;}</style></head><body>${noteBanner}<div class="txt">${escaped}</div></body></html>`;
+      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}.txt{white-space:pre-wrap;}${hlCss}</style></head><body>${noteBanner}<div class="txt">${renderedTxt}</div></body></html>`;
     }
   }
 
@@ -1528,13 +1556,346 @@
 
   document.getElementById('customerFilterInput').addEventListener('input', renderCustomerSidebar);
 
+  // ---------------- Word-by-Word Search Highlighting & Advanced Filters ----------------
+  function foldViTextJs(str) {
+    return String(str || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'd')
+      .toLowerCase();
+  }
+
+  function hasViDiacriticsJs(tok) {
+    const lower = String(tok || '').toLowerCase();
+    return foldViTextJs(lower) !== lower;
+  }
+
+  function parseSearchHighlightTokens(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return [];
+    const tokens = [];
+    const quoteRe = /"([^"]+)"/g;
+    let m;
+    while ((m = quoteRe.exec(q)) !== null) {
+      const phrase = m[1].trim();
+      if (phrase) tokens.push(phrase);
+    }
+    const rest = q.replace(quoteRe, ' ');
+    for (const part of rest.split(/\s+/)) {
+      const cleaned = part.replace(/^[,;:|()[\]{}<>'`]+|[,;:|()[\]{}<>'`]+$/g, '');
+      if (cleaned.length >= 2 || /\d/.test(cleaned)) {
+        tokens.push(cleaned);
+      }
+    }
+    return Array.from(new Set(tokens));
+  }
+
+  function findHighlightRangesInText(text, tokens) {
+    if (!text || !tokens.length) return [];
+    const lowerOrig = text.toLowerCase();
+    let foldedStr = '';
+    const origStarts = [];
+    const origEnds = [];
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i);
+      const chLen = cp > 0xffff ? 2 : 1;
+      const ch = text.slice(i, i + chLen);
+      const fCh = foldViTextJs(ch);
+      for (let k = 0; k < fCh.length; k += 1) {
+        foldedStr += fCh[k];
+        origStarts.push(i);
+        origEnds.push(i + chLen);
+      }
+      i += chLen;
+    }
+
+    const rawRanges = [];
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (hasViDiacriticsJs(tok)) {
+        const needle = tok.toLowerCase();
+        let pos = 0;
+        while (pos < lowerOrig.length) {
+          const idx = lowerOrig.indexOf(needle, pos);
+          if (idx === -1) break;
+          rawRanges.push([idx, idx + needle.length]);
+          pos = idx + Math.max(1, needle.length);
+        }
+      } else {
+        const fNeedle = foldViTextJs(tok);
+        if (!fNeedle) continue;
+        let pos = 0;
+        while (pos < foldedStr.length) {
+          const idx = foldedStr.indexOf(fNeedle, pos);
+          if (idx === -1) break;
+          const oStart = origStarts[idx];
+          const oEnd = origEnds[idx + fNeedle.length - 1];
+          if (oStart !== undefined && oEnd !== undefined && oEnd > oStart) {
+            rawRanges.push([oStart, oEnd]);
+          }
+          pos = idx + Math.max(1, fNeedle.length);
+        }
+      }
+    }
+    if (!rawRanges.length) return [];
+    rawRanges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
+    const merged = [rawRanges[0]];
+    for (let i = 1; i < rawRanges.length; i += 1) {
+      const prev = merged[merged.length - 1];
+      const cur = rawRanges[i];
+      if (cur[0] <= prev[1]) {
+        prev[1] = Math.max(prev[1], cur[1]);
+      } else {
+        merged.push(cur);
+      }
+    }
+    return merged.slice(0, 120);
+  }
+
+  function appendHighlightedText(container, text, rawQuery) {
+    const str = String(text || '');
+    const tokens = parseSearchHighlightTokens(rawQuery);
+    const ranges = findHighlightRangesInText(str, tokens);
+    if (!ranges.length) {
+      container.textContent = str;
+      return;
+    }
+    let cursor = 0;
+    for (const [start, end] of ranges) {
+      if (start > cursor) {
+        container.appendChild(document.createTextNode(str.slice(cursor, start)));
+      }
+      container.appendChild(mkEl('mark', 'owa-hl', str.slice(start, end)));
+      cursor = end;
+    }
+    if (cursor < str.length) {
+      container.appendChild(document.createTextNode(str.slice(cursor)));
+    }
+  }
+
+  function highlightHtmlWithQuery(rawHtml, rawQuery) {
+    const tokens = parseSearchHighlightTokens(rawQuery);
+    if (!tokens.length || !rawHtml) return rawHtml;
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(`<!doctype html><html><body>${rawHtml}</body></html>`, 'text/html');
+      const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'TITLE']);
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+      const textNodes = [];
+      let curNode;
+      while ((curNode = walker.nextNode())) {
+        const parentTag = curNode.parentElement ? curNode.parentElement.tagName : '';
+        if (!skipTags.has(parentTag) && curNode.nodeValue && curNode.nodeValue.trim()) {
+          textNodes.push(curNode);
+        }
+      }
+      for (const tNode of textNodes) {
+        const val = tNode.nodeValue;
+        const ranges = findHighlightRangesInText(val, tokens);
+        if (!ranges.length) continue;
+        const frag = doc.createDocumentFragment();
+        let cursor = 0;
+        for (const [start, end] of ranges) {
+          if (start > cursor) {
+            frag.appendChild(doc.createTextNode(val.slice(cursor, start)));
+          }
+          const mark = doc.createElement('mark');
+          mark.className = 'owa-hl';
+          mark.textContent = val.slice(start, end);
+          frag.appendChild(mark);
+          cursor = end;
+        }
+        if (cursor < val.length) {
+          frag.appendChild(doc.createTextNode(val.slice(cursor)));
+        }
+        tNode.parentNode.replaceChild(frag, tNode);
+      }
+      return doc.body.innerHTML;
+    } catch (_err) {
+      return rawHtml;
+    }
+  }
+
+  function updateAdvFilterIndicator() {
+    const panelCnt = [
+      state.filterSender,
+      state.filterRecipient,
+      state.filterDirection,
+      state.filterAttachment,
+      state.dateFrom,
+      state.dateTo,
+    ].filter(Boolean).length;
+    const anyCnt = panelCnt + (state.searchQuery ? 1 : 0) + (state.searchScope !== 'all' ? 1 : 0);
+
+    const btnAdv = document.getElementById('btnToggleAdvFilters');
+    if (btnAdv) {
+      const arrow = state.advFiltersOpen ? '▴' : '▾';
+      btnAdv.textContent = panelCnt > 0 ? `Bộ lọc (${panelCnt}) ${arrow}` : `Bộ lọc ${arrow}`;
+      btnAdv.classList.toggle('is-active', state.advFiltersOpen || panelCnt > 0);
+      btnAdv.setAttribute('aria-expanded', state.advFiltersOpen ? 'true' : 'false');
+    }
+    const btnClear = document.getElementById('btnClearDates');
+    if (btnClear) {
+      btnClear.classList.toggle('is-active', anyCnt > 0);
+      btnClear.textContent = anyCnt > 0 ? `Xóa lọc (${anyCnt})` : 'Xóa lọc';
+    }
+  }
+
+  function collectKnownFilterContacts() {
+    const byEmail = new Map();
+    for (const myEm of state.settings.my_emails || []) {
+      const clean = String(myEm || '').trim().toLowerCase();
+      if (clean) {
+        byEmail.set(clean, {
+          email: clean,
+          name: 'Hộp thư của tôi',
+          meta: 'Email của bạn',
+        });
+      }
+    }
+    for (const c of state.contacts || []) {
+      const clean = String(c.email || '').trim().toLowerCase();
+      if (!clean) continue;
+      byEmail.set(clean, {
+        email: clean,
+        name: c.name || '',
+        meta: [c.company_name, c.department].filter(Boolean).join(' • ') || entityTypeLabel(c.entity_type),
+      });
+    }
+    for (const em of state.emails || []) {
+      const sEm = String(em.sender_email || '').trim().toLowerCase();
+      if (sEm && !byEmail.has(sEm)) {
+        byEmail.set(sEm, {
+          email: sEm,
+          name: em.sender_name || '',
+          meta: em.customer_name || '',
+        });
+      }
+    }
+    return Array.from(byEmail.values());
+  }
+
+  function wireFilterContactAutocomplete(inputId, dropdownId, onValueChanged) {
+    const inputEl = document.getElementById(inputId);
+    const dropEl = document.getElementById(dropdownId);
+    if (!inputEl || !dropEl) return;
+
+    const closeSuggest = () => dropEl.classList.add('hidden');
+
+    const renderSuggestions = () => {
+      const raw = inputEl.value;
+      const parts = raw.split(/[;,]/);
+      const lastTok = foldViTextJs((parts[parts.length - 1] || '').trim());
+      const pool = collectKnownFilterContacts();
+      const matches = [];
+      for (const c of pool) {
+        if (
+          !lastTok ||
+          foldViTextJs(c.email).includes(lastTok) ||
+          foldViTextJs(c.name).includes(lastTok) ||
+          foldViTextJs(c.meta).includes(lastTok)
+        ) {
+          matches.push(c);
+        }
+        if (matches.length >= 10) break;
+      }
+      if (!matches.length) {
+        closeSuggest();
+        return;
+      }
+      dropEl.replaceChildren();
+      for (const c of matches) {
+        const btn = mkEl('button', 'contact-suggest-item');
+        btn.type = 'button';
+        const disp = c.name && c.name.toLowerCase() !== c.email ? `${c.name} <${c.email}>` : c.email;
+        const leftSpan = mkEl('span', '', disp);
+        leftSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-weight:600;';
+        const rightSpan = mkEl('span', 'helper-text', c.meta || '');
+        rightSpan.style.cssText = 'flex-shrink:0;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        btn.append(leftSpan, rightSpan);
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean);
+          const nextVal = appendUniqueRecipients(prefix.join('; '), [c.email]);
+          inputEl.value = nextVal;
+          closeSuggest();
+          onValueChanged(nextVal);
+        });
+        dropEl.appendChild(btn);
+      }
+      dropEl.classList.remove('hidden');
+    };
+
+    let debounceTimer = null;
+    inputEl.addEventListener('focus', renderSuggestions);
+    inputEl.addEventListener('input', () => {
+      renderSuggestions();
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        onValueChanged(inputEl.value.trim());
+      }, 240);
+    });
+    inputEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeSuggest();
+      else if (ev.key === 'Enter') {
+        closeSuggest();
+        clearTimeout(debounceTimer);
+        onValueChanged(inputEl.value.trim());
+      }
+    });
+    inputEl.addEventListener('blur', () => {
+      setTimeout(closeSuggest, 140);
+    });
+  }
+
   let searchTimer = null;
   document.getElementById('globalSearchInput').addEventListener('input', (e) => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
+    searchTimer = setTimeout(async () => {
       state.searchQuery = e.target.value.trim();
-      refreshCenterPane();
+      updateAdvFilterIndicator();
+      await refreshCenterPane();
+      if (state.selectedEmailId && state.currentEmail) {
+        selectEmail(state.selectedEmailId, state.detailTab);
+      }
     }, 240);
+  });
+
+  document.getElementById('filterSearchScopeSelect').addEventListener('change', (e) => {
+    state.searchScope = e.target.value || 'all';
+    updateAdvFilterIndicator();
+    if (state.searchQuery) refreshCenterPane();
+  });
+
+  document.getElementById('btnToggleAdvFilters').addEventListener('click', () => {
+    state.advFiltersOpen = !state.advFiltersOpen;
+    document.getElementById('advEmailFiltersPanel').classList.toggle('hidden', !state.advFiltersOpen);
+    updateAdvFilterIndicator();
+  });
+
+  wireFilterContactAutocomplete('filterSenderInput', 'filterSenderSuggest', (val) => {
+    state.filterSender = val;
+    updateAdvFilterIndicator();
+    refreshCenterPane();
+  });
+
+  wireFilterContactAutocomplete('filterRecipientInput', 'filterRecipientSuggest', (val) => {
+    state.filterRecipient = val;
+    updateAdvFilterIndicator();
+    refreshCenterPane();
+  });
+
+  document.getElementById('filterDirectionSelect').addEventListener('change', (e) => {
+    state.filterDirection = e.target.value || '';
+    updateAdvFilterIndicator();
+    refreshCenterPane();
+  });
+
+  document.getElementById('filterAttachmentSelect').addEventListener('change', (e) => {
+    state.filterAttachment = e.target.value || '';
+    updateAdvFilterIndicator();
+    refreshCenterPane();
   });
 
   window.addEventListener('keydown', (e) => {
@@ -1549,21 +1910,40 @@
 
   document.getElementById('filterDateFrom').addEventListener('change', (e) => {
     state.dateFrom = e.target.value;
+    updateAdvFilterIndicator();
     refreshCenterPane();
   });
   document.getElementById('filterDateTo').addEventListener('change', (e) => {
     state.dateTo = e.target.value;
+    updateAdvFilterIndicator();
     refreshCenterPane();
   });
-  document.getElementById('btnClearDates').addEventListener('click', () => {
+  document.getElementById('btnClearDates').addEventListener('click', async () => {
+    const hadSearch = Boolean(state.searchQuery);
     state.dateFrom = '';
     state.dateTo = '';
+    state.filterSender = '';
+    state.filterRecipient = '';
+    state.filterDirection = '';
+    state.filterAttachment = '';
+    state.searchQuery = '';
+    state.searchScope = 'all';
     state.starredSubjectFilter = '';
     document.getElementById('filterDateFrom').value = '';
     document.getElementById('filterDateTo').value = '';
+    document.getElementById('filterSenderInput').value = '';
+    document.getElementById('filterRecipientInput').value = '';
+    document.getElementById('filterDirectionSelect').value = '';
+    document.getElementById('filterAttachmentSelect').value = '';
+    document.getElementById('globalSearchInput').value = '';
+    document.getElementById('filterSearchScopeSelect').value = 'all';
     const subjInp = document.getElementById('starredSubjectFilterInput');
     if (subjInp) subjInp.value = '';
-    refreshCenterPane();
+    updateAdvFilterIndicator();
+    await refreshCenterPane();
+    if (hadSearch && state.selectedEmailId && state.currentEmail) {
+      selectEmail(state.selectedEmailId, state.detailTab);
+    }
   });
 
   document.getElementById('starredGroupBySelect').addEventListener('change', (e) => {

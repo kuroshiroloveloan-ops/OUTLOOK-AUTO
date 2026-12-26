@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from typing import Any
+import unicodedata
 
 from outlook_assistant.models import RawAttachmentMeta, RawMailDetail, RawMailHeader
 from outlook_assistant.security import dpapi_decrypt, dpapi_encrypt, sanitize_email_html
@@ -42,6 +43,113 @@ _DEFAULT_TEMPLATES = [
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fold_vi_text(text: str) -> str:
+    if not text:
+        return ""
+    low = text.lower().replace("đ", "d")
+    nfd = unicodedata.normalize("NFD", low)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
+def _parse_search_tokens(query: str) -> list[str]:
+    if not query or not query.strip():
+        return []
+    tokens: list[str] = []
+
+    def _consume_quote(m: re.Match[str]) -> str:
+        phrase = m.group(1).strip()
+        if phrase:
+            tokens.append(phrase)
+        return " "
+
+    remainder = re.sub(r'"([^"]+)"', _consume_quote, query)
+    for w in remainder.split():
+        clean = w.strip()
+        if clean:
+            tokens.append(clean)
+    return tokens
+
+
+def _matches_all_word_tokens(haystack: str, tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+    if not haystack:
+        return False
+    hay_low = haystack.lower()
+    hay_fold: str | None = None
+    for tok in tokens:
+        t_low = tok.lower()
+        t_fold = _fold_vi_text(t_low)
+        has_explicit_diacritic = t_low != t_fold
+        if has_explicit_diacritic:
+            if t_low not in hay_low:
+                return False
+        else:
+            if hay_fold is None:
+                hay_fold = _fold_vi_text(hay_low)
+            if t_fold not in hay_fold:
+                return False
+    return True
+
+
+def _build_search_snippet(
+    body_text: str,
+    att_names: str,
+    att_texts: str,
+    tokens: list[str],
+    existing_preview: str,
+) -> str:
+    if not tokens:
+        return ""
+    if existing_preview and _matches_all_word_tokens(existing_preview, tokens):
+        return ""
+    sources = [
+        ("", re.sub(r"\s+", " ", body_text or "").strip()),
+        ("[Trong file] ", re.sub(r"\s+", " ", f"{att_names or ''} {att_texts or ''}").strip()),
+    ]
+    for prefix, src in sources:
+        if not src:
+            continue
+        src_low = src.lower()
+        src_fold = _fold_vi_text(src_low)
+        best_idx = -1
+        for tok in tokens:
+            t_low = tok.lower()
+            t_fold = _fold_vi_text(t_low)
+            idx = src_low.find(t_low) if t_low != t_fold else src_fold.find(t_fold)
+            if idx >= 0:
+                best_idx = idx
+                break
+        if best_idx >= 0:
+            # Map approximate character offset safely (folded len <= src len)
+            approx = min(max(0, best_idx), max(0, len(src) - 1))
+            start = max(0, approx - 42)
+            end = min(len(src), approx + 98)
+            prefix_dots = "…" if start > 0 else ""
+            suffix_dots = "…" if end < len(src) else ""
+            return f"{prefix}{prefix_dots}{src[start:end].strip()}{suffix_dots}"
+    return ""
+
+
+def _matches_any_contact_token(haystack: str, raw_filter: str) -> bool:
+    parts = [p.strip() for p in re.split(r"[;,]+", raw_filter or "") if p.strip()]
+    if not parts:
+        return True
+    if not haystack:
+        return False
+    hay_low = haystack.lower()
+    hay_fold = _fold_vi_text(hay_low)
+    for p in parts:
+        p_low = p.lower()
+        p_fold = _fold_vi_text(p_low)
+        if p_low != p_fold:
+            if p_low in hay_low:
+                return True
+        elif p_fold in hay_fold:
+            return True
+    return False
 
 
 def normalize_iso_utc(ts_str: str) -> str:
@@ -1741,8 +1849,7 @@ class Database:
         limit: int = 100,
         starred_only: bool = False,
     ) -> list[dict[str, Any]]:
-        tokens = [re.sub(r'[^\w\-]', '', tok).strip("-") for tok in query.strip().split()]
-        tokens = [t for t in tokens if t]
+        tokens = [t for t in re.findall(r"\w+", query.strip(), flags=re.UNICODE) if t]
         if not tokens:
             return self.list_emails(view="starred" if starred_only else "all", customer_id=customer_id, limit=limit)
         fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
@@ -1765,7 +1872,14 @@ class Database:
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._email_row_to_dict(r) for r in rows]
+            if rows:
+                return [self._email_row_to_dict(r) for r in rows]
+        return self.list_emails(
+            view="starred" if starred_only else "all",
+            customer_id=customer_id,
+            search_query=query,
+            limit=limit,
+        )
 
     @staticmethod
     def _conversation_group_key(row_dict: dict[str, Any]) -> str:
@@ -1915,19 +2029,14 @@ class Database:
         group_threads: bool = False,
         entity_type: str = "",
         department: str = "",
+        sender: str = "",
+        recipient: str = "",
+        direction_filter: str = "",
+        attachment_filter: str = "",
+        search_scope: str = "all",
     ) -> list[dict[str, Any]]:
-        fetch_limit = limit * 3 if group_threads else limit
-        if search_query.strip():
-            results = self.search_emails_fts(
-                search_query,
-                customer_id=customer_id,
-                limit=fetch_limit,
-                starred_only=(view == "starred"),
-            )
-            filtered = self._filter_emails_in_memory(
-                results, view=view, date_from=date_from, date_to=date_to, entity_type=entity_type, department=department
-            )
-            return self._attach_thread_counts_and_group(filtered, group_threads=group_threads, limit=limit)
+        has_text_or_person_filter = bool(search_query.strip() or sender.strip() or recipient.strip())
+        fetch_limit = (limit * 3 if group_threads else limit) if not has_text_or_person_filter else 5000
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -1944,6 +2053,35 @@ class Database:
         if department.strip():
             clauses.append("(lower(e.department) = lower(?) OR (e.department = '' AND lower(COALESCE(c.default_department, '')) = lower(?)))")
             params.extend([department.strip(), department.strip()])
+
+        df = direction_filter.strip().lower()
+        if df == "inbound":
+            clauses.append("e.direction = 'inbound'")
+        elif df == "direct_to_me":
+            clauses.append("COALESCE(e.is_direct_to_me, 0) = 1")
+        elif df == "cc_only":
+            clauses.append("e.direction = 'inbound' AND COALESCE(e.is_direct_to_me, 0) = 0")
+        elif df == "outbound":
+            clauses.append("e.direction = 'outbound'")
+        elif df == "outbound_teammate":
+            clauses.append("e.direction = 'outbound_teammate'")
+        elif df == "internal":
+            clauses.append("(e.direction = 'internal' OR c.entity_type = 'internal')")
+
+        af = attachment_filter.strip().lower()
+        if af == "has_files":
+            clauses.append("(e.real_attachment_count > 0 OR e.has_attachments = 1)")
+        elif af == "no_files":
+            clauses.append("(e.real_attachment_count = 0 AND e.has_attachments = 0)")
+        elif af == "pdf":
+            clauses.append("EXISTS (SELECT 1 FROM attachments a WHERE a.email_id = e.id AND a.is_inline_noise = 0 AND lower(a.ext) = '.pdf')")
+        elif af == "excel":
+            clauses.append("EXISTS (SELECT 1 FROM attachments a WHERE a.email_id = e.id AND a.is_inline_noise = 0 AND lower(a.ext) IN ('.xlsx', '.xls', '.xlsm', '.csv'))")
+        elif af == "word":
+            clauses.append("EXISTS (SELECT 1 FROM attachments a WHERE a.email_id = e.id AND a.is_inline_noise = 0 AND lower(a.ext) IN ('.docx', '.doc'))")
+        elif af == "starred":
+            clauses.append("COALESCE(e.is_starred, 0) = 1")
+
         if view == "unreplied":
             clauses.append("e.reply_state = 'unreplied'")
         elif view == "starred":
@@ -1971,20 +2109,99 @@ class Database:
             params.append(s_to)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        scope = (search_scope or "all").strip().lower()
+        need_att_text = bool(search_query.strip()) and scope in ("all", "attachment")
+        att_cols = (
+            """,
+                   (SELECT GROUP_CONCAT(a.filename, ' ') FROM attachments a WHERE a.email_id = e.id AND a.is_inline_noise = 0) AS _att_names,
+                   (SELECT GROUP_CONCAT(a.extracted_text, '\n') FROM attachments a WHERE a.email_id = e.id AND a.extracted_text != '') AS _att_texts"""
+            if need_att_text
+            else ""
+        )
+
         sql = f"""
             SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
                    c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
-                   c.default_department AS customer_default_department
+                   c.default_department AS customer_default_department{att_cols}
             FROM emails e
             LEFT JOIN customers c ON c.id = e.customer_id
             {where}
             ORDER BY e.received_at DESC
             LIMIT ? OFFSET ?
         """
-        params.extend([fetch_limit, offset])
+        params.extend([fetch_limit, 0 if has_text_or_person_filter else offset])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            items = [self._email_row_to_dict(r) for r in rows]
+            items = []
+            for r in rows:
+                d = self._email_row_to_dict(r)
+                d.pop("body_html", None)
+                items.append(d)
+
+        if has_text_or_person_filter:
+            word_tokens = _parse_search_tokens(search_query)
+            sender_q = sender.strip()
+            recip_q = recipient.strip()
+            matched_items: list[dict[str, Any]] = []
+            for it in items:
+                if sender_q:
+                    s_hay = f"{it.get('sender_name') or ''} {it.get('sender_email') or ''}"
+                    if not _matches_any_contact_token(s_hay, sender_q):
+                        continue
+                if recip_q:
+                    rec_obj = it.get("recipients") or {}
+                    r_parts: list[str] = []
+                    for bucket in ("to", "cc"):
+                        for p in rec_obj.get(bucket) or []:
+                            r_parts.append(str(p.get("name") or ""))
+                            r_parts.append(str(p.get("email") or ""))
+                    if not _matches_any_contact_token(" ".join(r_parts), recip_q):
+                        continue
+                if word_tokens:
+                    if scope == "subject":
+                        hay = str(it.get("subject") or "")
+                    elif scope == "body":
+                        hay = f"{it.get('body_text') or ''}\n{it.get('preview_text') or ''}"
+                    elif scope == "attachment":
+                        hay = f"{it.get('_att_names') or ''}\n{it.get('_att_texts') or ''}"
+                    else:
+                        rec_obj = it.get("recipients") or {}
+                        rec_flat = " ".join(
+                            f"{p.get('name') or ''} {p.get('email') or ''}"
+                            for b in ("to", "cc")
+                            for p in (rec_obj.get(b) or [])
+                        )
+                        hay = "\n".join(
+                            [
+                                str(it.get("subject") or ""),
+                                str(it.get("body_text") or ""),
+                                str(it.get("preview_text") or ""),
+                                str(it.get("ai_summary") or ""),
+                                str(it.get("sender_name") or ""),
+                                str(it.get("sender_email") or ""),
+                                rec_flat,
+                                str(it.get("customer_name") or ""),
+                                str(it.get("department") or ""),
+                                str(it.get("_att_names") or ""),
+                                str(it.get("_att_texts") or ""),
+                            ]
+                        )
+                    if not _matches_all_word_tokens(hay, word_tokens):
+                        continue
+                    snippet = _build_search_snippet(
+                        str(it.get("body_text") or ""),
+                        str(it.get("_att_names") or ""),
+                        str(it.get("_att_texts") or ""),
+                        word_tokens,
+                        str(it.get("ai_summary") or it.get("preview_text") or ""),
+                    )
+                    if snippet:
+                        it["search_snippet"] = snippet
+                it.pop("_att_names", None)
+                it.pop("_att_texts", None)
+                matched_items.append(it)
+            items = matched_items[offset:]
+
         return self._attach_thread_counts_and_group(items, group_threads=group_threads, limit=limit)
 
     def _filter_emails_in_memory(

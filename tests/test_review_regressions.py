@@ -2270,6 +2270,139 @@ def test_starred_important_emails_by_customer_subject_thread_and_date(tmp_path: 
     assert r_batch.json()["counts"]["starred"] == 1
 
 
+def test_word_by_word_mail_search_and_sender_recipient_advanced_filters(tmp_path: Path) -> None:
+    from outlook_assistant.models import RawAttachmentMeta, RawMailDetail
+
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'id="filterSenderInput"' in html_txt
+    assert 'id="filterRecipientInput"' in html_txt
+    assert 'id="filterDirectionSelect"' in html_txt
+    assert 'id="filterAttachmentSelect"' in html_txt
+    assert 'id="filterSearchScopeSelect"' in html_txt
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_tpv = db.upsert_customer("PIONEER TPV", primary_domain="intl.pioneer.co.jp")
+    c_pss = db.upsert_customer("PSS HUNGARY", primary_domain="pss.example.com")
+
+    hdr1 = RawMailHeader(
+        message_uid="srch-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="Sent",
+        entry_id="501",
+        internet_msg_id="<s501@firm.vn>",
+        in_reply_to="",
+        conversation_topic="PIONEER TPV: New item / TYF3250-A/VI",
+        subject="PIONEER TPV: New item / TYF3250-A/VI",
+        sender_name="Sales 1",
+        sender_email="sales1@firm.vn",
+        to_recipients=[
+            {"name": "Bui Ha", "email": "ha_bui@intl.pioneer.co.jp"},
+            {"name": "Sales 3", "email": "sales3@firm.vn"},
+        ],
+        cc_recipients=[{"name": "Finance Team", "email": "finance@firm.vn"}],
+        received_at_iso="2026-06-24T04:23:00Z",
+        has_attachments=True,
+        preview_text="Dear Chị Hà, Bên em gửi bảng báo giá + chi phí khuôn trong attach file",
+    )
+    e1 = db.upsert_email_header(acc_id, hdr1, c_tpv, "outbound_teammate", True, normalize_thread_key(hdr1.subject, c_tpv))
+    db.save_email_detail(
+        e1,
+        RawMailDetail(
+            header=hdr1,
+            body_text="Dear Chị Hà\nBên em gửi bảng báo giá + chi phí khuôn trong attach file\nChị nhận thông tin và xác nhận phản hồi giúp bên em ạ",
+            body_html="<p>Bên em gửi bảng báo giá + chi phí khuôn</p>",
+            attachments=[
+                RawAttachmentMeta(att_index=1, filename="TYF3250 QUOTATION.pdf", ext=".pdf", size_bytes=45000, content_id="", is_inline_noise=False)
+            ],
+        ),
+        customer_id=c_tpv,
+        direction="outbound_teammate",
+        is_direct_to_me=True,
+    )
+    db.update_attachment_extracted_text(e1, 1, "Mold tooling cost USD 4,800 cavity 1x2")
+
+    hdr2 = RawMailHeader(
+        message_uid="srch-2",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="502",
+        internet_msg_id="<s502@pss.example.com>",
+        in_reply_to="",
+        conversation_topic="RE: S2601804542 : PSS HUNGARY: Booking Request",
+        subject="RE: S2601804542 : PSS HUNGARY: Booking Request",
+        sender_name="Jenny Yao",
+        sender_email="jenny.yao@pss.example.com",
+        to_recipients=[{"name": "Hang Nguyen", "email": "hang@hellmann.example.com"}],
+        cc_recipients=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+        received_at_iso="2026-06-24T13:23:00Z",
+        has_attachments=True,
+        preview_text="Hi Hang, Any update for SO release? Pls help share the booking confirmation to us",
+    )
+    e2 = db.upsert_email_header(acc_id, hdr2, c_pss, "inbound", False, normalize_thread_key(hdr2.subject, c_pss))
+    db.save_email_detail(
+        e2,
+        RawMailDetail(
+            header=hdr2,
+            body_text="Hi Hang, Any update for SO release? Pls help share the booking confirmation to us, thanks.",
+            body_html="<p>Hi Hang, Any update for SO release?</p>",
+            attachments=[
+                RawAttachmentMeta(att_index=1, filename="Booking_Schedule.xlsx", ext=".xlsx", size_bytes=28000, content_id="", is_inline_noise=False)
+            ],
+        ),
+        customer_id=c_pss,
+        direction="inbound",
+        is_direct_to_me=False,
+    )
+
+    # 1. Word-by-word search across scattered non-adjacent words in email body (both accented AND unaccented!)
+    r_words = client.get("/api/emails", params={"q": "gửi khuôn xác nhận", "group_threads": "false"}).json()["emails"]
+    assert [m["id"] for m in r_words] == [e1]
+
+    r_unaccented = client.get("/api/emails", params={"q": "bang bao gia chi phi khuon", "group_threads": "false"}).json()["emails"]
+    assert [m["id"] for m in r_unaccented] == [e1]
+
+    # 2. Mid-word code & punctuation-heavy code search ("3250", "TYF3250-A/VI", "1804542") never crashes FTS5 and finds exact mail!
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "3250"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "TYF3250-A/VI"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "1804542"}).json()["emails"]] == [e2]
+
+    # 3. Search inside attachment text ("cavity 1x2") & search_scope ("subject" vs "body" vs "attachment")
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "tooling cavity"}).json()["emails"]] == [e1]
+    assert client.get("/api/emails", params={"q": "chi phí khuôn", "search_scope": "subject"}).json()["emails"] == []
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "chi phí khuôn", "search_scope": "body"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"q": "QUOTATION.pdf", "search_scope": "attachment"}).json()["emails"]] == [e1]
+
+    # 4. Filter by Sender (name or email)
+    assert [m["id"] for m in client.get("/api/emails", params={"sender": "Jenny Yao"}).json()["emails"]] == [e2]
+    assert [m["id"] for m in client.get("/api/emails", params={"sender": "sales1@firm.vn"}).json()["emails"]] == [e1]
+
+    # 5. Filter by Recipient (To or CC name or email)
+    assert [m["id"] for m in client.get("/api/emails", params={"recipient": "ha_bui@intl.pioneer.co.jp"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"recipient": "finance@firm.vn"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"recipient": "Hang Nguyen"}).json()["emails"]] == [e2]
+
+    # 6. Filter by Direction / To-vs-CC role & Attachment file type
+    assert [m["id"] for m in client.get("/api/emails", params={"direction_filter": "cc_only"}).json()["emails"]] == [e2]
+    assert [m["id"] for m in client.get("/api/emails", params={"direction_filter": "direct_to_me"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"attachment_filter": "pdf"}).json()["emails"]] == [e1]
+    assert [m["id"] for m in client.get("/api/emails", params={"attachment_filter": "excel"}).json()["emails"]] == [e2]
+
+
+
 
 
 
