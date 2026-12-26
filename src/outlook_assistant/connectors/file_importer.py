@@ -26,6 +26,23 @@ _EXT_TO_RASTER_MIME: dict[str, str] = {
 }
 _SAFE_RASTER_MIMES = set(_EXT_TO_RASTER_MIME.values()) | {"image/jpg"}
 _CID_SRC_RE = re.compile(r'(["\'])\s*cid:([^"\'>\s]+)\s*\1', re.IGNORECASE)
+_LIVE_CID_SRC_RE = re.compile(r'\bsrc\s*=\s*(["\'])\s*cid:([^"\'>\s]+)\s*\1', re.IGNORECASE)
+_TRANSPARENT_1PX_GIF_URI = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+
+def has_unresolved_cid_src(body_html: str) -> bool:
+    """Return True only when an actual HTML src='cid:...' attribute remains (ignores Outlook alt='Description: cid:...')."""
+    return bool(body_html and _LIVE_CID_SRC_RE.search(body_html))
+
+
+def neutralize_orphan_cid_sources(body_html: str) -> str:
+    """Replace unresolvable orphan src='cid:...' references (stripped from old quoted replies) with a 1x1 transparent GIF."""
+    if not has_unresolved_cid_src(body_html):
+        return body_html
+    return _LIVE_CID_SRC_RE.sub(
+        lambda m: f"src={m.group(1)}{_TRANSPARENT_1PX_GIF_URI}{m.group(1)}",
+        body_html,
+    )
 
 
 def build_cid_data_uri_map(
@@ -180,6 +197,8 @@ def parse_eml_bytes(
     body_html = "\n".join(html_parts).strip()
     if body_html and cid_image_entries:
         body_html = replace_cid_sources_in_html(body_html, build_cid_data_uri_map(cid_image_entries))
+    if body_html:
+        body_html = neutralize_orphan_cid_sources(body_html)
 
     body_text = _clean_extracted_plain_text("\n".join(plain_parts))
     if not body_text and body_html:
@@ -298,6 +317,8 @@ def parse_msg_file(msg_path: Path, message_uid: str = "") -> RawMailDetail:
 
         if body_html and cid_image_entries:
             body_html = replace_cid_sources_in_html(body_html, build_cid_data_uri_map(cid_image_entries))
+        if body_html:
+            body_html = neutralize_orphan_cid_sources(body_html)
         if not body_text and body_html:
             soup = BeautifulSoup(body_html, "html.parser")
             for bad in soup(["script", "style"]):

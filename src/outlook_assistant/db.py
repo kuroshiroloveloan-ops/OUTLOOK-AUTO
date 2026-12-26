@@ -2041,6 +2041,20 @@ class Database:
             self._refresh_email_fts(email_id)
             self._conn.commit()
 
+    def get_email_body_for_viewer(self, email_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT e.id, e.body_status, e.body_text, e.preview_text,
+                       COALESCE(NULLIF(eb.body_html, ''), e.body_html) AS body_html
+                FROM emails e
+                LEFT JOIN email_bodies eb ON eb.email_id = e.id
+                WHERE e.id = ?
+                """,
+                (email_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def get_email(self, email_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(

@@ -58,6 +58,11 @@
     previewAttId: null,
     previewPayload: null,
     previewPdfShowText: false,
+    selectReqSeq: 0,
+    selectAbortCtrl: null,
+    emailDetailCache: new Map(),
+    threadCardsDirty: false,
+    attGridDirty: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -204,6 +209,46 @@
     return m ? m[1].toUpperCase().slice(0, 4) : 'FILE';
   }
 
+  function clearEmailDetailCache(emailId = null) {
+    if (emailId !== null && emailId !== undefined) {
+      state.emailDetailCache.delete(Number(emailId));
+    } else {
+      state.emailDetailCache.clear();
+    }
+  }
+
+  function updateSelectedEmailRowHighlight(emailId) {
+    const box = document.getElementById('centerListContainer');
+    if (!box) return;
+    const targetStr = String(emailId);
+    for (const prev of box.querySelectorAll('.mail-row.selected')) {
+      if (prev.dataset.emailId !== targetStr) {
+        prev.classList.remove('selected');
+      }
+    }
+    for (const next of box.querySelectorAll(`.mail-row[data-email-id="${targetStr}"]`)) {
+      next.classList.add('selected');
+    }
+  }
+
+  function buildEmailBodyHtmlUrl(emailId, cacheBust = '') {
+    const params = new URLSearchParams();
+    if (state.searchQuery) params.set('q', state.searchQuery);
+    if (cacheBust) params.set('v', cacheBust);
+    const qs = params.toString();
+    return `/api/emails/${emailId}/body-html${qs ? '?' + qs : ''}`;
+  }
+
+  function ensureLazyDetailTabsRendered() {
+    if (state.detailTab === 'thread' && state.threadCardsDirty && state.currentEmail) {
+      renderThreadCardsListDom(state.currentEmail);
+      state.threadCardsDirty = false;
+    } else if (state.detailTab === 'files' && state.attGridDirty) {
+      renderDetailAttachmentGridDom();
+      state.attGridDirty = false;
+    }
+  }
+
   function setDetailTab(tabName) {
     state.detailTab = tabName;
     for (const btn of document.querySelectorAll('#detailTabsBar [data-detail-tab]')) {
@@ -214,6 +259,7 @@
     for (const panel of document.querySelectorAll('[data-tab-panel]')) {
       panel.classList.toggle('hidden', panel.dataset.tabPanel !== tabName);
     }
+    ensureLazyDetailTabsRendered();
   }
 
   // ---------------- Counts & Sidebar ----------------
@@ -261,6 +307,7 @@
       method: 'POST',
       json: payload,
     });
+    clearEmailDetailCache();
     updateCounts(res.counts);
     await loadCustomers();
     populateStarredCustomerDropdown();
@@ -274,7 +321,7 @@
       else renderEmailList();
     }
     if (state.selectedEmailId === emailId || (applyToThread && state.selectedEmailId)) {
-      await selectEmail(state.selectedEmailId, state.detailTab);
+      await selectEmail(state.selectedEmailId, state.detailTab, true);
     }
     if (res.is_starred) {
       showToast(
@@ -590,6 +637,7 @@
 
   function buildEmailRowElement(em) {
     const row = mkEl('div', 'mail-row' + (state.selectedEmailId === em.id ? ' selected' : ''));
+    row.dataset.emailId = String(em.id);
 
     const leftControls = mkEl('div', 'mail-row-left-controls');
     const chk = document.createElement('input');
@@ -879,6 +927,7 @@
       inner.appendChild(actBar);
       card.appendChild(inner);
       if (t.email_id) {
+        card.dataset.emailId = String(t.email_id);
         card.addEventListener('click', () => selectEmail(t.email_id));
       }
       box.appendChild(card);
@@ -990,12 +1039,13 @@
       state.checkedEmailIds.delete(cid);
     }
     document.getElementById('chkSelectAll').checked = false;
+    clearEmailDetailCache();
     updateBatchBar();
     updateCounts(res.counts);
     await loadCustomers();
     await refreshCenterPane(true);
     if (state.selectedEmailId) {
-      await selectEmail(state.selectedEmailId, state.detailTab);
+      await selectEmail(state.selectedEmailId, state.detailTab, true);
     }
     showToast(`Đã đánh dấu trả lời & xử lý xong ${res.updated_emails || cleanIds.length} email!`);
   }
@@ -1045,7 +1095,16 @@
       });
     }
 
-    // Render full thread cards list in "Luồng mail" tab
+    if (state.detailTab === 'thread') {
+      renderThreadCardsListDom(em);
+      state.threadCardsDirty = false;
+    } else {
+      state.threadCardsDirty = true;
+    }
+  }
+
+  function renderThreadCardsListDom(em) {
+    const threadList = state.currentThreadEmails && state.currentThreadEmails.length ? state.currentThreadEmails : [em];
     const cardsBox = document.getElementById('detailThreadList');
     cardsBox.replaceChildren();
     document.getElementById('btnReverseThreadOrder').textContent = state.threadOrderAsc
@@ -1100,24 +1159,59 @@
     }
   }
 
-  async function selectEmail(emailId, preferredTab = null) {
-    const isSameEmail = state.selectedEmailId === emailId;
-    state.selectedEmailId = emailId;
-    if (['tasks_board', 'appointments'].includes(state.view)) {
-      loadAndRenderTasksBoard();
-    } else if (state.view !== 'attachments_gallery') {
-      renderEmailList();
+  function renderDetailAttachmentGridDom() {
+    const sortedAtts = state.currentDetailAttachments || [];
+    const docAtts = sortedAtts.filter(isDocAttachment);
+    const imgAtts = sortedAtts.filter((a) => !isDocAttachment(a));
+    const attList = document.getElementById('detailAttList');
+    attList.replaceChildren();
+    const subtitleEl = document.getElementById('detailAttSubtitle');
+    if (sortedAtts.length === 0) {
+      subtitleEl.textContent = 'Email này không có file đính kèm.';
+      attList.appendChild(mkEl('div', 'helper-text', 'Không có file đính kèm nào để tải.'));
+      return;
     }
+    subtitleEl.textContent = docAtts.length && imgAtts.length
+      ? `Gồm ${docAtts.length} tài liệu chính và ${imgAtts.length} hình ảnh trong mail. Mặc định đã tích sẵn tài liệu chính.`
+      : `Gồm ${sortedAtts.length} file đính kèm. Tích chọn các file muốn tải về thư mục máy tính.`;
 
-    const data = await api(`/api/emails/${emailId}?hydrate=true`);
-    const em = data.email;
-    state.currentEmail = em;
-    state.checkedDetailAttIds.clear();
+    for (const a of sortedAtts) {
+      const isDoc = isDocAttachment(a);
+      const isChecked = state.checkedDetailAttIds.has(a.id);
+      const item = mkEl('div', 'att-item' + (isDoc ? ' is-doc' : ''));
+      const lbl = mkEl('label', 'clickable');
+      lbl.style.cssText = 'display:flex;align-items:center;gap:7px;flex:1;min-width:0;';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = isChecked;
+      chk.dataset.attId = String(a.id);
+      chk.dataset.isDoc = isDoc ? '1' : '0';
+      chk.addEventListener('change', () => {
+        if (chk.checked) state.checkedDetailAttIds.add(a.id);
+        else state.checkedDetailAttIds.delete(a.id);
+      });
+      const extBadge = mkEl('span', 'att-ext-tag' + (isDoc ? '' : ' is-img'), getExtBadgeLabel(a));
+      const nameEl = mkEl('span', '', a.filename);
+      nameEl.title = a.filename;
+      nameEl.style.cssText = 'font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+      lbl.append(chk, extBadge, nameEl);
 
-    document.getElementById('detailEmptyState').classList.add('hidden');
-    document.getElementById('detailContentWrap').classList.remove('hidden');
-    setDetailTab(preferredTab || (isSameEmail ? state.detailTab : 'mail'));
+      const rightActions = mkEl('div', 'chip-row');
+      rightActions.style.flexShrink = '0';
+      const btnPrev = mkEl('button', 'btn btn-xs', 'Xem');
+      btnPrev.type = 'button';
+      btnPrev.title = `Xem nhanh ${a.filename} ngay trên App không cần tải về`;
+      btnPrev.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openAttachmentPreview(a.id, a.filename);
+      });
+      rightActions.append(mkEl('span', 'helper-text', fmtBytes(a.size_bytes)), btnPrev);
+      item.append(lbl, rightActions);
+      attList.appendChild(item);
+    }
+  }
 
+  function paintEmailHeaderAndMetaDom(em) {
     const subjEl = document.getElementById('detailSubject');
     subjEl.replaceChildren();
     appendHighlightedText(subjEl, em.subject || '(Không tiêu đề)', state.searchQuery);
@@ -1128,16 +1222,6 @@
     btnStarSingle.classList.toggle('is-starred-btn', isEmStarred);
     document.getElementById('btnToggleStarSingleText').textContent = isEmStarred ? 'Đã gắn sao' : 'Gắn sao';
 
-    const threadArr = em.thread_emails || [];
-    const allThreadStarred = threadArr.length > 0 && threadArr.every((m) => Boolean(m.is_starred));
-    const btnStarThread = document.getElementById('btnStarEntireThread');
-    btnStarThread.classList.toggle('hidden', threadArr.length <= 1);
-    btnStarThread.classList.toggle('is-starred-btn', allThreadStarred);
-    btnStarThread.textContent = allThreadStarred
-      ? `★ Đã sao luồng (${threadArr.length})`
-      : `★ Sao cả luồng (${threadArr.length})`;
-
-    // Badges
     const badges = document.getElementById('detailBadges');
     badges.replaceChildren();
     if (isEmStarred) badges.appendChild(mkEl('span', 'chip badge-star', '★ Quan trọng'));
@@ -1158,7 +1242,6 @@
     if (em.reply_state === 'replied') badges.appendChild(mkEl('span', 'chip chip-ok', 'Đã phản hồi'));
     if (em.ai_priority === 'urgent') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn cấp'));
 
-    // Compact Meta + Collapsible Recipients
     const meta = document.getElementById('detailMetaGrid');
     meta.replaceChildren();
 
@@ -1208,9 +1291,25 @@
       }
     }
 
-    // AI Summary & Clickable Reference Chips
     document.getElementById('detailAiSummary').textContent =
       em.ai_summary || em.preview_text || 'Bấm "Phân tích lại" để trích xuất tóm tắt & đầu việc cho email này.';
+  }
+
+  function applyFullEmailDetailToInspector(em, forceReloadBody = false) {
+    state.currentEmail = em;
+    state.checkedDetailAttIds.clear();
+
+    paintEmailHeaderAndMetaDom(em);
+
+    const threadArr = em.thread_emails || [];
+    const allThreadStarred = threadArr.length > 0 && threadArr.every((m) => Boolean(m.is_starred));
+    const btnStarThread = document.getElementById('btnStarEntireThread');
+    btnStarThread.classList.toggle('hidden', threadArr.length <= 1);
+    btnStarThread.classList.toggle('is-starred-btn', allThreadStarred);
+    btnStarThread.textContent = allThreadStarred
+      ? `★ Đã sao luồng (${threadArr.length})`
+      : `★ Sao cả luồng (${threadArr.length})`;
+
     const refsRow = document.getElementById('detailRefsRow');
     refsRow.replaceChildren();
     for (const refCode of em.extracted_refs || []) {
@@ -1229,7 +1328,6 @@
       refsRow.appendChild(chip);
     }
 
-    // Attachments (Sorted: Documents first, then Images; 2-Column Grid in Files tab + 36px Strip in Mail tab)
     const nonNoiseAtts = (em.attachments || []).filter((a) => !a.is_inline_noise);
     const baseAtts = nonNoiseAtts.length ? nonNoiseAtts : (em.attachments || []);
     const sortedAtts = [...baseAtts].sort((a, b) => Number(isDocAttachment(b)) - Number(isDocAttachment(a)));
@@ -1239,7 +1337,14 @@
     const imgAtts = sortedAtts.filter((a) => !isDocAttachment(a));
     document.getElementById('detailAttCount').textContent = String(sortedAtts.length);
 
-    // Quick Attachment Strip inside Tab 1 (Mail)
+    const defaultOnlyDocs = docAtts.length > 0 && imgAtts.length > 0;
+    for (const a of sortedAtts) {
+      const isDoc = isDocAttachment(a);
+      if (defaultOnlyDocs ? isDoc : true) {
+        state.checkedDetailAttIds.add(a.id);
+      }
+    }
+
     const quickStrip = document.getElementById('quickAttStrip');
     quickStrip.classList.toggle('hidden', sortedAtts.length === 0);
     if (sortedAtts.length > 0) {
@@ -1261,58 +1366,13 @@
       }
     }
 
-    // Tab 2: 2-Column Attachment Selector
-    const attList = document.getElementById('detailAttList');
-    attList.replaceChildren();
-    const subtitleEl = document.getElementById('detailAttSubtitle');
-    if (sortedAtts.length === 0) {
-      subtitleEl.textContent = 'Email này không có file đính kèm.';
-      attList.appendChild(mkEl('div', 'helper-text', 'Không có file đính kèm nào để tải.'));
+    if (state.detailTab === 'files') {
+      renderDetailAttachmentGridDom();
+      state.attGridDirty = false;
     } else {
-      subtitleEl.textContent = docAtts.length && imgAtts.length
-        ? `Gồm ${docAtts.length} tài liệu chính và ${imgAtts.length} hình ảnh trong mail. Mặc định đã tích sẵn tài liệu chính.`
-        : `Gồm ${sortedAtts.length} file đính kèm. Tích chọn các file muốn tải về thư mục máy tính.`;
-
-      const defaultOnlyDocs = docAtts.length > 0 && imgAtts.length > 0;
-      for (const a of sortedAtts) {
-        const isDoc = isDocAttachment(a);
-        const defaultChecked = defaultOnlyDocs ? isDoc : true;
-        if (defaultChecked) state.checkedDetailAttIds.add(a.id);
-
-        const item = mkEl('div', 'att-item' + (isDoc ? ' is-doc' : ''));
-        const lbl = mkEl('label', 'clickable');
-        lbl.style.cssText = 'display:flex;align-items:center;gap:7px;flex:1;min-width:0;';
-        const chk = document.createElement('input');
-        chk.type = 'checkbox';
-        chk.checked = defaultChecked;
-        chk.dataset.attId = String(a.id);
-        chk.dataset.isDoc = isDoc ? '1' : '0';
-        chk.addEventListener('change', () => {
-          if (chk.checked) state.checkedDetailAttIds.add(a.id);
-          else state.checkedDetailAttIds.delete(a.id);
-        });
-        const extBadge = mkEl('span', 'att-ext-tag' + (isDoc ? '' : ' is-img'), getExtBadgeLabel(a));
-        const nameEl = mkEl('span', '', a.filename);
-        nameEl.title = a.filename;
-        nameEl.style.cssText = 'font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-        lbl.append(chk, extBadge, nameEl);
-
-        const rightActions = mkEl('div', 'chip-row');
-        rightActions.style.flexShrink = '0';
-        const btnPrev = mkEl('button', 'btn btn-xs', 'Xem');
-        btnPrev.type = 'button';
-        btnPrev.title = `Xem nhanh ${a.filename} ngay trên App không cần tải về`;
-        btnPrev.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          openAttachmentPreview(a.id, a.filename);
-        });
-        rightActions.append(mkEl('span', 'helper-text', fmtBytes(a.size_bytes)), btnPrev);
-        item.append(lbl, rightActions);
-        attList.appendChild(item);
-      }
+      state.attGridDirty = true;
     }
 
-    // Tab 3: Tasks & Smart Reply Draft
     const mailTasks = em.tasks || [];
     const openTaskCnt = mailTasks.filter((t) => t.status !== 'completed').length;
     document.getElementById('detailTaskCount').textContent = String(openTaskCnt);
@@ -1325,24 +1385,92 @@
     btnHandled.classList.toggle('is-active', isFullyDone);
     document.getElementById('replyDraftInput').value = em.suggested_reply || '';
 
-    // Tab 1: Full-Height Sandboxed Email Body Viewer (with safe word-by-word search highlight)
     const iframe = document.getElementById('emailBodyFrame');
-    const hlCss = 'mark.owa-hl{background:#fef08a;color:#0f172a;padding:0 2px;border-radius:2px;box-shadow:0 0 0 1px rgba(202,138,4,0.28);}';
-    if (em.body_html && em.body_html.trim()) {
-      const renderedHtml = state.searchQuery ? highlightHtmlWithQuery(em.body_html, state.searchQuery) : em.body_html;
-      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}td,th{padding:4px 8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #cbd5e1;color:#475569;}${hlCss}</style></head><body>${renderedHtml}</body></html>`;
-    } else {
-      const isSilentPreview = (em.body_status === 'oom_guarded' || (em.body_status === 'preview_only' && state.settings.classic_com_no_popup_mode));
-      const rawBody = em.body_text || em.preview_text || '(Chưa tải chi tiết thân mail để tránh bật bảng xác nhận Outlook — bấm "Mở Outlook" ở góc trên hoặc bấm "Kết nối Trực tiếp" để tự động tải full nội dung)';
-      const escaped = rawBody
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-      const renderedTxt = state.searchQuery ? highlightHtmlWithQuery(`<div>${escaped}</div>`, state.searchQuery) : escaped;
-      const noteBanner = isSilentPreview
-        ? `<div style="margin-bottom:12px;padding:8px 11px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e;font-size:12px;"><strong>Chế độ Êm đang bật:</strong> Đang hiển thị bản xem trước không chạm vùng bảo mật Outlook (không bật bảng xác nhận). Bấm <b>Mở Outlook</b> để xem cửa sổ gốc, hoặc bấm <b>Kết nối Trực tiếp</b> trên thanh thông báo để tải 100% nội dung HTML &amp; đính kèm tự động.</div>`
-        : '';
-      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}.txt{white-space:pre-wrap;}${hlCss}</style></head><body>${noteBanner}<div class="txt">${renderedTxt}</div></body></html>`;
+    const targetUrl = buildEmailBodyHtmlUrl(em.id, forceReloadBody ? String(Date.now()) : '');
+    if (iframe.hasAttribute('srcdoc')) {
+      iframe.removeAttribute('srcdoc');
+    }
+    if (forceReloadBody || iframe.dataset.loadedUrl !== targetUrl) {
+      iframe.dataset.loadedUrl = targetUrl;
+      iframe.src = targetUrl;
+    }
+  }
+
+  async function selectEmail(emailId, preferredTab = null, forceFresh = false) {
+    const numId = Number(emailId);
+    const isSameEmail = state.selectedEmailId === numId;
+    state.selectedEmailId = numId;
+
+    // 1. O(1) row selection highlight — ZERO list DOM rebuild, ZERO scroll stutter!
+    updateSelectedEmailRowHighlight(numId);
+
+    if (state.selectAbortCtrl) {
+      state.selectAbortCtrl.abort();
+      state.selectAbortCtrl = null;
+    }
+    const reqSeq = ++state.selectReqSeq;
+
+    document.getElementById('detailEmptyState').classList.add('hidden');
+    document.getElementById('detailContentWrap').classList.remove('hidden');
+    const nextTab = preferredTab || (isSameEmail ? state.detailTab : 'mail');
+    state.detailTab = nextTab;
+    for (const btn of document.querySelectorAll('#detailTabsBar [data-detail-tab]')) {
+      const active = btn.dataset.detailTab === nextTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const panel of document.querySelectorAll('[data-tab-panel]')) {
+      panel.classList.toggle('hidden', panel.dataset.tabPanel !== nextTab);
+    }
+
+    // 2. Instant 0ms hit from in-memory LRU detail cache when revisiting an email
+    if (!forceFresh && state.emailDetailCache.has(numId)) {
+      applyFullEmailDetailToInspector(state.emailDetailCache.get(numId), false);
+      return;
+    }
+
+    // 3. Instant 0ms optimistic header & parallel iframe body stream from in-memory list item!
+    const listPreview = state.emails.find((m) => m.id === numId);
+    const iframe = document.getElementById('emailBodyFrame');
+    let startedParallelBodyStream = false;
+    if (listPreview) {
+      paintEmailHeaderAndMetaDom(listPreview);
+      if (listPreview.body_status === 'hydrated' && !forceFresh) {
+        const earlyUrl = buildEmailBodyHtmlUrl(numId);
+        if (iframe.hasAttribute('srcdoc')) iframe.removeAttribute('srcdoc');
+        if (iframe.dataset.loadedUrl !== earlyUrl) {
+          iframe.dataset.loadedUrl = earlyUrl;
+          iframe.src = earlyUrl;
+        }
+        startedParallelBodyStream = true;
+      } else if (listPreview.body_status !== 'hydrated') {
+        const previewEsc = String(listPreview.preview_text || 'Đang tải đầy đủ nội dung thư...')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+        iframe.dataset.loadedUrl = '';
+        iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;white-space:pre-wrap;}</style></head><body>${previewEsc}</body></html>`;
+      }
+    }
+
+    // 4. Fetch lightweight (~5KB) JSON metadata without multi-MB body_html
+    const ctrl = new AbortController();
+    state.selectAbortCtrl = ctrl;
+    try {
+      const data = await api(`/api/emails/${numId}?hydrate=true&include_html=false`, {
+        signal: ctrl.signal,
+      });
+      if (reqSeq !== state.selectReqSeq) return;
+      const em = data.email;
+      if (state.emailDetailCache.size >= 60) {
+        const oldestKey = state.emailDetailCache.keys().next().value;
+        state.emailDetailCache.delete(oldestKey);
+      }
+      state.emailDetailCache.set(numId, em);
+      applyFullEmailDetailToInspector(em, Boolean(em.did_hydrate_or_heal) || !startedParallelBodyStream && forceFresh);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      throw err;
     }
   }
 
@@ -2526,11 +2654,12 @@
     state.checkedEmailIds.clear();
     document.getElementById('chkSelectAll').checked = false;
     updateBatchBar();
+    clearEmailDetailCache();
     updateCounts(res.counts);
     await loadCustomers();
     await loadContactsGroupsAndQuickSteps();
     await refreshCenterPane(true);
-    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab, true);
     showToast(`Đã gán thành công ${res.updated_emails || 1} email vào Đơn vị${dept ? ' (' + dept + ')' : ''}!`);
   });
 
@@ -2581,11 +2710,12 @@
   document.getElementById('btnMarkEmailHandled').addEventListener('click', async () => {
     if (!state.selectedEmailId) return;
     const res = await api(`/api/emails/${state.selectedEmailId}/mark-handled`, { method: 'POST' });
+    clearEmailDetailCache();
     updateCounts(res.counts);
     showToast('Đã đánh dấu xử lý xong! Email và nhắc việc này sẽ không hiện nhắc lại nữa.');
     await loadCustomers();
     await refreshCenterPane(true);
-    await selectEmail(state.selectedEmailId, state.detailTab);
+    await selectEmail(state.selectedEmailId, state.detailTab, true);
   });
 
   document.getElementById('btnOpenThreadTab').addEventListener('click', () => setDetailTab('thread'));
@@ -2642,10 +2772,11 @@
       method: 'PUT',
       json: { entity_type: nextType, reapply: true },
     });
+    clearEmailDetailCache();
     updateCounts(res.counts);
     await loadCustomers();
     await refreshCenterPane(true);
-    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab, true);
     showToast(`Đã đổi phân loại "${cust.display_name}" sang ${entityTypeLabel(nextType)}.`);
   });
 
@@ -2671,10 +2802,11 @@
   document.getElementById('btnMarkCustReplied').addEventListener('click', async () => {
     if (!state.customerId) return;
     const res = await api(`/api/customers/${state.customerId}/mark-all-replied`, { method: 'POST' });
+    clearEmailDetailCache();
     updateCounts(res.counts);
     await loadCustomers();
     await refreshCenterPane();
-    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab, true);
     showToast(`Đã xóa cảnh báo Chưa trả lời cho ${res.updated_count} email.`);
   });
 
@@ -2687,10 +2819,11 @@
       method: 'PUT',
       json: { ignore_sla: nextIgnore },
     });
+    clearEmailDetailCache();
     updateCounts(res.counts);
     await loadCustomers();
     await refreshCenterPane();
-    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab, true);
     showToast(nextIgnore
       ? `Đã tắt nhắc Chưa trả lời tự động cho ${cust.display_name}.`
       : `Đã bật lại theo dõi hạn trả lời cho ${cust.display_name}.`);
@@ -2750,7 +2883,8 @@
     if (!state.selectedEmailId) return;
     showToast('Đang phân tích lại email & file đính kèm...');
     await api('/api/emails/analyze', { method: 'POST', json: { email_ids: [state.selectedEmailId] } });
-    await selectEmail(state.selectedEmailId, state.detailTab);
+    clearEmailDetailCache(state.selectedEmailId);
+    await selectEmail(state.selectedEmailId, state.detailTab, true);
     await loadCustomers();
     showToast('Đã cập nhật phân tích công việc.');
   });
@@ -4831,6 +4965,7 @@
 
   // ---------------- Bootstrap & SSE Live Stream ----------------
   async function refreshAll(preserveSelection = false) {
+    clearEmailDetailCache();
     const [envRes, setRes, tplRes, healthRes] = await Promise.all([
       api('/api/environment'),
       api('/api/settings'),

@@ -19,6 +19,7 @@ from outlook_assistant.analyzer import detect_best_gemini_model
 from outlook_assistant.config import AppSettings, load_settings, save_settings
 from outlook_assistant.connectors.base import detect_outlook_environment, open_file_or_url_on_windows
 from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
+from outlook_assistant.connectors.file_importer import has_unresolved_cid_src
 from outlook_assistant.connectors.graph_oauth import (
     GraphOAuthConnector,
     exchange_microsoft_device_code,
@@ -575,19 +576,173 @@ def create_app(
         )
         return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
 
+    _HTML_TAG_OR_ENTITY_SPLIT_RE = re.compile(
+        r"(<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>|<[^>]+>|&[a-zA-Z0-9#]+;)",
+        re.IGNORECASE,
+    )
+
+    def _highlight_html_text_segments(raw_html: str, query: str) -> str:
+        from outlook_assistant.db import _fold_vi_text, _parse_search_tokens
+        import html as _html_mod
+
+        tokens = [
+            t.strip(",;:|()[]{}<>'`")
+            for t in _parse_search_tokens(query)
+        ]
+        tokens = [t for t in tokens if len(t) >= 2 or any(ch.isdigit() for ch in t)]
+        if not tokens or not raw_html:
+            return raw_html
+
+        token_specs = []
+        for tok in dict.fromkeys(tokens):
+            t_low = tok.lower()
+            t_fold = _fold_vi_text(t_low)
+            if t_fold:
+                token_specs.append((tok, t_low, t_fold, t_low != t_fold))
+        if not token_specs:
+            return raw_html
+
+        parts = _HTML_TAG_OR_ENTITY_SPLIT_RE.split(raw_html)
+        for idx in range(0, len(parts), 2):
+            seg = parts[idx]
+            if not seg or not seg.strip():
+                continue
+            seg_low = seg.lower()
+            seg_fold = _fold_vi_text(seg_low)
+            ranges: list[tuple[int, int]] = []
+            for _tok, t_low, t_fold, has_diacritic in token_specs:
+                if has_diacritic:
+                    pos = 0
+                    while True:
+                        found = seg_low.find(t_low, pos)
+                        if found < 0:
+                            break
+                        ranges.append((found, found + len(t_low)))
+                        pos = found + max(1, len(t_low))
+                else:
+                    # 1-to-1 length-preserving fold when seg has no combining marks
+                    if len(seg_fold) == len(seg):
+                        pos = 0
+                        while True:
+                            found = seg_fold.find(t_fold, pos)
+                            if found < 0:
+                                break
+                            ranges.append((found, found + len(t_fold)))
+                            pos = found + max(1, len(t_fold))
+                    else:
+                        pos = 0
+                        while True:
+                            found = seg_low.find(t_low, pos)
+                            if found < 0:
+                                break
+                            ranges.append((found, found + len(t_low)))
+                            pos = found + max(1, len(t_low))
+            if not ranges:
+                continue
+            ranges.sort(key=lambda r: (r[0], -r[1]))
+            merged = [list(ranges[0])]
+            for s_i, e_i in ranges[1:]:
+                if s_i <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], e_i)
+                else:
+                    merged.append([s_i, e_i])
+            out_seg: list[str] = []
+            cur = 0
+            for s_i, e_i in merged[:120]:
+                if s_i > cur:
+                    out_seg.append(_html_mod.escape(seg[cur:s_i], quote=False))
+                out_seg.append(f'<mark class="owa-hl">{_html_mod.escape(seg[s_i:e_i], quote=False)}</mark>')
+                cur = e_i
+            if cur < len(seg):
+                out_seg.append(_html_mod.escape(seg[cur:], quote=False))
+            parts[idx] = "".join(out_seg)
+        return "".join(parts)
+
     @app.get("/api/emails/{email_id}")
-    def api_get_email(email_id: int, hydrate: bool = True, force_com_prompt: bool = False) -> dict[str, Any]:
+    def api_get_email(
+        email_id: int,
+        hydrate: bool = True,
+        force_com_prompt: bool = False,
+        include_html: bool = True,
+    ) -> dict[str, Any]:
         em = db.get_email(email_id)
         if not em:
             raise HTTPException(404, "Không tìm thấy email.")
+        did_hydrate_or_heal = False
         if hydrate and em.get("body_status") in ("preview_only", "oom_guarded"):
             em = sync_service.hydrate_email_on_demand(email_id, force_com_prompt=force_com_prompt) or em
-        if hydrate and "cid:" in str(em.get("body_html") or "").lower():
+            did_hydrate_or_heal = True
+        if hydrate and has_unresolved_cid_src(str(em.get("body_html") or "")):
             em = sync_service.heal_inline_cid_images(email_id) or em
+            did_hydrate_or_heal = True
         thread_emails = db.list_thread_emails(email_id)
         em["thread_emails"] = thread_emails
         em["thread_count"] = max(1, len(thread_emails))
+        raw_html = str(em.get("body_html") or "")
+        em["has_body_html"] = bool(raw_html.strip())
+        em["did_hydrate_or_heal"] = did_hydrate_or_heal
+        if not include_html:
+            em["body_html"] = ""
+            em.pop("raw_meta_json", None)
         return {"ok": True, "email": em}
+
+    @app.get("/api/emails/{email_id}/body-html", response_class=HTMLResponse)
+    def api_get_email_body_html(email_id: int, q: str = "") -> HTMLResponse:
+        import html as _html_mod
+
+        row = db.get_email_body_for_viewer(email_id)
+        if not row:
+            raise HTTPException(404, "Không tìm thấy email.")
+        if has_unresolved_cid_src(str(row.get("body_html") or "")):
+            healed = sync_service.heal_inline_cid_images(email_id)
+            if healed is not None:
+                row["body_html"] = str(healed.get("body_html") or "")
+
+        hl_css = (
+            "mark.owa-hl{background:#fef08a;color:#0f172a;padding:0 2px;border-radius:2px;"
+            "box-shadow:0 0 0 1px rgba(202,138,4,0.28);}"
+        )
+        body_html = str(row.get("body_html") or "").strip()
+        if body_html:
+            rendered = _highlight_html_text_segments(body_html, q) if q.strip() else body_html
+            doc = (
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>"
+                "body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;"
+                "color:#0f172a;margin:16px 18px;word-break:break-word;}"
+                "img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}"
+                "td,th{padding:4px 8px;}blockquote{margin:8px 0;padding-left:12px;"
+                f"border-left:3px solid #cbd5e1;color:#475569;}}{hl_css}"
+                f"</style></head><body>{rendered}</body></html>"
+            )
+        else:
+            s_cur = load_settings(data_dir)
+            is_silent = row.get("body_status") == "oom_guarded" or (
+                row.get("body_status") == "preview_only" and s_cur.classic_com_no_popup_mode
+            )
+            raw_txt = (
+                row.get("body_text")
+                or row.get("preview_text")
+                or '(Chưa tải chi tiết thân mail — bấm "Mở Outlook" hoặc "Kết nối Trực tiếp" để tải đầy đủ)'
+            )
+            escaped = _html_mod.escape(str(raw_txt))
+            rendered_txt = _highlight_html_text_segments(escaped, q) if q.strip() else escaped
+            banner = (
+                '<div style="margin-bottom:12px;padding:8px 11px;border-radius:6px;background:#f0fdfa;'
+                'border:1px solid #99f6e4;color:#0f766e;font-size:12px;">'
+                "<strong>Chế độ Êm đang bật:</strong> Đang hiển thị bản xem trước không chạm vùng bảo mật Outlook.</div>"
+                if is_silent
+                else ""
+            )
+            doc = (
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>"
+                "body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;"
+                f"color:#0f172a;margin:16px 18px;word-break:break-word;}}.txt{{white-space:pre-wrap;}}{hl_css}"
+                f"</style></head><body>{banner}<div class=\"txt\">{rendered_txt}</div></body></html>"
+            )
+        return HTMLResponse(
+            content=doc,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     @app.post("/api/emails/{email_id}/mark-handled")
     def api_mark_email_handled(email_id: int) -> dict[str, Any]:

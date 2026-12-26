@@ -1232,6 +1232,10 @@ def test_completing_task_permanently_suppresses_resurrection_across_sync_sla_and
     assert client.get("/api/reminders/active").json()["items"] == []
 
     # However, if a BRAND NEW email arrives later in the same thread, the new email still creates a fresh task!
+    e2_received_iso = max(
+        datetime(2026, 12, 26, 3, 0, tzinfo=timezone.utc),
+        datetime.now(timezone.utc) - timedelta(minutes=30),
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
     e2 = db.upsert_email_header(
         acc_id,
         RawMailHeader(
@@ -1247,7 +1251,7 @@ def test_completing_task_permanently_suppresses_resurrection_across_sync_sla_and
             sender_name="Buyer",
             sender_email="buyer@pioneer.example.com",
             to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
-            received_at_iso="2026-12-26T03:00:00Z",
+            received_at_iso=e2_received_iso,
             preview_text="Could you also revise quantity to 1,000 pcs?",
         ),
         c_cust,
@@ -2932,6 +2936,78 @@ def test_compact_center_pane_header_collapses_filters_and_org_actions_by_default
     dept_block = re.search(r"\.dept-pills-row\s*\{([^}]*)\}", css_txt)
     assert dept_block is not None
     assert "nowrap" in dept_block.group(1)
+
+
+def test_fast_email_click_skips_false_alt_cid_refetch_and_streams_body_html(tmp_path: Path) -> None:
+    from outlook_assistant.models import RawMailDetail
+
+    save_settings(tmp_path, AppSettings(onboarding_completed=True, my_emails=["sales3@firm.vn"]))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    imap_calls = {"count": 0}
+
+    def _boom_if_called(*_args, **_kwargs):
+        imap_calls["count"] += 1
+        raise RuntimeError("Should not reconnect to IMAP when only alt='Description: cid:...' exists")
+
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {"host": "imap.invalid.local"}, "pw")
+    hdr = RawMailHeader(
+        message_uid="fast-click-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="973",
+        internet_msg_id="<973@cust.com>",
+        in_reply_to="",
+        conversation_topic="Booking QTSGN2658456",
+        subject="Booking QTSGN2658456",
+        sender_name="Shipper",
+        sender_email="ops@shipper.com",
+        to_recipients=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+        cc_recipients=[],
+        received_at_iso="2026-12-26T01:00:00Z",
+        has_attachments=False,
+        preview_text="Bảng báo giá chi phí khuôn",
+    )
+    eid = db.upsert_email_header(acc_id, hdr, None, "inbound", True, "tk:fast973")
+    b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    outlook_html = (
+        f'<p>Bảng báo giá chi phí khuôn lô hàng mới</p>'
+        f'<img alt="Description: cid:image004.png@01DAFEEA.2BAF44C0" src="data:image/png;base64,{b64_png}">'
+    )
+    db.save_email_detail(
+        eid,
+        RawMailDetail(header=hdr, body_text="Bảng báo giá chi phí khuôn lô hàng mới", body_html=outlook_html, attachments=[]),
+    )
+
+    app.state.sync_service._custom_factory = lambda _acc: type(
+        "SpyConn", (), {"save_attachment_to": _boom_if_called, "_fetch_raw_rfc822": _boom_if_called}
+    )()
+
+    # 1. Lightweight detail fetch excludes multi-MB body_html from JSON and does NOT trigger false CID heal on alt="Description: cid:..."
+    r_meta = client.get(f"/api/emails/{eid}", params={"hydrate": "true", "include_html": "false"})
+    assert r_meta.status_code == 200
+    em_meta = r_meta.json()["email"]
+    assert em_meta["has_body_html"] is True
+    assert em_meta["body_html"] == ""
+    assert imap_calls["count"] == 0
+
+    # 2. Dedicated /body-html stream endpoint serves full HTML document with word highlight while keeping data:image src intact
+    r_html = client.get(f"/api/emails/{eid}/body-html", params={"q": "chi phi khuon"})
+    assert r_html.status_code == 200
+    assert "text/html" in r_html.headers["content-type"]
+    html_doc = r_html.text
+    assert f"data:image/png;base64,{b64_png}" in html_doc
+    assert '<mark class="owa-hl">chi</mark>' in html_doc
+    assert '<mark class="owa-hl">khuôn</mark>' in html_doc
+
+    # 3. Frontend app.js uses O(1) row selection highlight and /body-html streaming
+    js_txt = client.get("/static/app.js").text
+    assert "updateSelectedEmailRowHighlight" in js_txt
+    assert "/body-html" in js_txt
+
 
 
 

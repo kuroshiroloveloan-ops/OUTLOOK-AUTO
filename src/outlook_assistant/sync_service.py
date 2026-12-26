@@ -15,6 +15,8 @@ from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
 from outlook_assistant.connectors.file_importer import (
     _EXT_TO_RASTER_MIME,
     build_cid_data_uri_map,
+    has_unresolved_cid_src,
+    neutralize_orphan_cid_sources,
     parse_eml_bytes,
     parse_msg_file,
     replace_cid_sources_in_html,
@@ -52,6 +54,7 @@ class SyncService:
         self._custom_factory = connector_factory
         self._emit = event_emitter or (lambda _ev, _data: None)
         self._sync_lock = threading.Lock()
+        self._cid_heal_attempted: set[int] = set()
         self._classic_com = ClassicOutlookComConnector(oom_strike_threshold=1)
         init_settings = load_settings(self.data_dir)
         if init_settings.classic_com_no_popup_mode:
@@ -469,7 +472,17 @@ class SyncService:
         if not em:
             return None
         cur_html = str(em.get("body_html") or "")
-        if "cid:" not in cur_html.lower():
+        if not has_unresolved_cid_src(cur_html) or email_id in self._cid_heal_attempted:
+            return em
+        self._cid_heal_attempted.add(email_id)
+
+        # Fast path: if an IMAP/imported email already has embedded data:image/ URIs, any leftover src='cid:...'
+        # is an orphan image stripped from an older quoted reply — neutralize locally in 1ms without network re-fetch!
+        if em.get("connector_type") in ("imap_direct", "file_import") and "data:image/" in cur_html:
+            cleaned = neutralize_orphan_cid_sources(cur_html)
+            if cleaned != cur_html:
+                self.db.update_email_body_html(email_id, cleaned)
+                return self.db.get_email(email_id)
             return em
 
         raw_meta = json.loads(em.get("raw_meta_json") or "{}")
@@ -480,13 +493,13 @@ class SyncService:
                 sp = Path(source_path)
                 if sp.suffix.lower() == ".eml":
                     reparsed = parse_eml_bytes(sp.read_bytes(), message_uid=str(em["message_uid"]), source_path=source_path)
-                    if reparsed.body_html and "data:image/" in reparsed.body_html:
-                        self.db.update_email_body_html(email_id, reparsed.body_html)
+                    if reparsed.body_html:
+                        self.db.update_email_body_html(email_id, neutralize_orphan_cid_sources(reparsed.body_html))
                         return self.db.get_email(email_id)
                 elif sp.suffix.lower() == ".msg":
                     reparsed = parse_msg_file(sp, message_uid=str(em["message_uid"]))
-                    if reparsed.body_html and "data:image/" in reparsed.body_html:
-                        self.db.update_email_body_html(email_id, reparsed.body_html)
+                    if reparsed.body_html:
+                        self.db.update_email_body_html(email_id, neutralize_orphan_cid_sources(reparsed.body_html))
                         return self.db.get_email(email_id)
 
             acc = self.db.get_account(int(em["account_id"]))
@@ -501,7 +514,7 @@ class SyncService:
                     folder_id=str(em.get("folder_id") or "INBOX"),
                 )
                 if reparsed.body_html:
-                    self.db.update_email_body_html(email_id, reparsed.body_html)
+                    self.db.update_email_body_html(email_id, neutralize_orphan_cid_sources(reparsed.body_html))
                     return self.db.get_email(email_id)
 
             if conn is not None and not getattr(conn, "oom_guarded", False):
@@ -528,11 +541,13 @@ class SyncService:
                             )
                     finally:
                         tmp_file.unlink(missing_ok=True)
+                replaced = cur_html
                 if img_entries:
                     replaced = replace_cid_sources_in_html(cur_html, build_cid_data_uri_map(img_entries))
-                    if replaced != cur_html:
-                        self.db.update_email_body_html(email_id, replaced)
-                        return self.db.get_email(email_id)
+                replaced = neutralize_orphan_cid_sources(replaced)
+                if replaced != cur_html:
+                    self.db.update_email_body_html(email_id, replaced)
+                    return self.db.get_email(email_id)
         except Exception:
             pass
         return em
