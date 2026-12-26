@@ -49,7 +49,19 @@ class SyncService:
         self._custom_factory = connector_factory
         self._emit = event_emitter or (lambda _ev, _data: None)
         self._sync_lock = threading.Lock()
-        self._classic_com = ClassicOutlookComConnector()
+        self._classic_com = ClassicOutlookComConnector(oom_strike_threshold=1)
+        init_settings = load_settings(self.data_dir)
+        if init_settings.classic_com_no_popup_mode:
+            self._classic_com.oom_guarded = True
+        else:
+            with self.db._lock:
+                has_oom_row = self.db._conn.execute(
+                    "SELECT 1 FROM emails WHERE body_status = 'oom_guarded' LIMIT 1"
+                ).fetchone()
+            if has_oom_row:
+                self._classic_com.oom_guarded = True
+                init_settings.classic_com_no_popup_mode = True
+                save_settings(self.data_dir, init_settings)
         self.is_syncing: bool = False
         self.last_sync_at: str = ""
         self.last_sync_error: str = ""
@@ -61,6 +73,17 @@ class SyncService:
 
     def reset_oom_guard(self) -> None:
         self._classic_com.reset_circuit_breaker()
+        s = load_settings(self.data_dir)
+        if s.classic_com_no_popup_mode:
+            s.classic_com_no_popup_mode = False
+            save_settings(self.data_dir, s)
+
+    def enable_no_popup_mode(self) -> None:
+        self._classic_com.oom_guarded = True
+        s = load_settings(self.data_dir)
+        if not s.classic_com_no_popup_mode:
+            s.classic_com_no_popup_mode = True
+            save_settings(self.data_dir, s)
 
     def get_connector_for_account(self, account_row: dict[str, Any] | None) -> MailConnector | None:
         if not account_row:
@@ -126,12 +149,27 @@ class SyncService:
                     continue
                 since_iso = "" if (force_full or not f.get("last_sync_at")) else str(f["last_sync_at"])
                 try:
-                    raw_headers = conn.fetch_headers(
-                        store_id=str(f["store_id"]),
-                        folder_id=str(f["folder_id"]),
-                        since_iso=since_iso,
-                        limit=500 if not since_iso else 250,
-                    )
+                    if isinstance(conn, ClassicOutlookComConnector):
+                        known_ids = (
+                            self.db.list_recent_folder_entry_ids(int(f["account_id"]), str(f["folder_id"]), limit=250)
+                            if since_iso
+                            else []
+                        )
+                        raw_headers = conn.fetch_headers(
+                            store_id=str(f["store_id"]),
+                            folder_id=str(f["folder_id"]),
+                            since_iso=since_iso,
+                            limit=500 if not since_iso else 250,
+                            known_entry_ids=known_ids,
+                            no_popup_mode=bool(conn.oom_guarded or settings.classic_com_no_popup_mode),
+                        )
+                    else:
+                        raw_headers = conn.fetch_headers(
+                            store_id=str(f["store_id"]),
+                            folder_id=str(f["folder_id"]),
+                            since_iso=since_iso,
+                            limit=500 if not since_iso else 250,
+                        )
                     for hdr in raw_headers:
                         ident = classify_participants_and_resolve_customer(
                             db=self.db,
@@ -176,6 +214,7 @@ class SyncService:
                 if detail.body_status == "oom_guarded":
                     self.db.mark_email_body_status(int(em["id"]), "oom_guarded")
                     if getattr(conn, "oom_guarded", False):
+                        self.enable_no_popup_mode()
                         break
                     continue
                 self._persist_hydrated_detail(int(em["id"]), detail, settings)
@@ -362,7 +401,7 @@ class SyncService:
 
         return self.db.get_email(email_id)
 
-    def hydrate_email_on_demand(self, email_id: int) -> dict[str, Any] | None:
+    def hydrate_email_on_demand(self, email_id: int, force_com_prompt: bool = False) -> dict[str, Any] | None:
         em = self.db.get_email(email_id)
         if not em:
             return None
@@ -372,9 +411,17 @@ class SyncService:
         conn = self.get_connector_for_account(acc)
         if conn is None:
             return em
-        detail = conn.fetch_full_detail(em, is_background=False)
+        settings = load_settings(self.data_dir)
+        if isinstance(conn, ClassicOutlookComConnector):
+            if (conn.oom_guarded or settings.classic_com_no_popup_mode) and not force_com_prompt:
+                conn.oom_guarded = True
+                return em
+            detail = conn.fetch_full_detail(em, is_background=False, force_com_prompt=force_com_prompt)
+            if getattr(conn, "oom_guarded", False):
+                self.enable_no_popup_mode()
+        else:
+            detail = conn.fetch_full_detail(em, is_background=False)
         if detail.body_status == "hydrated":
-            settings = load_settings(self.data_dir)
             self._persist_hydrated_detail(email_id, detail, settings)
         else:
             self.db.mark_email_body_status(email_id, detail.body_status)

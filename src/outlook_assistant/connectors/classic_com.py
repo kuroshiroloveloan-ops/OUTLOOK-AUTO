@@ -269,6 +269,8 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
             folder_id = str(payload.get("folder_id") or "")
             since_iso = str(payload.get("since_iso") or "")
             limit = int(payload.get("limit") or 300)
+            known_entry_ids = {str(x) for x in (payload.get("known_entry_ids") or []) if x}
+            no_popup_mode = bool(payload.get("no_popup_mode", False))
 
             folder = ns.GetFolderFromID(folder_id, store_id) if store_id else ns.GetFolderFromID(folder_id)
             since_utc = ""
@@ -276,6 +278,67 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 from outlook_assistant.db import normalize_iso_utc
 
                 since_utc = normalize_iso_utc(since_iso)
+
+            # Fast Unguarded Pre-Check using ONLY Outlook's default Table columns (zero Columns.Add calls!).
+            # When polling in the background and no new EntryIDs arrived, this finishes in ~30ms with 0 OOM Guard risk.
+            def_headers_fallback: list[dict[str, Any]] = []
+            if known_entry_ids or no_popup_mode:
+                tbl_def = folder.GetTable()
+                try:
+                    tbl_def.Sort("[CreationTime]", True)
+                except Exception:
+                    pass
+                try:
+                    def_col_names = [
+                        str(tbl_def.Columns.Item(idx).Name)
+                        for idx in range(1, int(tbl_def.Columns.Count) + 1)
+                    ]
+                except Exception:
+                    def_col_names = ["EntryID", "Subject", "CreationTime", "LastModificationTime", "MessageClass"]
+
+                has_unknown_entry = False
+                for row_vals in _iter_com_table_rows(tbl_def, max_rows=min(limit, 80)):
+                    rmap = dict(zip(def_col_names, row_vals))
+                    mcls = str(rmap.get("MessageClass") or "IPM.Note")
+                    if not mcls.upper().startswith("IPM.NOTE"):
+                        continue
+                    eid_val = str(rmap.get("EntryID") or "")
+                    if not eid_val:
+                        continue
+                    ctime_iso = _com_dt_to_iso(rmap.get("CreationTime") or rmap.get("LastModificationTime"))
+                    if since_utc and ctime_iso:
+                        from outlook_assistant.db import normalize_iso_utc
+
+                        if normalize_iso_utc(ctime_iso) < since_utc:
+                            break
+                    if eid_val not in known_entry_ids:
+                        has_unknown_entry = True
+                        def_headers_fallback.append(
+                            {
+                                "message_uid": f"com:{store_id[-24:]}:{eid_val}",
+                                "connector_type": "classic_com",
+                                "store_id": store_id,
+                                "folder_id": folder_id,
+                                "entry_id": eid_val,
+                                "internet_msg_id": "",
+                                "in_reply_to": "",
+                                "conversation_topic": str(rmap.get("Subject") or ""),
+                                "subject": str(rmap.get("Subject") or ""),
+                                "sender_name": "",
+                                "sender_email": "",
+                                "to_recipients": [],
+                                "cc_recipients": [],
+                                "received_at_iso": ctime_iso,
+                                "is_unread": False,
+                                "importance": 1,
+                                "has_attachments": False,
+                                "preview_text": "",
+                            }
+                        )
+                if known_entry_ids and not has_unknown_entry:
+                    return {"ok": True, "headers": []}
+                if no_popup_mode and payload.get("strict_unguarded_headers", False):
+                    return {"ok": True, "headers": def_headers_fallback[:limit]}
 
             optional_props = [
                 _PROP_HASATTACH,
@@ -384,7 +447,7 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
             entry_id = str(payload.get("entry_id") or "")
             item = ns.GetItemFromID(entry_id, store_id) if store_id else ns.GetItemFromID(entry_id)
 
-            # Read unguarded Attachments metadata FIRST before touching OOM-guarded Body/Recipients
+            # Read unguarded Attachments metadata FIRST without touching guarded PropertyAccessor
             atts_out: list[dict[str, Any]] = []
             try:
                 atts = item.Attachments
@@ -392,19 +455,14 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                     a = atts.Item(i)
                     fname = str(getattr(a, "FileName", "") or f"attachment_{i}.bin")
                     fsize = int(getattr(a, "Size", 0) or 0)
-                    cid = ""
-                    try:
-                        cid = str(a.PropertyAccessor.GetProperty(_PROP_ATTACH_CID) or "")
-                    except Exception:
-                        pass
                     atts_out.append(
                         {
                             "att_index": i,
                             "filename": fname,
                             "ext": Path(fname).suffix.lower(),
                             "size_bytes": fsize,
-                            "content_id": cid,
-                            "is_inline_noise": is_inline_signature_noise(fname, fsize, cid),
+                            "content_id": "",
+                            "is_inline_noise": is_inline_signature_noise(fname, fsize, ""),
                         }
                     )
             except Exception:
@@ -646,8 +704,10 @@ class ClassicOutlookComConnector(MailConnector):
     def __init__(
         self,
         rpc_runner: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+        oom_strike_threshold: int = 2,
     ) -> None:
         self._rpc = rpc_runner or _GLOBAL_STA_COM_RUNNER
+        self._oom_strike_threshold = max(1, int(oom_strike_threshold))
         self.oom_guarded: bool = False
         self._consecutive_oom_strikes: int = 0
 
@@ -699,10 +759,19 @@ class ClassicOutlookComConnector(MailConnector):
         folder_id: str,
         since_iso: str = "",
         limit: int = 300,
+        known_entry_ids: list[str] | None = None,
+        no_popup_mode: bool = False,
     ) -> list[RawMailHeader]:
         res = self._rpc(
             "fetch_headers",
-            {"store_id": store_id, "folder_id": folder_id, "since_iso": since_iso, "limit": limit},
+            {
+                "store_id": store_id,
+                "folder_id": folder_id,
+                "since_iso": since_iso,
+                "limit": limit,
+                "known_entry_ids": known_entry_ids or [],
+                "no_popup_mode": bool(no_popup_mode),
+            },
             30.0,
         )
         return [RawMailHeader(**h) for h in (res.get("headers") or [])]
@@ -711,6 +780,7 @@ class ClassicOutlookComConnector(MailConnector):
         self,
         message_ref: dict[str, Any],
         is_background: bool = False,
+        force_com_prompt: bool = False,
     ) -> RawMailDetail:
         base_hdr = RawMailHeader(
             message_uid=str(message_ref.get("message_uid") or ""),
@@ -730,7 +800,7 @@ class ClassicOutlookComConnector(MailConnector):
             preview_text=str(message_ref.get("preview_text") or ""),
         )
 
-        if is_background and self.oom_guarded:
+        if self.oom_guarded and (is_background or not force_com_prompt):
             return RawMailDetail(
                 header=base_hdr,
                 body_text=base_hdr.preview_text,
@@ -769,7 +839,7 @@ class ClassicOutlookComConnector(MailConnector):
             # Treat timeout or E_ABORT (-2147467260 / 0x80004004) as OOM Guard block
             if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or "-2147467260" in err_msg or "0x80004004" in err_msg or "blocked" in err_msg.lower():
                 self._consecutive_oom_strikes += 1
-                if self._consecutive_oom_strikes >= 2:
+                if self._consecutive_oom_strikes >= self._oom_strike_threshold:
                     self.oom_guarded = True
             return RawMailDetail(
                 header=base_hdr,

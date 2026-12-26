@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 import imaplib
 from pathlib import Path
 import re
+import socket
+import sys
 from typing import Any
 from urllib.parse import quote
 
@@ -52,6 +54,153 @@ def decode_imap_utf7(s: str) -> str:
             out.append(s[i])
             i += 1
     return "".join(out)
+
+
+_KNOWN_IMAP_PROVIDERS: dict[str, tuple[str, int, bool]] = {
+    "gmail.com": ("imap.gmail.com", 993, True),
+    "googlemail.com": ("imap.gmail.com", 993, True),
+    "outlook.com": ("outlook.office365.com", 993, True),
+    "hotmail.com": ("outlook.office365.com", 993, True),
+    "live.com": ("outlook.office365.com", 993, True),
+    "msn.com": ("outlook.office365.com", 993, True),
+    "office365.com": ("outlook.office365.com", 993, True),
+    "yahoo.com": ("imap.mail.yahoo.com", 993, True),
+    "yahoo.com.vn": ("imap.mail.yahoo.com", 993, True),
+    "zoho.com": ("imap.zoho.com", 993, True),
+    "yandex.com": ("imap.yandex.com", 993, True),
+    "icloud.com": ("imap.mail.me.com", 993, True),
+}
+
+
+def _read_hkcu_outlook_imap_profiles() -> list[dict[str, Any]]:
+    """Read non-secret IMAP hostname/port/email configured in the current user's HKCU Outlook profile."""
+    if sys.platform != "win32":
+        return []
+    found: list[dict[str, Any]] = []
+    try:
+        import winreg
+
+        for ver in ("16.0", "15.0"):
+            base = rf"Software\Microsoft\Office\{ver}\Outlook\Profiles"
+            try:
+                k_prof = winreg.OpenKey(winreg.HKEY_CURRENT_USER, base)
+            except OSError:
+                continue
+            with k_prof:
+                i = 0
+                while True:
+                    try:
+                        prof_name = winreg.EnumKey(k_prof, i)
+                        i += 1
+                    except OSError:
+                        break
+                    acct_root = rf"{base}\{prof_name}\9375CFF0413111d3B88A00104B2A6676"
+                    try:
+                        k_accts = winreg.OpenKey(winreg.HKEY_CURRENT_USER, acct_root)
+                    except OSError:
+                        continue
+                    with k_accts:
+                        j = 0
+                        while True:
+                            try:
+                                sub = winreg.EnumKey(k_accts, j)
+                                j += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{acct_root}\{sub}") as k_sub:
+                                    vals: dict[str, Any] = {}
+                                    m = 0
+                                    while True:
+                                        try:
+                                            vn, vv, _vt = winreg.EnumValue(k_sub, m)
+                                            m += 1
+                                            if "pass" in vn.lower() or "pwd" in vn.lower():
+                                                continue
+                                            if isinstance(vv, bytes):
+                                                try:
+                                                    vv = vv.decode("utf-16-le").rstrip("\x00")
+                                                except Exception:
+                                                    vv = ""
+                                            vals[vn] = vv
+                                        except OSError:
+                                            break
+                                    host = str(vals.get("IMAP Server") or "").strip()
+                                    em = normalize_email(str(vals.get("Email") or ""))
+                                    if host:
+                                        port = int(vals.get("IMAP Port") or 993)
+                                        use_ssl = bool(vals.get("IMAP Use SSL", 1))
+                                        found.append(
+                                            {
+                                                "email_address": em,
+                                                "host": host,
+                                                "port": port,
+                                                "use_ssl": use_ssl,
+                                            }
+                                        )
+                            except OSError:
+                                continue
+    except Exception:
+        pass
+    return found
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 1.8) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def discover_imap_settings(email_hint: str = "") -> dict[str, Any]:
+    """Auto-discover IMAP server host, port & SSL for any user email without requiring technical setup."""
+    clean_email = normalize_email(email_hint)
+    profiles = _read_hkcu_outlook_imap_profiles()
+
+    if clean_email:
+        for p in profiles:
+            if p["email_address"] == clean_email:
+                return {"ok": True, **p, "source": "outlook_profile"}
+    elif profiles:
+        return {"ok": True, **profiles[0], "source": "outlook_profile"}
+
+    dom = extract_domain(clean_email)
+    if dom in _KNOWN_IMAP_PROVIDERS:
+        host, port, use_ssl = _KNOWN_IMAP_PROVIDERS[dom]
+        return {
+            "ok": True,
+            "email_address": clean_email,
+            "host": host,
+            "port": port,
+            "use_ssl": use_ssl,
+            "source": "provider_preset",
+        }
+
+    if dom:
+        for cand_host in (f"imap.{dom}", f"mail.{dom}", dom):
+            if _probe_tcp_port(cand_host, 993, timeout=1.8):
+                return {
+                    "ok": True,
+                    "email_address": clean_email,
+                    "host": cand_host,
+                    "port": 993,
+                    "use_ssl": True,
+                    "source": "dns_probe",
+                }
+        return {
+            "ok": True,
+            "email_address": clean_email,
+            "host": f"mail.{dom}",
+            "port": 993,
+            "use_ssl": True,
+            "source": "domain_guess",
+        }
+
+    if profiles:
+        return {"ok": True, **profiles[0], "source": "outlook_profile"}
+
+    return {"ok": False, "email_address": clean_email, "host": "", "port": 993, "use_ssl": True, "source": "none"}
 
 
 class DirectImapConnector(MailConnector):

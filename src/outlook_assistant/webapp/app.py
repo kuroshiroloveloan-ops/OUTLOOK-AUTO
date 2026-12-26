@@ -23,7 +23,7 @@ from outlook_assistant.connectors.graph_oauth import (
     exchange_microsoft_device_code,
     start_microsoft_device_code_flow,
 )
-from outlook_assistant.connectors.imap_direct import DirectImapConnector
+from outlook_assistant.connectors.imap_direct import DirectImapConnector, discover_imap_settings
 from outlook_assistant.customer_resolver import merge_customers
 from outlook_assistant.db import Database
 from outlook_assistant.exporters import build_ics_calendar_file
@@ -147,12 +147,16 @@ def create_app(
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
         settings = load_settings(data_dir)
+        enabled_accs = db.list_accounts(only_enabled=True)
+        has_active_classic = any(a.get("connector_type") == "classic_com" for a in enabled_accs)
         return {
             "ok": True,
             "onboarding_completed": settings.onboarding_completed,
             "is_syncing": sync_service.is_syncing,
             "last_sync_at": sync_service.last_sync_at,
-            "oom_guarded": sync_service.oom_guarded,
+            "oom_guarded": bool(has_active_classic and (sync_service.oom_guarded or settings.classic_com_no_popup_mode)),
+            "classic_com_no_popup_mode": settings.classic_com_no_popup_mode,
+            "active_connectors": [a.get("connector_type") for a in enabled_accs],
             "counts": db.get_dashboard_counts(),
         }
 
@@ -209,6 +213,19 @@ def create_app(
             )
         return None
 
+    @app.post("/api/connectors/discover-imap")
+    def api_discover_imap(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        settings = load_settings(data_dir)
+        hint = str(body.get("email_address") or "").strip().lower()
+        if not hint and settings.my_emails:
+            hint = settings.my_emails[0]
+        return discover_imap_settings(hint)
+
+    @app.post("/api/connectors/enable-no-popup-mode")
+    def api_enable_no_popup_mode() -> dict[str, Any]:
+        sync_service.enable_no_popup_mode()
+        return {"ok": True, "oom_guarded": True, "classic_com_no_popup_mode": True}
     @app.post("/api/connectors/test")
     def api_test_connector(payload: dict[str, Any]) -> dict[str, Any]:
         ctype = str(payload.get("connector_type") or "classic_com")
@@ -316,6 +333,11 @@ def create_app(
         if selected_folders:
             db.replace_monitored_folders(acc_id, ctype, selected_folders)
 
+        if ctype in {"imap_direct", "graph_oauth"}:
+            db.disable_accounts_by_type("classic_com", except_account_id=acc_id)
+            settings.classic_com_no_popup_mode = False
+            sync_service._classic_com.reset_circuit_breaker()
+
         settings.my_emails = my_emails_in
         if email_addr and email_addr not in settings.my_emails:
             settings.my_emails.append(email_addr)
@@ -370,6 +392,11 @@ def create_app(
         settings.default_followup_hours = max(0.5, float(settings.default_followup_hours or 24.0))
         settings.reminder_repeat_minutes = max(5, int(settings.reminder_repeat_minutes or 30))
         settings.ai_enabled = settings.ai_provider != "offline"
+        if "classic_com_no_popup_mode" in payload:
+            if settings.classic_com_no_popup_mode:
+                sync_service._classic_com.oom_guarded = True
+            else:
+                sync_service._classic_com.reset_circuit_breaker()
         save_settings(data_dir, settings)
         recompute_thread_states_and_sla_tasks(db, settings)
         return api_get_settings()
@@ -521,12 +548,12 @@ def create_app(
         return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
 
     @app.get("/api/emails/{email_id}")
-    def api_get_email(email_id: int, hydrate: bool = True) -> dict[str, Any]:
+    def api_get_email(email_id: int, hydrate: bool = True, force_com_prompt: bool = False) -> dict[str, Any]:
         em = db.get_email(email_id)
         if not em:
             raise HTTPException(404, "Không tìm thấy email.")
-        if hydrate and em.get("body_status") == "preview_only":
-            em = sync_service.hydrate_email_on_demand(email_id) or em
+        if hydrate and em.get("body_status") in ("preview_only", "oom_guarded"):
+            em = sync_service.hydrate_email_on_demand(email_id, force_com_prompt=force_com_prompt) or em
         return {"ok": True, "email": em}
 
     @app.post("/api/emails/analyze")

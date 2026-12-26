@@ -29,6 +29,7 @@
     lastSavedFolder: '',
     environment: {},
     settings: {},
+    dismissedOomBanner: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -710,11 +711,16 @@
     if (em.body_html && em.body_html.trim()) {
       iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;max-width:100%;}td,th{padding:4px 8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #cbd5e1;color:#475569;}</style></head><body>${em.body_html}</body></html>`;
     } else {
-      const escaped = (em.body_text || em.preview_text || '(Không có nội dung)')
+      const isSilentPreview = (em.body_status === 'oom_guarded' || (em.body_status === 'preview_only' && state.settings.classic_com_no_popup_mode));
+      const rawBody = em.body_text || em.preview_text || '(Chưa tải chi tiết thân mail để tránh bật bảng xác nhận Outlook — bấm "Mở Outlook" ở góc trên hoặc bấm "Kết nối Trực tiếp" để tự động tải full nội dung)';
+      const escaped = rawBody
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;white-space:pre-wrap;word-break:break-word;}</style></head><body>${escaped}</body></html>`;
+      const noteBanner = isSilentPreview
+        ? `<div style="margin-bottom:12px;padding:8px 11px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e;font-size:12px;"><strong>Chế độ Êm đang bật:</strong> Đang hiển thị bản xem trước không chạm vùng bảo mật Outlook (không bật bảng xác nhận). Bấm <b>Mở Outlook</b> để xem cửa sổ gốc, hoặc bấm <b>Kết nối Trực tiếp</b> trên thanh thông báo để tải 100% nội dung HTML &amp; đính kèm tự động.</div>`
+        : '';
+      iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:'Segoe UI',system-ui,Arial,sans-serif;font-size:13.5px;line-height:1.58;color:#0f172a;margin:16px 18px;word-break:break-word;}.txt{white-space:pre-wrap;}</style></head><body>${noteBanner}<div class="txt">${escaped}</div></body></html>`;
     }
   }
 
@@ -847,6 +853,24 @@
   });
 
   // ---------------- Onboarding Wizard ----------------
+  async function autoFillOnboardingImapIfEmpty() {
+    try {
+      const disc = await api('/api/connectors/discover-imap', {
+        method: 'POST',
+        json: { email_address: document.getElementById('onbImapEmail').value.trim() },
+      });
+      if (disc.email_address && !document.getElementById('onbImapEmail').value.trim()) {
+        document.getElementById('onbImapEmail').value = disc.email_address;
+      }
+      if (disc.host && !document.getElementById('onbImapHost').value.trim()) {
+        document.getElementById('onbImapHost').value = disc.host;
+        document.getElementById('onbImapPort').value = String(disc.port || 993);
+      }
+    } catch (_e) {
+      // Best-effort autofill
+    }
+  }
+
   function setOnboardingConnector(ctype) {
     state.onboardingConnector = ctype;
     for (const card of document.querySelectorAll('#connectorTypeCards .connector-option')) {
@@ -854,6 +878,9 @@
     }
     document.getElementById('imapConfigFields').classList.toggle('hidden', ctype !== 'imap_direct');
     document.getElementById('graphConfigFields').classList.toggle('hidden', ctype !== 'graph_oauth');
+    if (ctype === 'imap_direct') {
+      autoFillOnboardingImapIfEmpty();
+    }
   }
 
   for (const card of document.querySelectorAll('#connectorTypeCards .connector-option')) {
@@ -1578,6 +1605,7 @@
     document.getElementById('setAlertOnCc').checked = Boolean(s.alert_on_cc);
     document.getElementById('setReminderSound').checked = Boolean(s.reminder_sound_enabled);
     document.getElementById('setMinimizeToTray').checked = Boolean(s.minimize_to_tray_on_close);
+    document.getElementById('setClassicNoPopupMode').checked = Boolean(s.classic_com_no_popup_mode);
     document.getElementById('settingsDialog').showModal();
   });
 
@@ -1625,6 +1653,7 @@
         alert_on_cc: document.getElementById('setAlertOnCc').checked,
         reminder_sound_enabled: document.getElementById('setReminderSound').checked,
         minimize_to_tray_on_close: document.getElementById('setMinimizeToTray').checked,
+        classic_com_no_popup_mode: document.getElementById('setClassicNoPopupMode').checked,
       },
     });
     document.getElementById('settingsDialog').close();
@@ -1645,14 +1674,128 @@
     location.reload();
   });
 
-  document.getElementById('btnRetryOomGuard').addEventListener('click', async () => {
-    await api('/api/connectors/reset-oom-guard', { method: 'POST' });
-    document.getElementById('oomGuardBanner').classList.add('hidden');
-    await api('/api/sync/run', { method: 'POST', json: { async_run: true } });
-    showToast('Đã mở lại chế độ nạp chi tiết thân mail và bắt đầu đồng bộ...');
+  async function openQuickImapModal() {
+    const settingsDlg = document.getElementById('settingsDialog');
+    if (settingsDlg && settingsDlg.open) settingsDlg.close();
+
+    document.getElementById('qImapStatusMsg').textContent = 'Đang tự động nhận diện máy chủ mail từ cấu hình máy...';
+    document.getElementById('qImapPassword').value = '';
+    document.getElementById('quickImapDialog').showModal();
+
+    try {
+      const disc = await api('/api/connectors/discover-imap', { method: 'POST', json: {} });
+      if (disc.email_address) document.getElementById('qImapEmail').value = disc.email_address;
+      else if ((state.settings.my_emails || []).length) document.getElementById('qImapEmail').value = state.settings.my_emails[0];
+      if (disc.host) {
+        document.getElementById('qImapHost').value = disc.host;
+        document.getElementById('qImapPort').value = String(disc.port || 993);
+        document.getElementById('qImapStatusMsg').textContent =
+          `Đã tìm thấy máy chủ: ${disc.host}:${disc.port || 993} (SSL). Bạn chỉ cần nhập mật khẩu bên trên.`;
+      } else {
+        document.getElementById('qImapStatusMsg').textContent = 'Vui lòng kiểm tra địa chỉ máy chủ IMAP và nhập mật khẩu.';
+      }
+      document.getElementById('qImapPassword').focus();
+    } catch (err) {
+      document.getElementById('qImapStatusMsg').textContent = '';
+    }
+  }
+
+  let qImapLookupTimer = null;
+  document.getElementById('qImapEmail').addEventListener('input', (e) => {
+    clearTimeout(qImapLookupTimer);
+    const val = e.target.value.trim();
+    if (!val.includes('@')) return;
+    qImapLookupTimer = setTimeout(async () => {
+      try {
+        const disc = await api('/api/connectors/discover-imap', { method: 'POST', json: { email_address: val } });
+        if (disc.host) {
+          document.getElementById('qImapHost').value = disc.host;
+          document.getElementById('qImapPort').value = String(disc.port || 993);
+        }
+      } catch (_e) {
+        // Ignore
+      }
+    }, 350);
   });
 
-  document.getElementById('btnDismissOomBanner').addEventListener('click', () => {
+  document.getElementById('btnQuickSwitchImap').addEventListener('click', openQuickImapModal);
+  document.getElementById('btnOpenQuickImapFromSettings').addEventListener('click', openQuickImapModal);
+
+  document.getElementById('btnKeepSilentClassicMode').addEventListener('click', async () => {
+    await api('/api/connectors/enable-no-popup-mode', { method: 'POST' });
+    state.dismissedOomBanner = true;
+    document.getElementById('oomGuardBanner').classList.add('hidden');
+    document.getElementById('quickImapDialog').close();
+    showToast('Đã khóa Chế độ Êm — App sẽ không gọi vùng gây bật bảng xác nhận Outlook.');
+  });
+
+  document.getElementById('btnConfirmQuickImap').addEventListener('click', async () => {
+    const emailAddr = document.getElementById('qImapEmail').value.trim();
+    const host = document.getElementById('qImapHost').value.trim();
+    const port = Number(document.getElementById('qImapPort').value || 993);
+    const password = document.getElementById('qImapPassword').value;
+    const msgEl = document.getElementById('qImapStatusMsg');
+
+    if (!emailAddr || !host || !password) {
+      msgEl.textContent = 'Vui lòng nhập đầy đủ Email, Máy chủ IMAP và Mật khẩu.';
+      return;
+    }
+
+    const btn = document.getElementById('btnConfirmQuickImap');
+    btn.disabled = true;
+    msgEl.textContent = `Đang kiểm tra đăng nhập SSL tới ${host}:${port}...`;
+    try {
+      const testRes = await api('/api/connectors/test', {
+        method: 'POST',
+        json: {
+          connector_type: 'imap_direct',
+          host,
+          port,
+          use_ssl: port === 993,
+          email_address: emailAddr,
+          password,
+        },
+      });
+      if (!testRes.ok) {
+        msgEl.textContent = testRes.message || 'Đăng nhập thất bại. Vui lòng kiểm tra lại mật khẩu.';
+        return;
+      }
+
+      msgEl.textContent = 'Đăng nhập thành công! Đang chuyển sang đồng bộ trực tiếp không qua COM...';
+      const curEmails = Array.from(new Set([...(state.settings.my_emails || []), emailAddr.toLowerCase()]));
+      const curDoms = Array.from(new Set([...(state.settings.internal_domains || []), ...(testRes.detected_domains || [])]));
+
+      await api('/api/onboarding/complete', {
+        method: 'POST',
+        json: {
+          connector_type: 'imap_direct',
+          account_name: `IMAP Trực tiếp (${emailAddr})`,
+          host,
+          port,
+          use_ssl: port === 993,
+          email_address: emailAddr,
+          password,
+          selected_folders: [],
+          my_emails: curEmails,
+          internal_domains: curDoms,
+          run_initial_sync: true,
+        },
+      });
+
+      document.getElementById('oomGuardBanner').classList.add('hidden');
+      document.getElementById('quickImapDialog').close();
+      showToast('Đã chuyển sang Kết nối Trực tiếp IMAP! Từ nay đồng bộ 100% không còn bảng xác nhận Outlook.');
+      await refreshAll();
+    } catch (err) {
+      msgEl.textContent = `Lỗi kết nối: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnDismissOomBanner').addEventListener('click', async () => {
+    state.dismissedOomBanner = true;
+    await api('/api/connectors/enable-no-popup-mode', { method: 'POST' });
     document.getElementById('oomGuardBanner').classList.add('hidden');
   });
 
@@ -1688,8 +1831,10 @@
       document.getElementById('connectionStatusText').textContent = 'Chưa thiết lập hộp thư';
     }
 
-    if (healthRes.oom_guarded) {
+    if (healthRes.oom_guarded && !state.dismissedOomBanner) {
       document.getElementById('oomGuardBanner').classList.remove('hidden');
+    } else if (!healthRes.oom_guarded) {
+      document.getElementById('oomGuardBanner').classList.add('hidden');
     }
 
     updateCounts(healthRes.counts);
@@ -1714,7 +1859,7 @@
     });
     es.addEventListener('sync_completed', async (e) => {
       const d = JSON.parse(e.data || '{}');
-      if (d.oom_guarded) document.getElementById('oomGuardBanner').classList.remove('hidden');
+      if (d.oom_guarded && !state.dismissedOomBanner) document.getElementById('oomGuardBanner').classList.remove('hidden');
       const hasChecked = state.checkedEmailIds.size > 0 || state.checkedGalleryAttIds.size > 0;
       await refreshAll(hasChecked);
     });

@@ -779,6 +779,226 @@ def test_no_orphan_sla_tasks_einvoice_bot_filtered_and_past_quoted_dates_ignored
     db.close()
 
 
+def test_no_continuous_oom_prompts_imap_autodiscover_and_seamless_switch(tmp_path: Path, monkeypatch) -> None:
+    from outlook_assistant.config import load_settings
+    import outlook_assistant.connectors.classic_com as cmod
+    import outlook_assistant.webapp.app as app_mod
+
+    # 1. Default unguarded GetTable fast-check: when top EntryIDs are already known, Columns.Add is NEVER called!
+    columns_add_calls = {"count": 0}
+
+    class FakeColumns:
+        def __init__(self):
+            self._cols = ["EntryID", "Subject", "CreationTime", "LastModificationTime", "MessageClass"]
+
+        @property
+        def Count(self):
+            return len(self._cols)
+
+        def Item(self, idx):
+            class _Col:
+                Name = self._cols[idx - 1]
+            return _Col()
+
+        def RemoveAll(self):
+            self._cols = []
+
+        def Add(self, name):
+            columns_add_calls["count"] += 1
+            self._cols.append(name)
+
+    class FakeRow:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def GetValues(self):
+            return self._vals
+
+    class FakeTable:
+        def __init__(self, rows):
+            self._rows = list(rows)
+            self._idx = 0
+            self.Columns = FakeColumns()
+
+        @property
+        def EndOfTable(self):
+            return self._idx >= len(self._rows)
+
+        def GetNextRow(self):
+            r = FakeRow(self._rows[self._idx])
+            self._idx += 1
+            return r
+
+        def Sort(self, *_args):
+            pass
+
+    class FakeFolder:
+        def GetTable(self):
+            return FakeTable([("entry-already-synced", "PO-100", datetime(2026, 12, 26, 8, 0), datetime(2026, 12, 26, 8, 0), "IPM.Note")])
+
+    class FakeNs:
+        def GetFolderFromID(self, *_args):
+            return FakeFolder()
+
+    monkeypatch.setattr(cmod, "_get_outlook_app_and_ns", lambda: (object(), FakeNs()))
+    fast_res = cmod.execute_com_operation_in_process(
+        "fetch_headers",
+        {"store_id": "s1", "folder_id": "f1", "since_iso": "2026-12-26T00:00:00Z", "known_entry_ids": ["entry-already-synced"]},
+    )
+    assert fast_res["ok"] is True
+    assert fast_res["headers"] == []
+    assert columns_add_calls["count"] == 0
+
+    # 2. First OOM guard timeout immediately trips no-popup guard & blocks click-hydration from nagging user again
+    save_settings(tmp_path, AppSettings(onboarding_completed=True, my_emails=["sales3@vonmax.com.vn"]))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    acc_com = db.upsert_account("Outlook Classic", "classic_com", "sales3@vonmax.com.vn", {}, "")
+    db.upsert_monitored_folder(acc_com, "classic_com", "s1", "Work", "f_in", "Work / Inbox", "inbox", True)
+    eid = db.upsert_email_header(
+        acc_com,
+        RawMailHeader(
+            message_uid="com:<shared-msgid-999@vonmax.com.vn>",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f_in",
+            entry_id="entry-1",
+            internet_msg_id="<shared-msgid-999@vonmax.com.vn>",
+            in_reply_to="",
+            conversation_topic="Shipment 999",
+            subject="Shipment 999",
+            sender_name="Buyer",
+            sender_email="buyer@client.com",
+            to_recipients=[{"name": "Sales", "email": "sales3@vonmax.com.vn"}],
+            received_at_iso="2026-12-26T01:00:00Z",
+            preview_text="Preview text without popup",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:shipment 999",
+    )
+
+    detail_calls = {"count": 0}
+
+    def fake_oom_blocked_rpc(cmd: str, payload: dict, timeout: float) -> dict:
+        if cmd == "fetch_detail":
+            detail_calls["count"] += 1
+            raise TimeoutError("Outlook modal blocked")
+        return {"ok": True}
+
+    app.state.sync_service._classic_com._rpc = fake_oom_blocked_rpc
+
+    # First click hits timeout ONCE -> persists classic_com_no_popup_mode=True
+    r1 = client.get(f"/api/emails/{eid}?hydrate=true")
+    assert r1.status_code == 200
+    assert detail_calls["count"] == 1
+    assert load_settings(tmp_path).classic_com_no_popup_mode is True
+
+    # Subsequent clicks on preview_only emails MUST NOT call fetch_detail again (zero repeated popups!)
+    eid2 = db.upsert_email_header(
+        acc_com,
+        RawMailHeader(
+            message_uid="com:<shared-msgid-1000@vonmax.com.vn>",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f_in",
+            entry_id="entry-2",
+            internet_msg_id="<shared-msgid-1000@vonmax.com.vn>",
+            in_reply_to="",
+            conversation_topic="Shipment 1000",
+            subject="Shipment 1000",
+            sender_name="Buyer",
+            sender_email="buyer@client.com",
+            to_recipients=[{"name": "Sales", "email": "sales3@vonmax.com.vn"}],
+            received_at_iso="2026-12-26T01:05:00Z",
+            preview_text="Second preview without popup",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:shipment 1000",
+    )
+    r2 = client.get(f"/api/emails/{eid2}?hydrate=true")
+    assert r2.status_code == 200
+    assert detail_calls["count"] == 1  # Still 1! Zero extra COM detail calls!
+
+    # 3. Auto-discover IMAP endpoint & seamless switch from classic_com to imap_direct without duplicating emails
+    monkeypatch.setattr(
+        app_mod,
+        "discover_imap_settings",
+        lambda email_hint="": {
+            "ok": True,
+            "email_address": email_hint or "sales3@vonmax.com.vn",
+            "host": "mail.vonmax.com.vn",
+            "port": 993,
+            "use_ssl": True,
+            "source": "outlook_profile",
+        },
+    )
+    r_disc = client.post("/api/connectors/discover-imap", json={})
+    assert r_disc.status_code == 200
+    assert r_disc.json()["host"] == "mail.vonmax.com.vn"
+
+    r_switch = client.post(
+        "/api/onboarding/complete",
+        json={
+            "connector_type": "imap_direct",
+            "host": "mail.vonmax.com.vn",
+            "port": 993,
+            "email_address": "sales3@vonmax.com.vn",
+            "password": "secret-app-password",
+            "selected_folders": [
+                {
+                    "store_id": "sales3@vonmax.com.vn",
+                    "store_name": "sales3@vonmax.com.vn",
+                    "folder_id": "INBOX",
+                    "folder_path": "sales3@vonmax.com.vn / INBOX",
+                    "folder_role": "inbox",
+                }
+            ],
+            "my_emails": ["sales3@vonmax.com.vn"],
+            "internal_domains": ["vonmax.com.vn"],
+            "run_initial_sync": False,
+        },
+    )
+    assert r_switch.status_code == 200
+    imap_acc_id = r_switch.json()["account_id"]
+
+    # Old classic_com account must now be disabled so background COM sync never runs again!
+    enabled_accs = db.list_accounts(only_enabled=True)
+    assert [a["connector_type"] for a in enabled_accs] == ["imap_direct"]
+
+    # Syncing the same email via IMAP (same internet_msg_id) upgrades the existing row in-place without duplicates!
+    eid_after = db.upsert_email_header(
+        imap_acc_id,
+        RawMailHeader(
+            message_uid="imap:sales3@vonmax.com.vn:INBOX:501",
+            connector_type="imap_direct",
+            store_id="sales3@vonmax.com.vn",
+            folder_id="INBOX",
+            entry_id="501",
+            internet_msg_id="<shared-msgid-999@vonmax.com.vn>",
+            in_reply_to="",
+            conversation_topic="Shipment 999",
+            subject="Shipment 999",
+            sender_name="Buyer",
+            sender_email="buyer@client.com",
+            to_recipients=[{"name": "Sales", "email": "sales3@vonmax.com.vn"}],
+            received_at_iso="2026-12-26T01:00:00Z",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:shipment 999",
+    )
+    assert eid_after == eid
+    assert db.get_email(eid)["connector_type"] == "imap_direct"
+    assert db.get_email(eid)["entry_id"] == "501"
+
+
 
 
 

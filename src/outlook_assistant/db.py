@@ -445,6 +445,35 @@ class Database:
             self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self._conn.commit()
 
+    def disable_accounts_by_type(self, connector_type: str, except_account_id: int | None = None) -> None:
+        """Disable background polling on legacy connector accounts while keeping all historical emails intact."""
+        with self._lock:
+            if except_account_id is not None:
+                self._conn.execute(
+                    "UPDATE accounts SET enabled = 0 WHERE connector_type = ? AND id != ?",
+                    (connector_type, except_account_id),
+                )
+                self._conn.execute(
+                    "UPDATE monitored_folders SET enabled = 0 WHERE connector_type = ? AND account_id != ?",
+                    (connector_type, except_account_id),
+                )
+            else:
+                self._conn.execute("UPDATE accounts SET enabled = 0 WHERE connector_type = ?", (connector_type,))
+                self._conn.execute("UPDATE monitored_folders SET enabled = 0 WHERE connector_type = ?", (connector_type,))
+            self._conn.commit()
+
+    def list_recent_folder_entry_ids(self, account_id: int, folder_id: str, limit: int = 250) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT entry_id FROM emails
+                WHERE account_id = ? AND folder_id = ? AND entry_id != ''
+                ORDER BY received_at DESC LIMIT ?
+                """,
+                (account_id, folder_id, limit),
+            ).fetchall()
+            return [str(r["entry_id"]) for r in rows if r["entry_id"]]
+
     def _account_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["config"] = json.loads(d.get("config_json") or "{}")
@@ -811,11 +840,31 @@ class Database:
         )
         raw_meta_str = json.dumps(header.raw_meta or {}, ensure_ascii=False)
         rec_utc = normalize_iso_utc(header.received_at_iso)
+        inet_id = (header.internet_msg_id or "").strip()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT id, body_status, customer_id, direction, is_direct_to_me, thread_key, recipients_json FROM emails WHERE message_uid = ?",
-                (header.message_uid,),
-            ).fetchone()
+            if inet_id:
+                existing = self._conn.execute(
+                    """
+                    SELECT id, account_id, message_uid, connector_type, store_id, body_status,
+                           customer_id, direction, is_direct_to_me, thread_key, recipients_json
+                    FROM emails
+                    WHERE message_uid = ? OR internet_msg_id = ?
+                    ORDER BY CASE WHEN message_uid = ? THEN 0 ELSE 1 END ASC
+                    LIMIT 1
+                    """,
+                    (header.message_uid, inet_id, header.message_uid),
+                ).fetchone()
+            else:
+                existing = self._conn.execute(
+                    """
+                    SELECT id, account_id, message_uid, connector_type, store_id, body_status,
+                           customer_id, direction, is_direct_to_me, thread_key, recipients_json
+                    FROM emails
+                    WHERE message_uid = ?
+                    """,
+                    (header.message_uid,),
+                ).fetchone()
+
             if existing:
                 eid = int(existing["id"])
                 is_hydrated = existing["body_status"] == "hydrated"
@@ -824,17 +873,38 @@ class Database:
                 keep_direct = int(existing["is_direct_to_me"]) if is_hydrated else int(is_direct_to_me)
                 keep_tkey = existing["thread_key"] if (is_hydrated and existing["thread_key"]) else thread_key
                 keep_recips = existing["recipients_json"] if is_hydrated else recipients_payload
+
+                upgrading_to_direct = (
+                    existing["connector_type"] == "classic_com"
+                    and header.connector_type in {"imap_direct", "graph_oauth"}
+                )
+                next_acc_id = account_id if upgrading_to_direct else int(existing["account_id"])
+                next_uid = header.message_uid if upgrading_to_direct else str(existing["message_uid"])
+                next_ctype = header.connector_type if upgrading_to_direct else str(existing["connector_type"])
+                next_store = header.store_id if upgrading_to_direct else (header.store_id or str(existing["store_id"]))
+                next_bstatus = (
+                    "preview_only"
+                    if (upgrading_to_direct and existing["body_status"] == "oom_guarded")
+                    else str(existing["body_status"])
+                )
+
                 self._conn.execute(
                     """
                     UPDATE emails
-                    SET folder_id = ?, entry_id = ?, is_unread = ?, importance = ?,
-                        has_attachments = ?, customer_id = ?, direction = ?,
-                        is_direct_to_me = ?, thread_key = ?, recipients_json = ?
+                    SET account_id = ?, message_uid = ?, connector_type = ?, store_id = ?,
+                        folder_id = ?, entry_id = ?, body_status = ?,
+                        is_unread = ?, importance = ?, has_attachments = ?,
+                        customer_id = ?, direction = ?, is_direct_to_me = ?, thread_key = ?, recipients_json = ?
                     WHERE id = ?
                     """,
                     (
+                        next_acc_id,
+                        next_uid,
+                        next_ctype,
+                        next_store,
                         header.folder_id,
                         header.entry_id,
+                        next_bstatus,
                         int(header.is_unread),
                         int(header.importance),
                         int(header.has_attachments),

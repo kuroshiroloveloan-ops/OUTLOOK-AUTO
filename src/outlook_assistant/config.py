@@ -64,6 +64,7 @@ class AppSettings:
     reminder_sound_enabled: bool = True
     reminder_repeat_minutes: int = 30
     minimize_to_tray_on_close: bool = True
+    classic_com_no_popup_mode: bool = False
     hide_inline_noise_attachments: bool = True
     last_download_dir: str = ""
     organize_downloads_by_customer: bool = True

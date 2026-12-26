@@ -59,14 +59,14 @@
       </div>
     </header>
 
-    <!-- OOM Guard Warning Banner (shown only if triggered) -->
+    <!-- OOM Guard / Zero-Popup Banner (shown only if Classic Outlook prompts due to Invalid Antivirus) -->
     <div id="oomGuardBanner" class="alert-banner hidden">
       <div>
-        <strong>Lưu ý bảo mật Outlook Classic:</strong> Phần mềm diệt virus trên máy đang báo cũ chữ ký nên Outlook hỏi quyền đọc chi tiết thân mail. Hệ thống vẫn lập chỉ mục tiêu đề & tóm tắt nhanh bình thường; để đọc sâu thân mail tự động không bị hỏi, hãy vào <em>Outlook → File → Options → Trust Center → Trust Center Settings → Programmatic Access</em> hoặc dùng Kết nối IMAP trực tiếp.
+        <strong>Đã bật Chế độ Êm (Không bật bảng hỏi xác nhận Outlook liên tục):</strong> Do Windows báo thiếu Antivirus trên Outlook Classic, App đã tự ngắt các lệnh gây hiện bảng xác nhận lặp lại. Để vẫn đọc tự động 100% thân mail HTML &amp; file đính kèm ngầm mà <strong>vĩnh viễn không cần xác nhận trên Outlook</strong>, hãy chuyển sang Kết nối Trực tiếp Máy chủ Mail:
       </div>
-      <div style="display:flex;gap:6px;flex-shrink:0;">
-        <button type="button" class="btn btn-sm btn-primary" id="btnRetryOomGuard">Thử đọc chi tiết lại</button>
-        <button type="button" class="btn btn-sm" id="btnDismissOomBanner">Đã hiểu</button>
+      <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm btn-primary" id="btnQuickSwitchImap">Kết nối Trực tiếp (Không hỏi Outlook)</button>
+        <button type="button" class="btn btn-sm" id="btnDismissOomBanner">Giữ chế độ Êm &amp; Ẩn</button>
       </div>
     </div>
 
@@ -676,12 +676,15 @@
     </div>
     <div class="dialog-body">
       <div class="form-grid">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--color-primary-soft);padding:10px 12px;border-radius:8px;border:1px solid var(--color-primary-border);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--color-primary-soft);padding:10px 12px;border-radius:8px;border:1px solid var(--color-primary-border);flex-wrap:wrap;">
           <div>
-            <div style="font-weight:700;">Nguồn kết nối Hộp thư & Thư mục theo dõi</div>
-            <div class="helper-text">Đổi phiên bản Outlook, chọn thêm kho .PST Archive hoặc thêm hộp thư IMAP.</div>
+            <div style="font-weight:700;">Nguồn kết nối Hộp thư &amp; Chống hỏi xác nhận Outlook</div>
+            <div class="helper-text">Chuyển sang Kết nối Trực tiếp IMAP để tự động đọc full mail 24/7 không bao giờ bị Outlook hỏi xác nhận Antivirus.</div>
           </div>
-          <button type="button" class="btn btn-sm btn-primary" id="btnReopenOnboarding">Thiết lập Hộp thư</button>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnOpenQuickImapFromSettings">Kết nối Trực tiếp (Không hỏi)</button>
+            <button type="button" class="btn btn-sm" id="btnReopenOnboarding">Thiết lập đầy đủ</button>
+          </div>
         </div>
 
         <div class="form-row">
@@ -758,6 +761,7 @@
           <label class="clickable"><input type="checkbox" id="setAlertOnCc"> Cảnh báo chưa trả lời cho cả các mail tôi chỉ nằm ở ô CC</label>
           <label class="clickable"><input type="checkbox" id="setReminderSound"> Bật âm thanh chuông báo khi tới giờ nhắc việc</label>
           <label class="clickable"><input type="checkbox" id="setMinimizeToTray"> Thu gọn xuống Khay hệ thống (System Tray) khi bấm dấu X đóng cửa sổ</label>
+          <label class="clickable"><input type="checkbox" id="setClassicNoPopupMode"> Chế độ Êm cho Outlook Classic (Không tự gọi vùng gây bật bảng xác nhận Antivirus)</label>
         </div>
 
         <div style="border-top:1px solid var(--color-border);padding-top:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -818,6 +822,49 @@
     </div>
     <div class="dialog-footer">
       <button type="button" class="btn" data-close-dialog="localArchiveDialog">Đóng</button>
+    </div>
+  </dialog>
+
+  <!-- 8. Quick 1-Step Direct IMAP Upgrade Dialog (Eliminates Outlook Programmatic Access Prompts Permanently) -->
+  <dialog id="quickImapDialog" closedby="any" aria-labelledby="quickImapTitle">
+    <div class="dialog-header">
+      <h1 id="quickImapTitle">Kết Nối Trực Tiếp Máy Chủ Mail — Tắt Hẳn Bảng Xác Nhận Outlook</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="quickImapDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="ai-box" style="font-size:12.5px;line-height:1.55;">
+          <div><strong>Vì sao nên chuyển sang Kết nối Trực tiếp?</strong></div>
+          <div>• Đọc thẳng từ máy chủ mail qua kết nối mã hóa SSL — <strong>không đi qua cổng COM của Outlook nên Outlook không bao giờ hiện bảng hỏi xác nhận nữa</strong> (kể cả khi máy báo <em>Antivirus status: Invalid</em>).</div>
+          <div>• <strong>Giữ nguyên 100%</strong> toàn bộ email &amp; kho lưu trữ <code>.PST</code> đã đồng bộ trước đó trên App, không bị trùng lặp và không đánh dấu đã đọc trên hộp thư của bạn.</div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="qImapEmail">Địa chỉ Email của bạn (Đã tự nhận diện)</label>
+            <input type="text" id="qImapEmail" placeholder="tenban@congty.com">
+          </div>
+          <div class="field">
+            <label for="qImapHost">Máy chủ IMAP &amp; Cổng SSL (Đã tự dò từ cấu hình máy)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="qImapHost" placeholder="mail.congty.com" style="flex:1;">
+              <input type="number" id="qImapPort" value="993" style="width:82px;">
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="qImapPassword">Nhập Mật khẩu Email 1 lần duy nhất (Mã hóa bảo mật Windows DPAPI trên máy bạn)</label>
+          <input type="password" id="qImapPassword" placeholder="Nhập mật khẩu đăng nhập email của bạn...">
+          <span class="helper-text">Mẹo phụ: Nếu bạn không nhớ mật khẩu mail mà vẫn muốn mở khóa 3 dòng bị mờ trong <em>Outlook → Trust Center → Programmatic Access</em>, hãy tắt Outlook rồi bấm chuột phải vào icon Outlook chọn <strong>Run as administrator</strong>.</span>
+        </div>
+
+        <div id="qImapStatusMsg" style="font-size:12.5px;font-weight:600;color:var(--color-primary);"></div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" id="btnKeepSilentClassicMode">Để sau (Giữ chế độ Êm hiện tại)</button>
+      <button type="button" class="btn btn-primary" id="btnConfirmQuickImap">Kết nối &amp; Tắt hỏi Outlook vĩnh viễn</button>
     </div>
   </dialog>
 
