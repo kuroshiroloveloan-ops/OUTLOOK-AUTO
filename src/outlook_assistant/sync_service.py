@@ -381,13 +381,39 @@ class SyncService:
             expects_their_reply=result.expects_their_reply,
         )
 
-        if not bool(em.get("user_handled")):
+        em_rec_raw = str(em.get("received_at") or "")
+        try:
+            em_rec_dt = datetime.fromisoformat(em_rec_raw.replace("Z", "+00:00"))
+            if em_rec_dt.tzinfo is None:
+                em_rec_dt = em_rec_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            em_rec_dt = now_dt
+
+        active_task_cutoff = now_dt - timedelta(days=max(14, int(settings.ai_scan_days or 7) * 2))
+        is_eligible_recipient = (
+            em.get("direction") != "inbound"
+            or bool(em.get("is_direct_to_me"))
+            or bool(settings.alert_on_cc)
+        )
+        is_already_replied = em.get("reply_state") in ("replied", "teammate_replied")
+
+        if (
+            not bool(em.get("user_handled"))
+            and is_eligible_recipient
+            and not is_already_replied
+            and em_rec_dt >= active_task_cutoff
+        ):
             for tspec in result.tasks:
                 due_iso = tspec.due_at_iso
                 remind_iso = due_iso
                 if due_iso:
                     try:
                         due_parsed = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
+                        if due_parsed.tzinfo is None:
+                            due_parsed = due_parsed.replace(tzinfo=timezone.utc)
+                        if due_parsed < em_rec_dt:
+                            due_parsed = em_rec_dt + timedelta(hours=4)
+                            due_iso = due_parsed.isoformat(timespec="seconds")
                         rem_dt = due_parsed - timedelta(minutes=max(0, int(tspec.remind_before_minutes)))
                         remind_iso = rem_dt.isoformat(timespec="seconds")
                     except Exception:

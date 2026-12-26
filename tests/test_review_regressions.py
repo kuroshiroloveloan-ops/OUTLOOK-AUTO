@@ -1638,6 +1638,174 @@ def test_in_app_smtp_send_contacts_groups_and_quick_steps_sync(tmp_path: Path, m
     assert client.get("/api/tasks?status=open").json()["tasks"] == []
 
 
+def test_task_board_year_rollover_cc_filter_archive_cutoff_and_dedup(tmp_path: Path) -> None:
+    from outlook_assistant.sync_service import SyncService
+    # 1. Dec 22, 2026 shipping booking email mentioning "10 JAN" without year -> rolls over to 2027-01-10 (NOT 2026-01-10),
+    #    and "please call us" in forwarder body is NOT misclassified as a meeting appointment.
+    rec_dec = datetime(2026, 12, 22, 9, 36, tzinfo=TZ_VN)
+    res_jan = analyze_email_offline(
+        subject="NEW BK COSU9512240160 : booking request, CRD 10.JAN",
+        body_text="Dear Team,\nPlease check booking confirmation.\nSI & VGM cut off time: 15:00 10 JAN\nIf any discrepancy please call us.",
+        attachment_texts="",
+        direction="inbound",
+        received_at=rec_dec,
+        sender_email="ops@hellmann.example.com",
+    )
+    assert len(res_jan.tasks) == 1
+    assert res_jan.tasks[0].task_type == "todo"
+    assert res_jan.tasks[0].due_at_iso.startswith("2027-01-10")
+
+    # 2. Routine outbound daily invoice/customs delivery ("kiểm tra giúp em") must NOT set expects_their_reply=True,
+    #    whereas an actual outbound question ("xác nhận lại lịch giúp em?") DOES set expects_their_reply=True.
+    res_out_routine = analyze_email_offline(
+        subject="Chứng từ + Tờ khai hàng xuất ESTEC EVS ngày 21.Dec Inv# EVS-VM261221",
+        body_text="Chào anh/chị,\nEm gửi chứng từ và tờ khai hàng xuất hôm nay, anh/chị kiểm tra giúp em nhé.\nEm cảm ơn.",
+        attachment_texts="",
+        direction="outbound",
+        received_at=rec_dec,
+        sender_email="sales3@firm.vn",
+    )
+    assert res_out_routine.expects_their_reply is False
+
+    res_out_question = analyze_email_offline(
+        subject="Hỏi lịch lấy hàng lô TPV-VM261225",
+        body_text="Chào anh,\nNhờ anh xác nhận lại giờ xe vào kho lấy hàng ngày mai giúp em nhé?",
+        attachment_texts="",
+        direction="outbound",
+        received_at=rec_dec,
+        sender_email="sales3@firm.vn",
+    )
+    assert res_out_question.expects_their_reply is True
+
+    # 3. End-to-end DB + SyncService + SLA Sweep verification:
+    #    - CC-only inbound email creates 0 auto-tasks when alert_on_cc=False
+    #    - Archived January 2026 email creates 0 auto-tasks / 0 SLA tasks
+    #    - Pre-existing corrupted 2026-01 due_at tasks (< received_at) & duplicate followup tasks are swept cleanly
+    settings = AppSettings(
+        onboarding_completed=True,
+        my_emails=["sales3@firm.vn"],
+        internal_domains=["firm.vn"],
+        ai_provider="offline",
+        ai_enabled=False,
+        alert_on_cc=False,
+        ai_scan_days=7,
+    )
+    save_settings(tmp_path, settings)
+    db = Database(tmp_path / "assistant.db")
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_fwd = db.upsert_customer("HELLMANN", primary_domain="hellmann.example.com")
+    c_tpv = db.upsert_customer("PIONEER TPV", primary_domain="pioneer.example.com")
+
+    # (a) CC-only email received Dec 24, 2026
+    e_cc = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="cc-only-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="101",
+            internet_msg_id="<cc101@hellmann.example.com>",
+            in_reply_to="",
+            conversation_topic="CC Booking 101",
+            subject="NEW BK 101 : ETD 11.Jan.2027",
+            sender_name="Forwarder",
+            sender_email="ops@hellmann.example.com",
+            to_recipients=[{"name": "Sales1", "email": "sales1@firm.vn"}],
+            cc_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-24T03:00:00Z",
+            preview_text="Dear Sales1, please confirm SI cut off 10 JAN.",
+        ),
+        c_fwd,
+        "inbound",
+        False,
+        normalize_thread_key("NEW BK 101 : ETD 11.Jan.2027", c_fwd),
+    )
+    # Simulate legacy corrupted task on CC-only email with impossible past due_at 2026-01-10 (< received_at 2026-12-24)
+    t_corrupt_jan = db.create_task(
+        title="Lịch hẹn / Họp: NEW BK 101 (POWER)",
+        task_type="appointment",
+        priority="urgent",
+        due_at="2026-01-10T14:39:00Z",
+        remind_at="2026-01-10T14:09:00Z",
+        email_id=e_cc,
+        customer_id=c_fwd,
+        source="offline_rule",
+    )
+
+    # (b) Archived old email from January 2026 (11 months old)
+    e_old_jan = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="arch-jan-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="Archive",
+            entry_id="102",
+            internet_msg_id="<jan102@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="Old Jan Order",
+            subject="Old January 2026 PO request",
+            sender_name="Ken",
+            sender_email="ken@pioneer.example.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-01-15T02:00:00Z",
+            preview_text="Please confirm quotation for January order?",
+        ),
+        c_tpv,
+        "inbound",
+        True,
+        normalize_thread_key("Old January 2026 PO request", c_tpv),
+    )
+
+    # (c) Duplicate legacy followup rows on the same outbound email
+    e_out = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="out-q-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="Sent",
+            entry_id="103",
+            internet_msg_id="<out103@firm.vn>",
+            in_reply_to="",
+            conversation_topic="PIONEER TPV: PHỤ LỤC X",
+            subject="PIONEER TPV: PHỤ LỤC X",
+            sender_name="Sales3",
+            sender_email="sales3@firm.vn",
+            to_recipients=[{"name": "Ken", "email": "ken@pioneer.example.com"}],
+            received_at_iso="2026-12-22T02:00:00Z",
+            preview_text="Nhờ anh xác nhận lại phụ lục giúp em nhé?",
+        ),
+        c_tpv,
+        "outbound",
+        False,
+        normalize_thread_key("PIONEER TPV: PHỤ LỤC X", c_tpv),
+    )
+    db.save_email_analysis(e_out, "analyzed", "Hỏi phụ lục", "shipping_docs", "normal", [], "", expects_their_reply=True)
+    dup1 = db.create_task("Follow-up hỏi lại khách: PIONEER TPV: PHỤ LỤC X", "followup", "normal", "2026-12-24T02:00:00Z", email_id=e_out, customer_id=c_tpv, source="sla_tracker")
+    dup2 = db.create_task("Follow-up hỏi lại khách: PIONEER TPV: PHỤ LỤC X", "followup", "normal", "2026-12-24T02:00:00Z", email_id=e_out, customer_id=c_tpv, source="sla_tracker")
+    assert dup1 != dup2
+
+    svc = SyncService(data_dir=tmp_path, db=db)
+    now_ref = datetime(2026, 12, 26, 10, 50, tzinfo=TZ_VN)
+    svc._analyze_email_row(e_cc, settings, {}, now_ref)
+    svc._analyze_email_row(e_old_jan, settings, {}, now_ref)
+    recompute_thread_states_and_sla_tasks(db, settings, now_dt=now_ref)
+
+    open_tasks = db.list_tasks(status_filter="open")
+    # Corrupted 2026-01 appointment on CC email must be closed, CC email creates 0 tasks, Jan 2026 archive email creates 0 tasks!
+    assert db.get_task(t_corrupt_jan)["status"] == "completed"
+    assert all(t["email_id"] != e_cc for t in open_tasks)
+    assert all(t["email_id"] != e_old_jan for t in open_tasks)
+    assert db.get_email(e_old_jan)["reply_state"] != "unreplied"
+    # Duplicate followup rows on e_out collapsed to exactly 1 open followup task!
+    e_out_open = [t for t in open_tasks if t["email_id"] == e_out]
+    assert len(e_out_open) == 1
+    db.close()
+
+
+
 
 
 

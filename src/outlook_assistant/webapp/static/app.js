@@ -554,9 +554,12 @@
       const inner = mkEl('div', 'mail-row-body');
 
       const top = mkEl('div', 'mail-row-top');
+      const timeParts = [];
+      if (t.email_received_at) timeParts.push(`Nhận: ${fmtDate(t.email_received_at)}`);
+      if (t.due_at) timeParts.push(`Hạn: ${fmtDate(t.due_at)}`);
       top.append(
         mkEl('div', 'mail-sender', t.customer_name || 'Công việc chung'),
-        mkEl('div', 'mail-time', t.due_at ? `Hạn: ${fmtDate(t.due_at)}` : '')
+        mkEl('div', 'mail-time', timeParts.join(' • '))
       );
 
       const title = mkEl('div', 'mail-subject', t.title);

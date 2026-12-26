@@ -1941,7 +1941,8 @@ class Database:
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT t.*, c.display_name AS customer_name, e.subject AS email_subject, e.entry_id AS email_entry_id
+            SELECT t.*, c.display_name AS customer_name, e.subject AS email_subject,
+                   e.entry_id AS email_entry_id, e.received_at AS email_received_at
             FROM tasks t
             LEFT JOIN customers c ON c.id = t.customer_id
             LEFT JOIN emails e ON e.id = t.email_id

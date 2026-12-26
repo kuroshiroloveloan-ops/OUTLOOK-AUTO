@@ -59,8 +59,19 @@ _ACTION_REQUEST_RE = re.compile(
     r"\b(?:vui lòng|nhờ anh|nhờ chị|nhờ bạn|nhờ bên mình|gửi giúp|báo giá|xác nhận|kiểm tra|phản hồi|cho mình xin|please|kindly|could you|can you|confirm|send|provide|quotation|quote|check|advise|let us know|update us)\b",
     re.IGNORECASE,
 )
+_OUTBOUND_EXPECTS_REPLY_RE = re.compile(
+    r"(?:\?|"
+    r"\b(?:phản\s+hồi(?:\s+lại|\s+giúp|\s+sớm)?|xác\s+nhận\s+lại|báo\s+lại(?:\s+giúp)?|"
+    r"cho\s+(?:em|mình|tôi|bên\s+em|bên\s+mình)\s+(?:xin|biết)|"
+    r"please\s+(?:confirm|advise|revert|reply|let\s+us\s+know)|"
+    r"kindly\s+(?:confirm|advise|revert|reply)|"
+    r"let\s+us\s+know|awaiting\s+your|look\s+forward\s+to\s+your\s+(?:reply|confirmation|feedback))\b)",
+    re.IGNORECASE,
+)
 _MEETING_RE = re.compile(
-    r"\b(?:cuộc họp|lịch họp|họp|gặp mặt|lịch hẹn|meeting|call|zoom|google meet|ms teams|appointment|conference)\b",
+    r"\b(?:cuộc\s+họp|lịch\s+họp|họp\s+(?:online|trực\s+tuyến|team|nhóm|gấp)?|gặp\s+mặt|lịch\s+hẹn|"
+    r"meeting|video\s+call|conference\s+call|schedule\s+a\s+call|teams\s+call|"
+    r"zoom|google\s+meet|ms\s+teams|appointment|conference)\b",
     re.IGNORECASE,
 )
 _SHIPPING_DOCS_RE = re.compile(
@@ -98,7 +109,7 @@ _MONTH_MAP = {
     "dec": 12,
 }
 _DATE_EN_MONTH_RE = re.compile(
-    r"\b(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})|(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)(?:,?\s*(20\d{2}))?\b",
+    r"\b(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s.\-]+(\d{1,2})|(\d{1,2})[\s.\-]+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)(?:(?:,?\s*|[.\-/'’]+)(20\d{2}|\d{2}))?\b",
     re.IGNORECASE,
 )
 _GREETING_ONLY_EXACT = {
@@ -351,6 +362,40 @@ def detect_best_gemini_model(
             http.close()
 
 
+def outbound_truly_expects_reply(subject: str, body_text: str) -> bool:
+    fresh = _QUOTED_THREAD_SPLIT_RE.split(body_text or "", maxsplit=1)[0].strip()
+    combined = f"{subject or ''}\n{fresh[:2000]}".strip()
+    return bool(_OUTBOUND_EXPECTS_REPLY_RE.search(combined))
+
+
+def _resolve_candidate_date(day_i: int, mon_i: int, yr_raw: str | None, base_dt: datetime):
+    base_d = base_dt.date()
+    if yr_raw:
+        yr_i = int(yr_raw)
+        if yr_i < 100:
+            yr_i += 2000
+        try:
+            cand = datetime(yr_i, mon_i, day_i).date()
+        except ValueError:
+            return None
+        return cand if cand >= base_d else None
+
+    try:
+        cand = datetime(base_dt.year, mon_i, day_i).date()
+    except ValueError:
+        return None
+    if cand >= base_d:
+        return cand
+    # Year-end rollover (e.g. December email mentioning "10 JAN" or "15/01" without year -> January next year!)
+    try:
+        cand_next = datetime(base_dt.year + 1, mon_i, day_i).date()
+    except ValueError:
+        return None
+    if 0 <= (cand_next - base_d).days <= 210:
+        return cand_next
+    return None
+
+
 def _extract_deadline_from_text(full_text: str, base_dt: datetime) -> datetime | None:
     lower = full_text.lower()
     tz = base_dt.tzinfo or timezone.utc
@@ -364,41 +409,29 @@ def _extract_deadline_from_text(full_text: str, base_dt: datetime) -> datetime |
         target_date = base_dt.date()
 
     if target_date is None:
-        m_ymd = _DATE_YMD_RE.search(full_text)
-        if m_ymd:
-            try:
-                cand = datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))).date()
-                if cand >= base_dt.date():
-                    target_date = cand
-            except ValueError:
-                pass
+        for m_ymd in _DATE_YMD_RE.finditer(full_text):
+            cand = _resolve_candidate_date(int(m_ymd.group(3)), int(m_ymd.group(2)), m_ymd.group(1), base_dt)
+            if cand is not None:
+                target_date = cand
+                break
 
     if target_date is None:
-        m_dmy = _DATE_DMY_RE.search(full_text)
-        if m_dmy:
-            day_i, mon_i = int(m_dmy.group(1)), int(m_dmy.group(2))
-            yr_i = int(m_dmy.group(3)) if m_dmy.group(3) else base_dt.year
-            try:
-                cand = datetime(yr_i, mon_i, day_i).date()
-                if cand >= base_dt.date():
-                    target_date = cand
-            except ValueError:
-                pass
+        for m_dmy in _DATE_DMY_RE.finditer(full_text):
+            cand = _resolve_candidate_date(int(m_dmy.group(1)), int(m_dmy.group(2)), m_dmy.group(3), base_dt)
+            if cand is not None:
+                target_date = cand
+                break
 
     if target_date is None:
-        m_en = _DATE_EN_MONTH_RE.search(full_text)
-        if m_en:
+        for m_en in _DATE_EN_MONTH_RE.finditer(full_text):
             mon_str = (m_en.group(1) or m_en.group(4) or "").lower()[:3]
             day_str = m_en.group(2) or m_en.group(3) or "1"
-            yr_i = int(m_en.group(5)) if m_en.group(5) else base_dt.year
             mon_i = _MONTH_MAP.get(mon_str, 0)
             if mon_i:
-                try:
-                    cand = datetime(yr_i, mon_i, int(day_str)).date()
-                    if cand >= base_dt.date():
-                        target_date = cand
-                except ValueError:
-                    pass
+                cand = _resolve_candidate_date(int(day_str), mon_i, m_en.group(5), base_dt)
+                if cand is not None:
+                    target_date = cand
+                    break
 
     # Parse hour:minute
     target_hm: tuple[int, int] | None = None
@@ -500,7 +533,7 @@ def analyze_email_offline(
 
     has_action_or_question = bool(_ACTION_REQUEST_RE.search(combined) or "?" in combined)
     needs_user_reply = bool(direction == "inbound" and has_action_or_question)
-    expects_their_reply = bool(direction == "outbound" and has_action_or_question)
+    expects_their_reply = bool(direction == "outbound" and outbound_truly_expects_reply(subj, fresh_body))
 
     due_dt = _extract_deadline_from_text(f"{subj}\n{fresh_body[:2000]}", received_at)
     tasks: list[ExtractedTaskSpec] = []
