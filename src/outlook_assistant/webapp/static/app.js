@@ -1376,8 +1376,12 @@
 
     if (!envRes.onboarding_completed) {
       document.getElementById('envDetectSummary').textContent = state.environment.summary || '';
-      setOnboardingConnector(state.environment.recommended_connector || 'classic_com');
+      const rec = state.environment.recommended_connector || 'classic_com';
+      setOnboardingConnector(rec);
       document.getElementById('onboardingDialog').showModal();
+      if (rec === 'classic_com') {
+        setTimeout(() => document.getElementById('btnProbeAndLoadFolders').click(), 250);
+      }
     }
   }
 

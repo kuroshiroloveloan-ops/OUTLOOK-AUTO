@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from outlook_assistant.attachment_reader import is_inline_signature_noise
@@ -517,45 +521,98 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
         pythoncom.CoUninitialize()
 
 
-def _default_subprocess_rpc(cmd: str, payload: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
-    import tempfile
-    import uuid
+_BUSY_COM_CODES = ("-2147418111", "-2147417846", "0x80010001", "0x8001010a", "call was rejected by callee")
 
-    tmp_root = Path(tempfile.gettempdir())
-    token = uuid.uuid4().hex
-    req_file = tmp_root / f"owa_com_req_{token}.json"
-    resp_file = tmp_root / f"owa_com_resp_{token}.json"
 
-    try:
-        req_file.write_text(json.dumps({"cmd": cmd, "payload": payload}, ensure_ascii=False), encoding="utf-8")
-        if getattr(sys, "frozen", False):
-            worker_argv = [sys.executable, "--com-worker", "--req-file", str(req_file), "--resp-file", str(resp_file)]
-        else:
-            worker_argv = [
-                sys.executable,
-                "-m",
-                "outlook_assistant.connectors.classic_com",
-                "--com-worker",
-                "--req-file",
-                str(req_file),
-                "--resp-file",
-                str(resp_file),
-            ]
-
-        proc = subprocess.run(
-            worker_argv,
-            timeout=timeout,
-            creationflags=_CREATE_NO_WINDOW,
+def _format_friendly_com_error(exc: Exception) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if "-2146959355" in low or "0x80080005" in low or "server execution failed" in low:
+        return (
+            "Outlook và Trợ Lý đang chạy khác quyền Windows (một bên chạy Run as Administrator, bên kia chạy thường). "
+            "Hãy mở cả hai ở cùng mức quyền thông thường."
         )
-        if not resp_file.is_file():
-            raise RuntimeError(f"COM worker exited with code {proc.returncode} without producing response.")
-        data = json.loads(resp_file.read_text(encoding="utf-8-sig"))
-        if not data.get("ok"):
-            raise RuntimeError(str(data.get("error") or "COM command failed"))
-        return data
-    finally:
-        req_file.unlink(missing_ok=True)
-        resp_file.unlink(missing_ok=True)
+    if any(code in low for code in _BUSY_COM_CODES):
+        return "Outlook Classic đang bận đồng bộ hoặc đang mở hộp thoại. Vui lòng đóng hộp thoại trên Outlook rồi bấm Thử lại."
+    return msg
+
+
+class PersistentStaComRunner:
+    """In-process dedicated STA COM worker thread with busy-retry and non-blocking timeout recovery."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[tuple[str, dict[str, Any], Future] | None] | None = None
+        self._thread: threading.Thread | None = None
+
+    def _ensure_worker(self) -> queue.Queue[tuple[str, dict[str, Any], Future] | None]:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive() and self._queue is not None:
+                return self._queue
+            q: queue.Queue[tuple[str, dict[str, Any], Future] | None] = queue.Queue()
+            t = threading.Thread(target=self._worker_loop, args=(q,), name="owa-sta-com-worker", daemon=True)
+            self._queue = q
+            self._thread = t
+            t.start()
+            return q
+
+    def _detach_stuck_worker(self, stuck_q: queue.Queue) -> None:
+        with self._lock:
+            if self._queue is stuck_q:
+                self._queue = None
+                self._thread = None
+
+    def _worker_loop(self, q: queue.Queue[tuple[str, dict[str, Any], Future] | None]) -> None:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            cmd, payload, fut = item
+            if fut.cancelled():
+                continue
+            delays = (0.35, 0.7, 1.2)
+            last_exc: Exception | None = None
+            for attempt in range(len(delays) + 1):
+                try:
+                    res = execute_com_operation_in_process(cmd, payload)
+                    if not res.get("ok"):
+                        raise RuntimeError(str(res.get("error") or "COM command failed"))
+                    fut.set_result(res)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    err_low = str(exc).lower()
+                    if attempt < len(delays) and any(code in err_low for code in _BUSY_COM_CODES):
+                        time.sleep(delays[attempt])
+                        continue
+                    break
+            if last_exc is not None and not fut.done():
+                fut.set_exception(RuntimeError(_format_friendly_com_error(last_exc)))
+
+    def __call__(self, cmd: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        q = self._ensure_worker()
+        fut: Future = Future()
+        q.put((cmd, payload, fut))
+        try:
+            return fut.result(timeout=timeout)
+        except FuturesTimeoutError as exc:
+            self._detach_stuck_worker(q)
+            raise TimeoutError(
+                f"Outlook Classic đang bận đồng bộ IMAP/PST hoặc đang mở hộp thoại chờ xác nhận (quá {timeout:g}s). "
+                "Vui lòng kiểm tra cửa sổ Outlook rồi bấm Thử lại."
+            ) from exc
+
+    def shutdown(self) -> None:
+        with self._lock:
+            q = self._queue
+            self._queue = None
+            self._thread = None
+        if q is not None:
+            q.put(None)
+
+
+_GLOBAL_STA_COM_RUNNER = PersistentStaComRunner()
 
 
 class ClassicOutlookComConnector(MailConnector):
@@ -565,7 +622,7 @@ class ClassicOutlookComConnector(MailConnector):
         self,
         rpc_runner: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
-        self._rpc = rpc_runner or _default_subprocess_rpc
+        self._rpc = rpc_runner or _GLOBAL_STA_COM_RUNNER
         self.oom_guarded: bool = False
         self._consecutive_oom_strikes: int = 0
 
@@ -575,7 +632,7 @@ class ClassicOutlookComConnector(MailConnector):
 
     def test_connection(self) -> ConnectionStatus:
         try:
-            res = self._rpc("test_connection", {}, 10.0)
+            res = self._rpc("test_connection", {}, 40.0)
             stores = res.get("stores") or []
             ver = res.get("version") or "Classic"
             return ConnectionStatus(
@@ -590,11 +647,11 @@ class ClassicOutlookComConnector(MailConnector):
             return ConnectionStatus(
                 ok=False,
                 connector_type=self.connector_type,
-                message=f"Không thể kết nối Outlook Classic COM: {exc}",
+                message=f"Không thể kết nối Outlook Classic: {exc}",
             )
 
     def list_mail_folders(self) -> list[MailFolderInfo]:
-        res = self._rpc("list_folders", {}, 15.0)
+        res = self._rpc("list_folders", {}, 45.0)
         return [
             MailFolderInfo(
                 store_id=f["store_id"],
@@ -621,7 +678,7 @@ class ClassicOutlookComConnector(MailConnector):
         res = self._rpc(
             "fetch_headers",
             {"store_id": store_id, "folder_id": folder_id, "since_iso": since_iso, "limit": limit},
-            20.0,
+            30.0,
         )
         return [RawMailHeader(**h) for h in (res.get("headers") or [])]
 
@@ -657,7 +714,7 @@ class ClassicOutlookComConnector(MailConnector):
                 attachments=[],
             )
 
-        timeout_s = 5.0 if is_background else 10.0
+        timeout_s = 10.0 if is_background else 20.0
         try:
             res = self._rpc(
                 "fetch_detail",

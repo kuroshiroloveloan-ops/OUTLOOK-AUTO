@@ -287,16 +287,39 @@ def create_app(
             secret=secret,
         )
 
-        selected_folders = payload.get("selected_folders") or []
+        selected_folders = list(payload.get("selected_folders") or [])
+        my_emails_in = [str(e).strip().lower() for e in (payload.get("my_emails") or []) if str(e).strip()]
+        internal_doms_in = [
+            str(d).strip().lower().lstrip("@") for d in (payload.get("internal_domains") or []) if str(d).strip()
+        ]
+
+        if ctype in {"classic_com", "imap_direct", "graph_oauth"} and not selected_folders:
+            temp_conn = _build_temp_connector(payload)
+            if temp_conn is not None:
+                if not my_emails_in and hasattr(temp_conn, "test_connection"):
+                    try:
+                        st = temp_conn.test_connection()
+                        if st.ok:
+                            my_emails_in = list(st.detected_emails or [])
+                            if not internal_doms_in:
+                                internal_doms_in = list(st.detected_domains or [])
+                    except Exception:
+                        pass
+                try:
+                    discovered = temp_conn.list_mail_folders()
+                    selected_folders = [
+                        asdict(f) for f in discovered if f.folder_role in {"inbox", "sent"}
+                    ]
+                except Exception:
+                    selected_folders = []
+
         if selected_folders:
             db.replace_monitored_folders(acc_id, ctype, selected_folders)
 
-        settings.my_emails = [str(e).strip().lower() for e in (payload.get("my_emails") or []) if str(e).strip()]
+        settings.my_emails = my_emails_in
         if email_addr and email_addr not in settings.my_emails:
             settings.my_emails.append(email_addr)
-        settings.internal_domains = [
-            str(d).strip().lower().lstrip("@") for d in (payload.get("internal_domains") or []) if str(d).strip()
-        ]
+        settings.internal_domains = internal_doms_in
 
         if "ai_provider" in payload:
             settings.ai_provider = str(payload["ai_provider"])

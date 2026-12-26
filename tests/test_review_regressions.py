@@ -331,3 +331,71 @@ def test_local_backup_directory_recursive_sync_keeps_files_in_place(tmp_path: Pa
     assert lnk.name == "Trợ Lý Outlook AI.lnk"
 
 
+def test_persistent_sta_com_runner_retries_busy_and_times_out_cleanly_without_subprocess(monkeypatch) -> None:
+    import time
+    import outlook_assistant.connectors.classic_com as cmod
+
+    attempts = {"n": 0}
+
+    def fake_in_proc(cmd: str, payload: dict) -> dict:
+        if cmd == "flaky_busy":
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise RuntimeError("(-2147418111, 'Call was rejected by callee.')")
+            return {"ok": True, "recovered": True}
+        if cmd == "hang_forever":
+            time.sleep(2.0)
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(cmod, "execute_com_operation_in_process", fake_in_proc)
+    runner = cmod.PersistentStaComRunner()
+    try:
+        res = runner("flaky_busy", {}, 5.0)
+        assert res["ok"] is True and res["recovered"] is True
+        assert attempts["n"] == 3
+
+        t0 = time.perf_counter()
+        try:
+            runner("hang_forever", {}, 0.25)
+            assert False, "Expected TimeoutError"
+        except TimeoutError as exc:
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 1.0
+            assert "Outlook" in str(exc)
+    finally:
+        runner.shutdown()
+
+
+def test_onboarding_auto_selects_inbox_and_sent_when_user_skips_step2(tmp_path: Path, monkeypatch) -> None:
+    from outlook_assistant.models import MailFolderInfo
+    import outlook_assistant.webapp.app as app_mod
+
+    class StubClassic:
+        def list_mail_folders(self):
+            return [
+                MailFolderInfo("s1", "Work", "f_in", "Work / Inbox", "inbox", 120),
+                MailFolderInfo("s1", "Work", "f_sent", "Work / Sent", "sent", 35),
+                MailFolderInfo("s2", "Archives", "f_arch", "Archives", "archive", 800),
+            ]
+
+    monkeypatch.setattr(app_mod, "ClassicOutlookComConnector", StubClassic)
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    r = client.post(
+        "/api/onboarding/complete",
+        json={
+            "connector_type": "classic_com",
+            "my_emails": ["sales@firm.vn"],
+            "internal_domains": ["firm.vn"],
+            "ai_provider": "offline",
+            "selected_folders": [],
+        },
+    )
+    assert r.status_code == 200
+    monitored = app.state.db.list_monitored_folders(only_enabled=True)
+    assert {m["folder_id"] for m in monitored} == {"f_in", "f_sent"}
+
+
+
