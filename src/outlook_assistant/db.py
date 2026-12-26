@@ -125,6 +125,7 @@ class Database:
                 display_name TEXT NOT NULL,
                 primary_domain TEXT NOT NULL DEFAULT '',
                 is_vip INTEGER NOT NULL DEFAULT 0,
+                ignore_sla INTEGER NOT NULL DEFAULT 0,
                 sla_reply_hours REAL NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT '',
                 color_tag TEXT NOT NULL DEFAULT '#0D9488',
@@ -244,6 +245,12 @@ class Database:
             );
             """
         )
+        cust_cols = {
+            str(r["name"]).lower()
+            for r in self._conn.execute("PRAGMA table_info(customers)").fetchall()
+        }
+        if "ignore_sla" not in cust_cols:
+            self._conn.execute("ALTER TABLE customers ADD COLUMN ignore_sla INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -254,6 +261,34 @@ class Database:
                 "INSERT INTO reply_templates(title, language, body_template, created_at) VALUES (?, ?, ?, ?)",
                 [(title, lang, body, now) for title, lang, body in _DEFAULT_TEMPLATES],
             )
+            self._conn.commit()
+        self._repair_legacy_greeting_summaries()
+
+    def _repair_legacy_greeting_summaries(self) -> None:
+        from outlook_assistant.analyzer import _is_greeting_only_line
+
+        rows = self._conn.execute(
+            "SELECT id, subject, body_text, preview_text, ai_summary FROM emails WHERE ai_summary != '' AND length(ai_summary) <= 36"
+        ).fetchall()
+        updated = False
+        for r in rows:
+            cur_sum = str(r["ai_summary"] or "").strip()
+            if not _is_greeting_only_line(cur_sum):
+                continue
+            body_txt = str(r["body_text"] or r["preview_text"] or "")
+            sub_lines = [ln.strip() for ln in body_txt.splitlines() if ln.strip() and not _is_greeting_only_line(ln)]
+            clean_subj = re.sub(
+                r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*)+",
+                "",
+                str(r["subject"] or ""),
+                flags=re.IGNORECASE,
+            ).strip()
+            new_sum = sub_lines[0][:160] if sub_lines else (clean_subj[:160] or cur_sum)
+            if new_sum and new_sum != cur_sum:
+                self._conn.execute("UPDATE emails SET ai_summary = ? WHERE id = ?", (new_sum, int(r["id"])))
+                self._refresh_email_fts(int(r["id"]))
+                updated = True
+        if updated:
             self._conn.commit()
 
     def reset_profile(self) -> None:
@@ -488,6 +523,7 @@ class Database:
         customer_id: int,
         display_name: str | None = None,
         is_vip: bool | None = None,
+        ignore_sla: bool | None = None,
         sla_reply_hours: float | None = None,
         notes: str | None = None,
         color_tag: str | None = None,
@@ -496,22 +532,128 @@ class Database:
             cur_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
             if not cur_row:
                 return
+            next_ignore = int(ignore_sla) if ignore_sla is not None else int(cur_row["ignore_sla"])
             self._conn.execute(
                 """
                 UPDATE customers
-                SET display_name = ?, is_vip = ?, sla_reply_hours = ?, notes = ?, color_tag = ?
+                SET display_name = ?, is_vip = ?, ignore_sla = ?, sla_reply_hours = ?, notes = ?, color_tag = ?
                 WHERE id = ?
                 """,
                 (
                     display_name.strip() if display_name is not None else cur_row["display_name"],
                     int(is_vip) if is_vip is not None else cur_row["is_vip"],
+                    next_ignore,
                     float(sla_reply_hours) if sla_reply_hours is not None else cur_row["sla_reply_hours"],
                     notes if notes is not None else cur_row["notes"],
                     color_tag if color_tag is not None else cur_row["color_tag"],
                     customer_id,
                 ),
             )
+            if next_ignore:
+                now_ts = _now_iso()
+                self._conn.execute(
+                    "UPDATE emails SET reply_state = 'none' WHERE customer_id = ? AND reply_state = 'unreplied'",
+                    (customer_id,),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'completed', completed_at = ?
+                    WHERE (customer_id = ? OR email_id IN (SELECT id FROM emails WHERE customer_id = ?))
+                      AND task_type = 'reply_sla'
+                      AND status IN ('pending', 'snoozed')
+                    """,
+                    (now_ts, customer_id, customer_id),
+                )
             self._conn.commit()
+
+    def mark_customer_emails_replied(self, customer_id: int) -> int:
+        now_ts = _now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE emails SET reply_state = 'replied' WHERE customer_id = ? AND reply_state = 'unreplied'",
+                (customer_id,),
+            )
+            self._conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed', completed_at = ?
+                WHERE (customer_id = ? OR email_id IN (SELECT id FROM emails WHERE customer_id = ?))
+                  AND task_type = 'reply_sla'
+                  AND status IN ('pending', 'snoozed')
+                """,
+                (now_ts, customer_id, customer_id),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def move_customer_to_internal(self, customer_id: int) -> list[str]:
+        _free_doms = {
+            "gmail.com",
+            "googlemail.com",
+            "yahoo.com",
+            "yahoo.com.vn",
+            "outlook.com",
+            "hotmail.com",
+            "live.com",
+            "icloud.com",
+            "qq.com",
+            "163.com",
+            "126.com",
+        }
+        now_ts = _now_iso()
+        domains: list[str] = []
+        with self._lock:
+            cur_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            if not cur_row:
+                return []
+            pdom = str(cur_row["primary_domain"] or "").strip().lower().lstrip("@")
+            if pdom and pdom not in _free_doms:
+                domains.append(pdom)
+            rule_doms = self._conn.execute(
+                "SELECT match_value FROM customer_rules WHERE customer_id = ? AND match_type = 'domain'",
+                (customer_id,),
+            ).fetchall()
+            for r in rule_doms:
+                d = str(r["match_value"] or "").strip().lower().lstrip("@")
+                if d and d not in _free_doms and d not in domains:
+                    domains.append(d)
+            if not domains:
+                sender_rows = self._conn.execute(
+                    "SELECT DISTINCT sender_email FROM emails WHERE customer_id = ? AND direction = 'inbound'",
+                    (customer_id,),
+                ).fetchall()
+                for sr in sender_rows:
+                    em = str(sr["sender_email"] or "").strip().lower()
+                    if "@" in em:
+                        d = em.split("@", 1)[1]
+                        if d and d not in _free_doms and d not in domains:
+                            domains.append(d)
+
+            self._conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed', completed_at = ?
+                WHERE (customer_id = ? OR email_id IN (SELECT id FROM emails WHERE customer_id = ?))
+                  AND source = 'sla_tracker'
+                  AND status IN ('pending', 'snoozed')
+                """,
+                (now_ts, customer_id, customer_id),
+            )
+            self._conn.execute("UPDATE tasks SET customer_id = NULL WHERE customer_id = ?", (customer_id,))
+            self._conn.execute(
+                "UPDATE emails SET direction = 'internal', customer_id = NULL, reply_state = 'none' WHERE customer_id = ?",
+                (customer_id,),
+            )
+            for dom in domains:
+                self._conn.execute(
+                    "UPDATE emails SET direction = 'internal', customer_id = NULL, reply_state = 'none' WHERE lower(sender_email) LIKE ?",
+                    (f"%@{dom}",),
+                )
+            self._conn.execute("DELETE FROM customer_rules WHERE customer_id = ?", (customer_id,))
+            self._conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+            self._conn.commit()
+        return domains
 
     def add_customer_rule(self, customer_id: int, match_type: str, match_value: str) -> int:
         val_norm = match_value.strip().lower().lstrip("@") if match_type == "domain" else match_value.strip().lower()
@@ -1201,6 +1343,9 @@ class Database:
         params: list[Any] = []
         if status_filter == "open":
             clauses.append("t.status IN ('pending', 'snoozed')")
+        elif status_filter == "overdue":
+            clauses.append("t.status IN ('pending', 'snoozed') AND t.due_at != '' AND t.due_at < ?")
+            params.append(_now_iso())
         elif status_filter == "completed":
             clauses.append("t.status = 'completed'")
         if customer_id is not None:

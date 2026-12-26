@@ -12,8 +12,8 @@
     <!-- Top Command Bar -->
     <header class="topbar">
       <div class="brand">
-        <img src="/static/logo.png" alt="" class="brand-logo-img" width="34" height="34">
-        <div>
+        <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32">
+        <div class="brand-text">
           <div class="brand-title">Trợ Lý Outlook AI</div>
           <div class="status-pill" id="connectionStatusPill">
             <span class="status-dot"></span>
@@ -24,7 +24,7 @@
 
       <div class="search-box">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="search" id="globalSearchInput" placeholder="Tìm nhanh mail, khách hàng, mã PO, tên file hoặc chữ trong PDF/Excel... (Ctrl+K)" aria-label="Tìm kiếm toàn văn">
+        <input type="search" id="globalSearchInput" placeholder="Tìm mail, khách hàng, mã PO, chữ trong PDF/Excel... (Ctrl+K)" aria-label="Tìm kiếm toàn văn">
       </div>
 
       <div class="topbar-actions">
@@ -35,18 +35,18 @@
 
         <button type="button" class="btn" id="btnLocalArchive" title="Đồng bộ mail cũ đã xóa trên Outlook nhưng lưu trên ổ cứng (.PST, thư mục .MSG / .EML)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>Kho Mail Trên Máy</span>
+          <span>Kho Mail Máy</span>
         </button>
         <input type="file" id="fileImportInput" accept=".eml,.msg" multiple class="hidden">
 
         <button type="button" class="btn" id="btnNewTask" title="Tạo nhắc hẹn / công việc mới">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          <span>Tạo nhắc hẹn</span>
+          <span>Nhắc hẹn</span>
         </button>
 
         <button type="button" class="btn" id="btnDailyBriefing" title="Xem tổng hợp công việc hôm nay">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-          <span>Tổng hợp ngày</span>
+          <span>Tổng hợp</span>
         </button>
 
         <button type="button" class="btn btn-icon" id="btnThemeToggle" aria-label="Đổi giao diện Sáng / Tối" title="Đổi giao diện Sáng / Tối">
@@ -151,17 +151,34 @@
         <div class="pane-header">
           <div class="pane-title-row">
             <h2 class="pane-title" id="centerPaneTitle">Tất cả Email</h2>
-            <label class="clickable" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--color-muted);">
+            <label id="selectAllWrap" class="clickable select-all-label">
               <input type="checkbox" id="chkSelectAll">
               <span>Chọn hết</span>
             </label>
+          </div>
+
+          <!-- Quick Customer Noise / CRM Action Bar (visible when a customer is selected) -->
+          <div class="customer-context-bar hidden" id="customerContextBar">
+            <div class="customer-context-meta" id="customerContextMeta"></div>
+            <div class="customer-context-actions">
+              <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu khách hàng quan trọng (VIP)">VIP</button>
+              <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc khách này">Đã xử lý xong</button>
+              <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động (VD: Hóa đơn điện tử)">Tắt nhắc SLA</button>
+              <button type="button" class="btn btn-xs" id="btnMoveCustInternal" title="Chuyển tên miền này vào danh sách Nội bộ công ty (không tính là khách ngoài)">Chuyển Nội bộ</button>
+            </div>
           </div>
 
           <div class="filter-bar" id="emailFilterBar">
             <input type="date" id="filterDateFrom" title="Từ ngày" aria-label="Từ ngày">
             <span style="color:var(--color-muted);font-size:12px;">→</span>
             <input type="date" id="filterDateTo" title="Đến ngày" aria-label="Đến ngày">
-            <button type="button" class="btn btn-sm" id="btnClearDates">Xóa lọc ngày</button>
+            <button type="button" class="btn btn-xs" id="btnClearDates">Xóa lọc</button>
+          </div>
+
+          <div class="filter-bar hidden" id="taskFilterBar" role="tablist" aria-label="Bộ lọc trạng thái công việc">
+            <button type="button" class="seg-pill active" data-task-status="open">Đang mở</button>
+            <button type="button" class="seg-pill" data-task-status="overdue">Quá hạn</button>
+            <button type="button" class="seg-pill" data-task-status="completed">Đã xong</button>
           </div>
 
           <div class="filter-bar hidden" id="attachmentFilterBar">
@@ -175,9 +192,9 @@
             </select>
             <label class="clickable" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">
               <input type="checkbox" id="chkHideNoise" checked>
-              <span>Ẩn logo chữ ký nhỏ</span>
+              <span>Ẩn ảnh chữ ký</span>
             </label>
-            <button type="button" class="btn btn-sm btn-primary" id="btnDownloadSelectedGalleryAtts">Tải file đã chọn</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btnDownloadSelectedGalleryAtts">Tải file chọn</button>
           </div>
         </div>
 
@@ -194,92 +211,133 @@
         <div class="list-scroll" id="centerListContainer"></div>
       </section>
 
-      <!-- Column 3: Inspector, Tasks, Attachments & Smart Reply -->
+      <!-- Column 3: Fixed-Viewport Tabbed Email Inspector -->
       <section class="detail-pane" id="detailPane" aria-label="Chi tiết email và tiện ích">
         <div class="empty-state" id="detailEmptyState">
-          <img src="/static/logo.png" alt="" width="56" height="56" style="border-radius:12px;">
-          <div style="font-weight:700;font-size:15px;color:var(--color-fg);">Chọn một email để xem phân tích công việc & tiện ích</div>
-          <div style="max-width:360px;font-size:13px;">Tích chọn một hoặc nhiều email ở cột giữa để bấm tải hàng loạt file đính kèm, xuất lưu email (.EML / .MSG / .HTML / Excel) hoặc quét AI sâu.</div>
+          <img src="/static/logo.png" alt="" width="54" height="54" style="border-radius:12px;">
+          <div style="font-weight:700;font-size:15px;color:var(--color-fg);">Chọn một email để đọc nội dung & xử lý công việc</div>
+          <div style="max-width:380px;font-size:13px;line-height:1.55;">Tích chọn một hoặc nhiều email ở cột giữa để tải hàng loạt file đính kèm, xuất lưu email (.EML / .MSG / .HTML / Excel) hoặc quét AI sâu.</div>
         </div>
 
-        <div id="detailContentWrap" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
-          <!-- Header Card -->
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+        <div id="detailContentWrap" class="detail-shell hidden">
+          <!-- Sticky Compact Header Card -->
+          <div class="card detail-header-card">
+            <div class="detail-header-top">
               <div class="chip-row" id="detailBadges"></div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm" id="btnOpenOriginalOutlook">Mở trên Outlook</button>
-                <button type="button" class="btn btn-sm" id="btnExportSingleMail">Tải Mail này</button>
-                <button type="button" class="btn btn-sm" id="btnReanalyzeSingle">Phân tích lại</button>
+              <div class="detail-header-actions">
+                <button type="button" class="btn btn-xs btn-primary" id="btnJumpToWorkTab" title="Mở khung soạn nháp trả lời & nhắc việc">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+                  <span>Trả lời / Nhắc việc</span>
+                </button>
+                <button type="button" class="btn btn-xs" id="btnOpenOriginalOutlook" title="Mở cửa sổ email gốc trên Outlook">Mở Outlook</button>
+                <button type="button" class="btn btn-xs" id="btnExportSingleMail" title="Xuất lưu email này ra file">Tải Mail</button>
+                <button type="button" class="btn btn-xs" id="btnReanalyzeSingle" title="Chạy phân tích lại nội dung & file đính kèm">Phân tích lại</button>
               </div>
             </div>
             <h1 class="detail-subject" id="detailSubject"></h1>
-            <div class="meta-grid" id="detailMetaGrid"></div>
+            <div class="detail-meta-compact" id="detailMetaGrid"></div>
           </div>
 
-          <!-- AI Summary Card -->
-          <div class="ai-box" id="detailAiBox">
-            <div style="font-weight:700;font-size:12.5px;color:var(--color-primary);margin-bottom:4px;">TÓM TẮT & MÃ THAM CHIẾU</div>
-            <div id="detailAiSummary" style="font-size:13.5px;font-weight:500;"></div>
-            <div id="detailRefsRow" class="chip-row" style="margin-top:7px;"></div>
+          <!-- Segmented Workspace Tabs (Never buries Email Body under long Attachment lists!) -->
+          <div class="detail-tabs" id="detailTabsBar" role="tablist" aria-label="Chế độ xem chi tiết email">
+            <button type="button" class="detail-tab active" data-detail-tab="mail" role="tab" aria-selected="true">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+              <span>Nội dung & Tóm tắt</span>
+            </button>
+            <button type="button" class="detail-tab" data-detail-tab="files" role="tab" aria-selected="false">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              <span>File đính kèm</span>
+              <span class="tab-count" id="detailAttCount">0</span>
+            </button>
+            <button type="button" class="detail-tab" data-detail-tab="work" role="tab" aria-selected="false">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+              <span>Việc cần làm & Trả lời</span>
+              <span class="tab-count" id="detailTaskCount">0</span>
+            </button>
           </div>
 
-          <!-- Manual File Download Card -->
-          <div class="card" id="detailAttachmentsCard">
-            <div class="card-header">
-              <h3 class="card-title">
-                <svg class="icon" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                <span>File đính kèm (<span id="detailAttCount">0</span>)</span>
-              </h3>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <button type="button" class="btn btn-sm" id="btnSelectAllDetailAtts">Chọn hết file</button>
-                <button type="button" class="btn btn-sm btn-primary" id="btnDownloadDetailAtts">Tải file đã chọn</button>
+          <!-- TAB 1: Reading View (Compact Summary + Slim Attachment Bar + Full-Height Email Body) -->
+          <div class="detail-tab-panel" id="detailTabMail" data-tab-panel="mail">
+            <div class="ai-strip" id="detailAiBox">
+              <div class="ai-strip-main">
+                <span class="ai-strip-label">Tóm tắt:</span>
+                <span id="detailAiSummary" class="ai-strip-text"></span>
+              </div>
+              <div id="detailRefsRow" class="chip-row"></div>
+            </div>
+
+            <div class="quick-att-strip hidden" id="quickAttStrip">
+              <div class="quick-att-info">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span id="quickAttText"></span>
+                <div class="quick-att-pills" id="quickAttPills"></div>
+              </div>
+              <div class="quick-att-actions">
+                <button type="button" class="btn btn-xs" id="btnQuickViewFiles">Chọn file tải →</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnQuickDownloadDocs">Tải nhanh file</button>
               </div>
             </div>
-            <div class="att-grid" id="detailAttList"></div>
+
+            <div class="email-body-card">
+              <iframe id="emailBodyFrame" class="email-iframe" sandbox="" title="Nội dung email đã làm sạch an toàn"></iframe>
+            </div>
           </div>
 
-          <!-- Tasks & Reminders Card -->
-          <div class="card">
-            <div class="card-header">
-              <h3 class="card-title">
-                <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2"/><path d="M5 3L2 6"/><path d="M22 6l-3-3"/></svg>
-                <span>Việc cần làm & Nhắc hẹn của mail này</span>
-              </h3>
-              <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm" data-quick-remind="30">+ Nhắc sau 30p</button>
-                <button type="button" class="btn btn-sm" data-quick-remind="120">+ Sau 2 giờ</button>
-                <button type="button" class="btn btn-sm" id="btnAddCustomEmailTask">+ Đặt lịch hẹn</button>
+          <!-- TAB 2: Attachments Grid (2-Column Document vs Image Selector) -->
+          <div class="detail-tab-panel hidden" id="detailTabFiles" data-tab-panel="files">
+            <div class="card detail-panel-scroll" id="detailAttachmentsCard">
+              <div class="card-header" style="flex-wrap:wrap;">
+                <div>
+                  <h3 class="card-title">Danh sách File đính kèm của Email này</h3>
+                  <div class="helper-text" id="detailAttSubtitle">Tích chọn các file cần lưu về máy tính (Tài liệu PDF/Excel/Word được ưu tiên xếp trên).</div>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-sm" id="btnSelectDocsOnlyAtts">Chỉ chọn tài liệu</button>
+                  <button type="button" class="btn btn-sm" id="btnSelectAllDetailAtts">Chọn hết</button>
+                  <button type="button" class="btn btn-sm" id="btnClearDetailAtts">Bỏ chọn</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="btnDownloadDetailAtts">Tải file đã chọn</button>
+                </div>
+              </div>
+              <div class="att-grid-2col" id="detailAttList"></div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Tasks, Reminders & Smart Reply Draft -->
+          <div class="detail-tab-panel hidden" id="detailTabWork" data-tab-panel="work">
+            <div class="detail-work-scroll">
+              <div class="card">
+                <div class="card-header" style="flex-wrap:wrap;">
+                  <h3 class="card-title">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2"/><path d="M5 3L2 6"/><path d="M22 6l-3-3"/></svg>
+                    <span>Việc cần làm & Nhắc hẹn của mail này</span>
+                  </h3>
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-xs" data-quick-remind="30">+ Nhắc sau 30p</button>
+                    <button type="button" class="btn btn-xs" data-quick-remind="120">+ Sau 2 giờ</button>
+                    <button type="button" class="btn btn-xs btn-primary" id="btnAddCustomEmailTask">+ Đặt lịch hẹn</button>
+                  </div>
+                </div>
+                <div id="detailTasksList"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header" style="flex-wrap:wrap;">
+                  <h3 class="card-title">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+                    <span>Soạn nháp trả lời nhanh (Mở kiểm tra trên Outlook trước khi gửi)</span>
+                  </h3>
+                  <select id="templateSelect" style="height:28px;max-width:250px;border-radius:6px;border:1px solid var(--color-border);padding:0 8px;background:var(--color-surface-alt);" aria-label="Chọn mẫu câu trả lời">
+                    <option value="">-- Chèn mẫu câu nhanh --</option>
+                  </select>
+                </div>
+                <textarea id="replyDraftInput" class="draft-textarea" placeholder="Nội dung nháp trả lời gợi ý..."></textarea>
+                <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnOpenReplyOutlook">Mở Reply trên Outlook (Điền sẵn nháp)</button>
+                  <button type="button" class="btn btn-sm" id="btnOpenReplyAllOutlook">Mở Reply All</button>
+                  <button type="button" class="btn btn-sm" id="btnCopyDraft">Copy nháp</button>
+                </div>
               </div>
             </div>
-            <div id="detailTasksList"></div>
-          </div>
-
-          <!-- Smart Reply Draft & Templates Card -->
-          <div class="card">
-            <div class="card-header">
-              <h3 class="card-title">
-                <svg class="icon" viewBox="0 0 24 24"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
-                <span>Soạn nháp trả lời nhanh (Mở kiểm tra trên Outlook trước khi gửi)</span>
-              </h3>
-              <select id="templateSelect" style="height:28px;max-width:240px;border-radius:6px;border:1px solid var(--color-border);padding:0 8px;" aria-label="Chọn mẫu câu trả lời">
-                <option value="">-- Chèn mẫu câu nhanh --</option>
-              </select>
-            </div>
-            <textarea id="replyDraftInput" class="draft-textarea" placeholder="Nội dung nháp trả lời gợi ý..."></textarea>
-            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-primary btn-sm" id="btnOpenReplyOutlook">Mở Reply trên Outlook (Điền sẵn nháp)</button>
-              <button type="button" class="btn btn-sm" id="btnOpenReplyAllOutlook">Mở Reply All</button>
-              <button type="button" class="btn btn-sm" id="btnCopyDraft">Copy nháp</button>
-            </div>
-          </div>
-
-          <!-- Sandboxed Original Email Body Card -->
-          <div class="card">
-            <div class="card-header">
-              <h3 class="card-title">Nội dung Email gốc</h3>
-            </div>
-            <iframe id="emailBodyFrame" class="email-iframe" sandbox="" title="Nội dung email đã làm sạch an toàn"></iframe>
           </div>
         </div>
       </section>

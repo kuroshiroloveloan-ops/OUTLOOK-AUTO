@@ -8,7 +8,7 @@ from outlook_assistant.config import AppSettings
 from outlook_assistant.db import Database
 
 _SUBJECT_PREFIX_RE = re.compile(
-    r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs)\s*(?:\[\d+\])?\s*:\s*|\s*\[(?:external|ext|spam)\]\s*)+",
+    r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*|\s*\[(?:external|ext|spam)\]\s*)+",
     re.IGNORECASE,
 )
 
@@ -48,8 +48,8 @@ def recompute_thread_states_and_sla_tasks(
 
     with db._lock:
         cust_sla_map = {
-            int(r["id"]): (float(r["sla_reply_hours"]), bool(r["is_vip"]))
-            for r in db._conn.execute("SELECT id, sla_reply_hours, is_vip FROM customers").fetchall()
+            int(r["id"]): (float(r["sla_reply_hours"]), bool(r["is_vip"]), bool(r["ignore_sla"]))
+            for r in db._conn.execute("SELECT id, sla_reply_hours, is_vip, ignore_sla FROM customers").fetchall()
         }
         rows = db._conn.execute(
             """
@@ -92,7 +92,7 @@ def recompute_thread_states_and_sla_tasks(
         latest = msgs[-1]
         rec_dt = _parse_iso_dt(latest["received_at"], now)
         cust_id = latest["customer_id"]
-        cust_sla, is_vip = cust_sla_map.get(cust_id, (0.0, False)) if cust_id else (0.0, False)
+        cust_sla, is_vip, ignore_sla = cust_sla_map.get(cust_id, (0.0, False, False)) if cust_id else (0.0, False, False)
         target_sla_h = cust_sla if cust_sla > 0 else float(settings.default_sla_reply_hours)
 
         from datetime import timedelta
@@ -104,7 +104,7 @@ def recompute_thread_states_and_sla_tasks(
             needs_reply = bool(latest["needs_user_reply"]) or (
                 latest["ai_status"] == "pending" and rec_dt >= ai_window_cutoff and not is_newsletter
             )
-            if eligible_recipient and needs_reply and not is_newsletter:
+            if not ignore_sla and eligible_recipient and needs_reply and not is_newsletter:
                 elapsed_h = working_hours_elapsed(rec_dt, now, schedule)
                 if elapsed_h >= target_sla_h:
                     if latest["reply_state"] != "unreplied":

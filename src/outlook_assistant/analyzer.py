@@ -78,6 +78,83 @@ _DATE_EN_MONTH_RE = re.compile(
     r"\b(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})|(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)(?:,?\s*(20\d{2}))?\b",
     re.IGNORECASE,
 )
+_GREETING_ONLY_EXACT = {
+    "hi",
+    "hello",
+    "hey",
+    "dear",
+    "dear all",
+    "dear team",
+    "dear sir",
+    "dear madam",
+    "dear sir/madam",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "thanks",
+    "thank you",
+    "many thanks",
+    "thanks and best regards",
+    "best regards",
+    "kind regards",
+    "regards",
+    "brgds",
+    "trân trọng",
+    "cảm ơn",
+    "xin cảm ơn",
+    "xin chào",
+    "chào bạn",
+    "chào anh",
+    "chào chị",
+    "chào anh/chị",
+    "你好",
+    "您好",
+    "大家好",
+    "早上好",
+    "早安",
+    "上午好",
+    "中午好",
+    "下午好",
+    "晚上好",
+    "晚安",
+    "谢谢",
+    "多谢",
+    "辛苦了",
+}
+
+
+def _is_greeting_only_line(line: str) -> bool:
+    s = (line or "").strip()
+    if not s:
+        return True
+    norm = re.sub(r"[\s!！,，.。:：;；~～\-—]+", " ", s).strip().lower()
+    if not norm:
+        return True
+    if norm in _GREETING_ONLY_EXACT:
+        return True
+    if len(norm) <= 36 and norm.startswith(
+        (
+            "dear ",
+            "chào ",
+            "xin chào",
+            "kính gửi",
+            "hi ",
+            "hello ",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "早上好",
+            "上午好",
+            "下午好",
+            "晚上好",
+            "你好",
+            "您好",
+        )
+    ):
+        return True
+    return False
+
+
 _VIETNAMESE_CHARS_RE = re.compile(
     r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
     re.IGNORECASE,
@@ -398,9 +475,15 @@ def analyze_email_offline(
     due_dt = _extract_deadline_from_text(combined, received_at)
     tasks: list[ExtractedTaskSpec] = []
 
+    clean_subj = re.sub(
+        r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*)+",
+        "",
+        subj,
+        flags=re.IGNORECASE,
+    ).strip()
+
     if direction in ("inbound", "internal") and (has_action_or_question or due_dt is not None or priority == "urgent"):
         task_type = "appointment" if category == "meeting" else "todo"
-        clean_subj = re.sub(r"^(?:re|fw|fwd|tr|tl)\s*:\s*", "", subj, flags=re.IGNORECASE).strip()
         prefix = "Lịch hẹn / Họp" if task_type == "appointment" else "Xử lý yêu cầu"
         ref_tag = f" ({refs[0]})" if refs and refs[0] not in clean_subj.upper() else ""
         task_title = f"{prefix}: {clean_subj[:85]}{ref_tag}" if clean_subj else f"{prefix} từ email mới"
@@ -415,17 +498,17 @@ def analyze_email_offline(
                 priority=priority,
                 due_at_iso=effective_due.isoformat(timespec="seconds"),
                 remind_before_minutes=30,
-                evidence=subj[:140],
+                evidence=clean_subj[:140] or subj[:140],
             )
         )
 
-    # First meaningful line for summary
-    first_lines = [
+    # First meaningful non-greeting line for summary
+    substantive_lines = [
         ln.strip()
         for ln in body.splitlines()
-        if ln.strip() and not ln.strip().lower().startswith(("dear ", "chào ", "hi ", "hello ", "kính gửi"))
+        if ln.strip() and not _is_greeting_only_line(ln)
     ]
-    snippet = first_lines[0][:150] if first_lines else subj[:150]
+    snippet = substantive_lines[0][:160] if substantive_lines else (clean_subj[:160] or subj[:160])
     summary = snippet if snippet else "Email công việc"
 
     is_vi = bool(_VIETNAMESE_CHARS_RE.search(combined))

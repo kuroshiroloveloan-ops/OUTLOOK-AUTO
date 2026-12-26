@@ -434,5 +434,200 @@ def test_test_connection_never_touches_oom_guarded_account_smtp_address(monkeypa
     assert res["detected_domains"] == ["corp-test.com.vn"]
 
 
+def test_tabbed_detail_layout_and_customer_sla_mute_and_internal_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    # Simulate an existing pre-upgrade assistant.db whose customers table lacks ignore_sla
+    # AND has an already-cached greeting-only summary ("晚上好 !") from before the upgrade
+    legacy_db_path = tmp_path / "assistant.db"
+    LegacyDb = Database(legacy_db_path)
+    acc0 = LegacyDb.upsert_account("Classic", "classic_com", "sales@firm.com.vn", {}, "")
+    e_greet = LegacyDb.upsert_email_header(
+        acc0,
+        RawMailHeader(
+            message_uid="legacy-greet-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="eg1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="TYF2068-A/VI",
+            subject="回复: (16.Dec.2026) - TYF2068-A/VI",
+            sender_name="Lulu",
+            sender_email="lulu@firm.com.cn",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.com.vn"}],
+            received_at_iso="2026-12-25T12:07:00Z",
+            preview_text="晚上好 ! Please see updated container ETD Dec 28.",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:tyf2068",
+    )
+    with LegacyDb._lock:
+        LegacyDb._conn.execute(
+            "UPDATE emails SET body_text = ?, ai_summary = ? WHERE id = ?",
+            ("晚上好 !\nPlease see updated container ETD Dec 28.", "晚上好 !", e_greet),
+        )
+        LegacyDb._conn.commit()
+    LegacyDb.close()
+
+    # Drop ignore_sla column via table rebuild to simulate pre-migration schema simultaneously
+    raw_conn = sqlite3.connect(str(legacy_db_path))
+    raw_conn.executescript(
+        """
+        DROP TABLE customers;
+        CREATE TABLE customers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            display_name TEXT NOT NULL,
+            primary_domain TEXT NOT NULL DEFAULT '',
+            is_vip INTEGER NOT NULL DEFAULT 0,
+            sla_reply_hours REAL NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            color_tag TEXT NOT NULL DEFAULT '#0D9488',
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    save_settings(
+        tmp_path,
+        AppSettings(onboarding_completed=True, my_emails=["sales@firm.com.vn"], internal_domains=["firm.com.vn"]),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    repaired_mail = app.state.db.get_email(e_greet)
+    assert "晚上好" not in repaired_mail["ai_summary"]
+    assert "updated container ETD Dec 28" in repaired_mail["ai_summary"]
+
+    # UI must include non-scrolling segmented tabs in Right Detail Pane + customer context bar
+    html_txt = client.get("/").text
+    assert 'data-detail-tab="mail"' in html_txt
+    assert 'data-detail-tab="files"' in html_txt
+    assert 'data-detail-tab="work"' in html_txt
+    assert 'id="customerContextBar"' in html_txt
+
+    # Chinese greeting ("晚上好 !") must be skipped in offline summary, and "回复:" stripped in thread keys
+    from outlook_assistant.followup_tracker import strip_subject_prefixes
+
+    assert strip_subject_prefixes("回复: 回复： (16.Dec.2026) - TYF2068-A/VI") == "(16.Dec.2026) - TYF2068-A/VI"
+    cn_res = analyze_email_offline(
+        subject="回复: (16.Dec.2026) - TYF2068-A/VI",
+        body_text="晚上好 !\nPlease check the updated container packing list for TYF2068-A/VI tomorrow.",
+        attachment_texts="",
+        direction="inbound",
+        received_at=datetime(2026, 12, 25, 19, 7, tzinfo=TZ_VN),
+        sender_email="lulu@firm.com.cn",
+    )
+    assert "晚上好" not in cn_res.summary
+    assert "container packing list" in cn_res.summary
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("Classic", "classic_com", "sales@firm.com.vn", {}, "")
+    c_einv = db.upsert_customer("EINVOICE", primary_domain="einvoice-auto.vn")
+    c_client = db.upsert_customer("FOSTER", primary_domain="foster.example.com")
+    c_sister = db.upsert_customer("FIRM CHINA", primary_domain="firm.com.cn")
+
+    old_rec = "2026-12-25T01:00:00Z"
+    e1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="einv-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="ee1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Hóa đơn điện tử #123",
+            subject="Hóa đơn điện tử #123",
+            sender_name="E-Invoice",
+            sender_email="notify@einvoice-auto.vn",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.com.vn"}],
+            received_at_iso=old_rec,
+        ),
+        c_einv,
+        "inbound",
+        True,
+        normalize_thread_key("Hóa đơn điện tử #123", c_einv),
+    )
+    db.save_email_analysis(e1, "analyzed", "Hóa đơn", "shipping_docs", "normal", [], "", needs_user_reply=True)
+
+    e_foster = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="fos-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="ef1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Foster order",
+            subject="Foster order",
+            sender_name="Buyer",
+            sender_email="buyer@foster.example.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.com.vn"}],
+            received_at_iso=old_rec,
+        ),
+        c_client,
+        "inbound",
+        True,
+        normalize_thread_key("Foster order", c_client),
+    )
+    db.save_email_analysis(e_foster, "analyzed", "Đơn Foster", "quotation_order", "normal", [], "", needs_user_reply=True)
+
+    e2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="sis-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="es1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Internal schedule",
+            subject="Internal schedule",
+            sender_name="Lulu",
+            sender_email="lulu@firm.com.cn",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.com.vn"}],
+            received_at_iso=old_rec,
+        ),
+        c_sister,
+        "inbound",
+        True,
+        normalize_thread_key("Internal schedule", c_sister),
+    )
+    db.save_email_analysis(e2, "analyzed", "Lịch nội bộ", "customer_request", "normal", [], "", needs_user_reply=True)
+
+    recompute_thread_states_and_sla_tasks(db, AppSettings(my_emails=["sales@firm.com.vn"]))
+    assert db.get_email(e1)["reply_state"] == "unreplied"
+    assert db.get_email(e_foster)["reply_state"] == "unreplied"
+
+    # 1. One-click mark all replied for FOSTER clears current unreplied alarm
+    r_rep = client.post(f"/api/customers/{c_client}/mark-all-replied")
+    assert r_rep.status_code == 200
+    assert db.get_email(e_foster)["reply_state"] == "replied"
+
+    # 2. Mute SLA on EINVOICE -> clears unreplied and prevents future recompute from re-raising unreplied alarms
+    r_mute = client.put(f"/api/customers/{c_einv}", json={"ignore_sla": True})
+    assert r_mute.status_code == 200
+    recompute_thread_states_and_sla_tasks(db, AppSettings(my_emails=["sales@firm.com.vn"]))
+    assert db.get_email(e1)["reply_state"] != "unreplied"
+
+    # 3. Move sister company domain (firm.com.cn) to internal -> adds to internal_domains & reclassifies emails
+    r_int = client.post(f"/api/customers/{c_sister}/move-to-internal")
+    assert r_int.status_code == 200
+    assert db.get_email(e2)["direction"] == "internal"
+    assert db.get_email(e2)["customer_id"] is None
+    assert "firm.com.cn" in client.get("/api/settings").json()["settings"]["internal_domains"]
+
+
+
 
 

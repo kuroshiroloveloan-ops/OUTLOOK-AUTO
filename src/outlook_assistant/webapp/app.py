@@ -654,11 +654,43 @@ def create_app(
             customer_id=customer_id,
             display_name=payload.get("display_name"),
             is_vip=payload.get("is_vip"),
+            ignore_sla=payload.get("ignore_sla"),
             sla_reply_hours=payload.get("sla_reply_hours"),
             notes=payload.get("notes"),
             color_tag=payload.get("color_tag"),
         )
-        return {"ok": True, "customer": db.get_customer(customer_id)}
+        recompute_thread_states_and_sla_tasks(db, load_settings(data_dir))
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "customer": db.get_customer(customer_id), "counts": counts}
+
+    @app.post("/api/customers/{customer_id}/mark-all-replied")
+    def api_mark_customer_all_replied(customer_id: int) -> dict[str, Any]:
+        cust = db.get_customer(customer_id)
+        if not cust:
+            raise HTTPException(404, "Không tìm thấy khách hàng.")
+        updated = db.mark_customer_emails_replied(customer_id)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "updated_count": updated, "counts": counts}
+
+    @app.post("/api/customers/{customer_id}/move-to-internal")
+    def api_move_customer_to_internal(customer_id: int) -> dict[str, Any]:
+        cust = db.get_customer(customer_id)
+        if not cust:
+            raise HTTPException(404, "Không tìm thấy khách hàng.")
+        added_domains = db.move_customer_to_internal(customer_id)
+        settings = load_settings(data_dir)
+        existing_doms = [str(d).strip().lower().lstrip("@") for d in (settings.internal_domains or []) if str(d).strip()]
+        for d in added_domains:
+            if d not in existing_doms:
+                existing_doms.append(d)
+        settings.internal_domains = existing_doms
+        save_settings(data_dir, settings)
+        recompute_thread_states_and_sla_tasks(db, settings)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "added_domains": added_domains, "counts": counts}
 
     @app.post("/api/customers/merge")
     def api_merge_customers(payload: dict[str, Any]) -> dict[str, Any]:
