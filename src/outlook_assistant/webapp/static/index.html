@@ -802,10 +802,12 @@
 
           <div id="custSuggestedEmailsWrap" class="suggested-emails-box">
             <div class="suggested-emails-hdr">
-              <span id="custSuggestedEmailsTitle">Đề xuất nhanh từ danh sách mail của đơn vị này (bấm tích chọn 1 hoặc nhiều mail):</span>
+              <span id="custSuggestedEmailsTitle">Đề xuất nhanh từ danh sách mail của đơn vị này (bấm tích chọn hoặc bấm × để gỡ mail không thuộc đơn vị):</span>
               <div style="display:flex;gap:5px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-xs" id="btnSelectUnassignedOrgEmails">Chọn hết mail chưa chia BP</button>
                 <button type="button" class="btn btn-xs" id="btnClearPickedRuleValues">Bỏ chọn hết</button>
+                <button type="button" class="btn btn-xs btn-danger" id="btnRemovePickedFromOrg" title="Xóa / Gỡ các email đang tích chọn ra khỏi đơn vị này (các mail của người đó sẽ tự trả về đúng khách hàng)">Xóa khỏi đơn vị</button>
+                <button type="button" class="btn btn-xs hidden" id="btnRemoveOutsiderDomainEmails" title="Gỡ nhanh toàn bộ các email khác tên miền @ bị lọt vào danh sách đề xuất của đơn vị này">Lọc bỏ mail khác đuôi @</button>
                 <button type="button" class="btn btn-xs" id="btnToggleSuggestScope">Xem mọi mail hộp thư</button>
               </div>
             </div>

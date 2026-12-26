@@ -833,7 +833,25 @@ def create_app(
         )
         cust["candidate_emails"] = cand_emails
         cust["candidate_domains"] = cand_domains
+        cust["excluded_candidates"] = db.list_excluded_customer_candidates(customer_id)
         return {"ok": True, "customer": cust}
+
+    @app.post("/api/customers/{customer_id}/exclude-candidates")
+    def api_exclude_customer_candidates(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        cust = db.get_customer(customer_id)
+        if not cust:
+            raise HTTPException(404, "Không tìm thấy đơn vị.")
+        itype = str(payload.get("item_type") or "email").strip().lower()
+        raw_vals = payload.get("values") or []
+        if isinstance(raw_vals, str):
+            raw_vals = [s.strip() for s in re.split(r"[;,\n]+", raw_vals) if s.strip()]
+        removed = db.exclude_customer_candidates(customer_id, itype, list(raw_vals))
+        s = load_settings(data_dir)
+        reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+        recompute_thread_states_and_sla_tasks(db, s)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "removed_count": removed, "counts": counts}
 
     @app.post("/api/customers")
     def api_create_customer(payload: dict[str, Any]) -> dict[str, Any]:

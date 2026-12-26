@@ -437,6 +437,13 @@ class Database:
                 meta_key TEXT PRIMARY KEY,
                 meta_value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS customer_excluded_candidates (
+                customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                item_type TEXT NOT NULL,
+                item_value TEXT NOT NULL,
+                PRIMARY KEY (customer_id, item_type, item_value)
+            );
             """
         )
         cust_cols = {
@@ -981,6 +988,9 @@ class Database:
         for me in my_set:
             if "@" in me:
                 int_doms.add(me.split("@", 1)[1])
+        for idom in self.list_internal_org_domains():
+            if idom:
+                int_doms.add(idom)
 
         with self._lock:
             c_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
@@ -989,7 +999,16 @@ class Database:
             etype = str(c_row["entity_type"] or "customer")
             pdom = str(c_row["primary_domain"] or "").strip().lower().lstrip("@")
 
-            rule_rows = self._conn.execute("SELECT * FROM customer_rules").fetchall()
+            excluded_rows = self._conn.execute(
+                "SELECT item_type, item_value FROM customer_excluded_candidates WHERE customer_id = ?",
+                (customer_id,),
+            ).fetchall()
+            excluded_emails = {str(r["item_value"]).lower() for r in excluded_rows if r["item_type"] == "email"}
+            excluded_domains = {str(r["item_value"]).lower().lstrip("@") for r in excluded_rows if r["item_type"] == "domain"}
+
+            rule_rows = self._conn.execute(
+                "SELECT r.*, COALESCE(c.entity_type, 'customer') AS c_etype FROM customer_rules r JOIN customers c ON c.id = r.customer_id"
+            ).fetchall()
             target_doms: set[str] = set()
             if pdom:
                 target_doms.add(pdom)
@@ -998,6 +1017,8 @@ class Database:
                 rcid = int(r["customer_id"])
                 mtype = str(r["match_type"])
                 mval = str(r["match_value"] or "").strip().lower()
+                if str(r["c_etype"]) == "internal" and mtype == "domain" and mval:
+                    int_doms.add(mval.lstrip("@"))
                 if rcid == customer_id and mtype == "domain" and mval:
                     target_doms.add(mval.lstrip("@"))
                 elif mtype == "email" and mval:
@@ -1014,6 +1035,8 @@ class Database:
                 if not addr or "@" not in addr:
                     return
                 dom = addr.split("@", 1)[1]
+                if addr in excluded_emails or dom in excluded_domains:
+                    return
                 dom_counts[dom] = dom_counts.get(dom, 0) + max(1, weight)
 
                 if etype != "internal" and (addr in my_set or dom in int_doms):
@@ -1101,7 +1124,7 @@ class Database:
                     dom_counts.items(),
                     key=lambda kv: (0 if kv[0] in target_doms else 1, -kv[1], kv[0]),
                 )
-                if (etype == "internal" or d not in int_doms)
+                if d not in excluded_domains and (etype == "internal" or d not in int_doms)
             ][:60]
             return (candidates[:120], domains_out)
 
@@ -1265,6 +1288,10 @@ class Database:
         dept_clean = department.strip()
         with self._lock:
             self._conn.execute(
+                "DELETE FROM customer_excluded_candidates WHERE customer_id = ? AND item_type = ? AND item_value = ?",
+                (customer_id, match_type, val_norm),
+            )
+            self._conn.execute(
                 """
                 INSERT INTO customer_rules(customer_id, match_type, match_value, department)
                 VALUES (?, ?, ?, ?)
@@ -1280,6 +1307,90 @@ class Database:
             ).fetchone()
             self._conn.commit()
             return int(row["id"])
+
+    def list_excluded_customer_candidates(self, customer_id: int) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {"email": [], "domain": [], "subject_keyword": []}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT item_type, item_value FROM customer_excluded_candidates WHERE customer_id = ?",
+                (customer_id,),
+            ).fetchall()
+            for r in rows:
+                itype = str(r["item_type"])
+                if itype in out:
+                    out[itype].append(str(r["item_value"]))
+        return out
+
+    def exclude_customer_candidates(
+        self,
+        customer_id: int,
+        item_type: str,
+        values: list[str],
+    ) -> int:
+        itype = item_type.strip().lower()
+        if itype not in {"email", "domain", "subject_keyword"}:
+            return 0
+        clean_vals: list[str] = []
+        for v in values:
+            norm = v.strip().lower().lstrip("@") if itype == "domain" else v.strip().lower()
+            if norm and norm not in clean_vals:
+                clean_vals.append(norm)
+        if not clean_vals:
+            return 0
+
+        with self._lock:
+            for val in clean_vals:
+                self._conn.execute(
+                    """
+                    INSERT INTO customer_excluded_candidates(customer_id, item_type, item_value)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(customer_id, item_type, item_value) DO NOTHING
+                    """,
+                    (customer_id, itype, val),
+                )
+                self._conn.execute(
+                    "DELETE FROM customer_rules WHERE customer_id = ? AND match_type = ? AND match_value = ?",
+                    (customer_id, itype, val),
+                )
+                if itype == "email":
+                    self._conn.execute(
+                        "UPDATE contacts SET customer_id = NULL, department = '' WHERE customer_id = ? AND lower(email) = ?",
+                        (customer_id, val),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE emails
+                        SET manual_customer_lock = 0, customer_id = NULL, department = ''
+                        WHERE customer_id = ?
+                          AND (lower(sender_email) = ? OR lower(recipients_json) LIKE ?)
+                        """,
+                        (customer_id, val, f'%"{val}"%'),
+                    )
+                elif itype == "domain":
+                    self._conn.execute(
+                        "UPDATE contacts SET customer_id = NULL, department = '' WHERE customer_id = ? AND lower(email) LIKE ?",
+                        (customer_id, f"%@{val}"),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE emails
+                        SET manual_customer_lock = 0, customer_id = NULL, department = ''
+                        WHERE customer_id = ?
+                          AND (lower(sender_email) LIKE ? OR lower(recipients_json) LIKE ?)
+                        """,
+                        (customer_id, f"%@{val}", f"%@{val}%"),
+                    )
+                elif itype == "subject_keyword":
+                    self._conn.execute(
+                        """
+                        UPDATE emails
+                        SET manual_customer_lock = 0, customer_id = NULL
+                        WHERE customer_id = ? AND lower(subject) LIKE ?
+                        """,
+                        (customer_id, f"%{val}%"),
+                    )
+            self._conn.commit()
+        return len(clean_vals)
 
     def delete_customer_rule(self, rule_id: int) -> None:
         with self._lock:

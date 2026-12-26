@@ -2836,6 +2836,81 @@ def test_batch_mark_selected_unreplied_emails_as_replied_clears_threads_and_task
     assert [m["id"] for m in remaining_after] == [e3_unselected]
 
 
+def test_remove_outsider_suggested_emails_from_organization_and_reclassify(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@vonmax.com.vn"],
+            internal_domains=["vonmax.com.vn"],
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    html_txt = client.get("/").text
+    assert 'id="btnRemovePickedFromOrg"' in html_txt
+
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@vonmax.com.vn", {}, "")
+    c_vonmax = db.upsert_customer("VONMAX", primary_domain="vonmax.com.cn", entity_type="internal")
+    db.add_customer_rule(c_vonmax, "email", "sales1@vonmax.com.vn", department="BP Kinh doanh")
+
+    # Simulate an outsider customer email that slipped into VONMAX (locked or via contact/rule)
+    leaked_hdr = RawMailHeader(
+        message_uid="leaked-cust-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="901",
+        internet_msg_id="<901@aktrion.example.com>",
+        in_reply_to="",
+        conversation_topic="RFQ Speaker Frame",
+        subject="RFQ Speaker Frame",
+        sender_name="Janos Buyer",
+        sender_email="janos@aktrion.example.com",
+        to_recipients=[{"name": "Sales 1", "email": "sales1@vonmax.com.vn"}],
+        cc_recipients=[{"name": "Sales 3", "email": "sales3@vonmax.com.vn"}],
+        received_at_iso="2026-12-25T07:00:00Z",
+        has_attachments=False,
+        preview_text="Please quote speaker frame",
+    )
+    leaked_eid = db.upsert_email_header(acc_id, leaked_hdr, c_vonmax, "inbound", False, f"cust:{c_vonmax}:rfq")
+    with db._lock:
+        db._conn.execute("UPDATE emails SET manual_customer_lock = 1 WHERE id = ?", (leaked_eid,))
+        db._conn.commit()
+    db.upsert_contact(
+        email="janos@aktrion.example.com",
+        name="Janos Buyer",
+        company_name="VONMAX",
+        customer_id=c_vonmax,
+        entity_type="internal",
+    )
+
+    cands_before = [x["email"] for x in client.get(f"/api/customers/{c_vonmax}").json()["customer"]["candidate_emails"]]
+    assert "janos@aktrion.example.com" in cands_before
+
+    # User clicks '×' (or batch remove) on janos@aktrion.example.com inside VONMAX's quick suggestions
+    r_rem = client.post(
+        f"/api/customers/{c_vonmax}/exclude-candidates",
+        json={"item_type": "email", "values": ["janos@aktrion.example.com"]},
+    )
+    assert r_rem.status_code == 200
+    assert r_rem.json()["ok"] is True
+
+    # 1. Outsider email is permanently removed from VONMAX's candidate_emails
+    cands_after = [x["email"] for x in client.get(f"/api/customers/{c_vonmax}").json()["customer"]["candidate_emails"]]
+    assert "janos@aktrion.example.com" not in cands_after
+    assert "sales1@vonmax.com.vn" in cands_after
+
+    # 2. The leaked email is preserved in mailbox and automatically reclassified out of VONMAX to AKTRION EXAMPLE!
+    moved_mail = db.get_email(leaked_eid)
+    assert moved_mail is not None
+    assert moved_mail["customer_id"] != c_vonmax
+    assert "AKTRION" in (moved_mail["customer_name"] or "").upper()
+
+
+
 
 
 
