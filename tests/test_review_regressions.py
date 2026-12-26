@@ -628,6 +628,157 @@ def test_tabbed_detail_layout_and_customer_sla_mute_and_internal_migration(tmp_p
     assert "firm.com.cn" in client.get("/api/settings").json()["settings"]["internal_domains"]
 
 
+def test_no_orphan_sla_tasks_einvoice_bot_filtered_and_past_quoted_dates_ignored(tmp_path: Path) -> None:
+    # 1. Automated E-Invoice delivery email must NOT trigger needs_user_reply or tasks
+    rec_dt = datetime(2026, 12, 24, 9, 51, tzinfo=TZ_VN)
+    einv_res = analyze_email_offline(
+        subject="Hóa đơn điện tử số 1369 được gửi từ CÔNG TY TNHH VONMAX INDUSTRIAL VIỆT NAM - MST: 2300889",
+        body_text="Kính gửi Quý khách hàng, Quý khách vui lòng kiểm tra và tra cứu hóa đơn điện tử đính kèm.",
+        attachment_texts="",
+        direction="inbound",
+        received_at=rec_dt,
+        sender_email="einvoice@amazonses.com",
+    )
+    assert einv_res.category == "fyi_newsletter"
+    assert einv_res.needs_user_reply is False
+    assert einv_res.tasks == []
+
+    # 2. Quoted history dates in the past (2026-12-02 on an email received 2026-12-21) must NOT create a past due_at
+    rec_dec21 = datetime(2026, 12, 21, 8, 0, tzinfo=TZ_VN)
+    booking_res = analyze_email_offline(
+        subject="RE: Booking request",
+        body_text=(
+            "Please send updated booking confirmation.\n\n"
+            "-----Original Message-----\n"
+            "From: Buyer\n"
+            "Sent: 2026-12-02 18:02\n"
+            "Please check 02 Dec 2026 schedule."
+        ),
+        attachment_texts="",
+        direction="inbound",
+        received_at=rec_dec21,
+        sender_email="buyer@client.example.com",
+    )
+    assert len(booking_res.tasks) == 1
+    extracted_due = datetime.fromisoformat(booking_res.tasks[0].due_at_iso)
+    assert extracted_due >= rec_dec21
+
+    # 3. Orphaned reply_sla tasks & auto-todo tasks on already-replied threads must auto-complete
+    db = Database(tmp_path / "clean_tasks.db")
+    acc_id = db.upsert_account("Classic", "classic_com", "sales@firm.vn", {}, "")
+    cid = db.upsert_customer("CLIENT A", primary_domain="clienta.com")
+
+    e_in = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="thread-in-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="ei1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Order A1",
+            subject="Order A1",
+            sender_name="Buyer",
+            sender_email="b@clienta.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-12-23T02:00:00Z",
+        ),
+        cid,
+        "inbound",
+        True,
+        normalize_thread_key("Order A1", cid),
+    )
+    db.save_email_analysis(e_in, "analyzed", "Order A1", "quotation_order", "normal", [], "", needs_user_reply=True)
+    t_auto_todo = db.upsert_auto_task(
+        email_id=e_in,
+        customer_id=cid,
+        title="Xử lý yêu cầu: Order A1",
+        task_type="todo",
+        priority="normal",
+        due_at="2026-12-23T06:00:00Z",
+        remind_at="2026-12-23T05:30:00Z",
+        source="offline_rule",
+    )
+    t_manual = db.create_task(
+        title="Việc ghi chú tay cần giữ lại",
+        task_type="todo",
+        email_id=e_in,
+        customer_id=cid,
+        source="manual",
+    )
+
+    # Also simulate an orphaned reply_sla task on an internal/old email whose reply_state != 'unreplied'
+    e_old = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="old-cc-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f1",
+            entry_id="eo1",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Old FYI",
+            subject="Old FYI",
+            sender_name="Other",
+            sender_email="o@clienta.com",
+            to_recipients=[{"name": "Boss", "email": "boss@firm.vn"}],
+            cc_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-11-01T02:00:00Z",
+        ),
+        cid,
+        "inbound",
+        False,
+        normalize_thread_key("Old FYI", cid),
+    )
+    t_orphan_sla = db.upsert_auto_task(
+        email_id=e_old,
+        customer_id=cid,
+        title="Chưa phản hồi khách: Old FYI",
+        task_type="reply_sla",
+        priority="high",
+        due_at="2026-11-01T06:00:00Z",
+        remind_at="2026-11-01T06:00:00Z",
+        source="sla_tracker",
+    )
+
+    # User replies to Order A1
+    db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="thread-out-2",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f2",
+            entry_id="eo2",
+            internet_msg_id="",
+            in_reply_to="",
+            conversation_topic="Order A1",
+            subject="RE: Order A1",
+            sender_name="Sales",
+            sender_email="sales@firm.vn",
+            to_recipients=[{"name": "Buyer", "email": "b@clienta.com"}],
+            received_at_iso="2026-12-23T03:00:00Z",
+        ),
+        cid,
+        "outbound",
+        False,
+        normalize_thread_key("RE: Order A1", cid),
+    )
+
+    recompute_thread_states_and_sla_tasks(
+        db,
+        AppSettings(my_emails=["sales@firm.vn"]),
+        now_dt=datetime(2026, 12, 25, 10, 0, tzinfo=TZ_VN),
+    )
+    assert db.get_task(t_orphan_sla)["status"] == "completed"
+    assert db.get_task(t_auto_todo)["status"] == "completed"
+    assert db.get_task(t_manual)["status"] == "pending"
+    db.close()
+
+
 
 
 

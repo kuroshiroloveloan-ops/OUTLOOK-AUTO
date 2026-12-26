@@ -265,7 +265,7 @@ class Database:
         self._repair_legacy_greeting_summaries()
 
     def _repair_legacy_greeting_summaries(self) -> None:
-        from outlook_assistant.analyzer import _is_greeting_only_line
+        from outlook_assistant.analyzer import _is_greeting_only_line, is_automated_einvoice_or_system_notice
 
         rows = self._conn.execute(
             "SELECT id, subject, body_text, preview_text, ai_summary FROM emails WHERE ai_summary != '' AND length(ai_summary) <= 36"
@@ -288,7 +288,59 @@ class Database:
                 self._conn.execute("UPDATE emails SET ai_summary = ? WHERE id = ?", (new_sum, int(r["id"])))
                 self._refresh_email_fts(int(r["id"]))
                 updated = True
-        if updated:
+
+        # Reclassify automated e-invoice bot mails that were previously marked needs_user_reply
+        cand_bots = self._conn.execute(
+            "SELECT id, subject, sender_email FROM emails WHERE ai_category != 'fyi_newsletter'"
+        ).fetchall()
+        for b in cand_bots:
+            if is_automated_einvoice_or_system_notice(str(b["subject"] or ""), str(b["sender_email"] or "")):
+                self._conn.execute(
+                    """
+                    UPDATE emails
+                    SET ai_category = 'fyi_newsletter',
+                        needs_user_reply = 0,
+                        reply_state = CASE WHEN reply_state = 'unreplied' THEN 'none' ELSE reply_state END
+                    WHERE id = ?
+                    """,
+                    (int(b["id"]),),
+                )
+                updated = True
+
+        # Sweep any orphaned sla_tracker or replied/newsletter auto-tasks on startup
+        now_ts = _now_iso()
+        cur1 = self._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source = 'sla_tracker'
+              AND task_type = 'reply_sla'
+              AND status IN ('pending', 'snoozed')
+              AND (
+                  email_id IS NULL
+                  OR email_id NOT IN (SELECT id FROM emails WHERE reply_state = 'unreplied' AND direction != 'internal')
+              )
+            """,
+            (now_ts,),
+        )
+        cur2 = self._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source IN ('offline_rule', 'ai')
+              AND task_type = 'todo'
+              AND status IN ('pending', 'snoozed')
+              AND email_id IN (
+                  SELECT e.id FROM emails e
+                  LEFT JOIN customers c ON c.id = e.customer_id
+                  WHERE e.reply_state IN ('replied', 'teammate_replied')
+                     OR e.ai_category = 'fyi_newsletter'
+                     OR COALESCE(c.ignore_sla, 0) = 1
+              )
+            """,
+            (now_ts,),
+        )
+        if updated or (cur1.rowcount or 0) > 0 or (cur2.rowcount or 0) > 0:
             self._conn.commit()
 
     def reset_profile(self) -> None:

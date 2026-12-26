@@ -81,6 +81,7 @@ def recompute_thread_states_and_sla_tasks(
                     if m["reply_state"] != new_state:
                         _set_email_reply_state(db, m["id"], new_state)
                     _complete_auto_tasks_for_email(db, m["id"], "reply_sla", now.isoformat(timespec="seconds"))
+                    _complete_auto_todo_tasks_for_replied_email(db, m["id"], now.isoformat(timespec="seconds"))
                     resolved_count += 1
             elif m["direction"] == "outbound":
                 if any(n["direction"] == "inbound" for n in newer):
@@ -125,6 +126,7 @@ def recompute_thread_states_and_sla_tasks(
                 else:
                     if latest["reply_state"] == "unreplied":
                         _set_email_reply_state(db, latest["id"], "none")
+                    _complete_auto_tasks_for_email(db, latest["id"], "reply_sla", now.isoformat(timespec="seconds"))
             else:
                 if latest["reply_state"] == "unreplied":
                     _set_email_reply_state(db, latest["id"], "none")
@@ -156,6 +158,8 @@ def recompute_thread_states_and_sla_tasks(
                     _set_email_reply_state(db, latest["id"], "none")
                 _complete_auto_tasks_for_email(db, latest["id"], "followup", now.isoformat(timespec="seconds"))
 
+    _sweep_stale_auto_tasks(db, now.isoformat(timespec="seconds"))
+
     return {
         "unreplied": unreplied_count,
         "waiting_reply": waiting_count,
@@ -170,6 +174,9 @@ def _set_email_reply_state(db: Database, email_id: int, state: str) -> None:
 
 
 def _complete_auto_tasks_for_email(db: Database, email_id: int, task_type: str, completed_iso: str) -> None:
+    from outlook_assistant.db import normalize_iso_utc
+
+    ts = normalize_iso_utc(completed_iso)
     with db._lock:
         db._conn.execute(
             """
@@ -177,6 +184,81 @@ def _complete_auto_tasks_for_email(db: Database, email_id: int, task_type: str, 
             SET status = 'completed', completed_at = ?
             WHERE email_id = ? AND task_type = ? AND status IN ('pending', 'snoozed')
             """,
-            (completed_iso, email_id, task_type),
+            (ts, email_id, task_type),
+        )
+        db._conn.commit()
+
+
+def _complete_auto_todo_tasks_for_replied_email(db: Database, email_id: int, completed_iso: str) -> None:
+    from outlook_assistant.db import normalize_iso_utc
+
+    ts = normalize_iso_utc(completed_iso)
+    with db._lock:
+        db._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE email_id = ?
+              AND task_type = 'todo'
+              AND source IN ('offline_rule', 'ai')
+              AND status IN ('pending', 'snoozed')
+            """,
+            (ts, email_id),
+        )
+        db._conn.commit()
+
+
+def _sweep_stale_auto_tasks(db: Database, completed_iso: str) -> None:
+    from outlook_assistant.db import normalize_iso_utc
+
+    ts = normalize_iso_utc(completed_iso)
+    with db._lock:
+        # 1. Any sla_tracker reply_sla task whose email is NOT currently 'unreplied' must be completed
+        db._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source = 'sla_tracker'
+              AND task_type = 'reply_sla'
+              AND status IN ('pending', 'snoozed')
+              AND (
+                  email_id IS NULL
+                  OR email_id NOT IN (SELECT id FROM emails WHERE reply_state = 'unreplied' AND direction != 'internal')
+              )
+            """,
+            (ts,),
+        )
+        # 2. Any sla_tracker followup task whose email is NOT currently 'waiting_reply' must be completed
+        db._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source = 'sla_tracker'
+              AND task_type = 'followup'
+              AND status IN ('pending', 'snoozed')
+              AND (
+                  email_id IS NULL
+                  OR email_id NOT IN (SELECT id FROM emails WHERE reply_state = 'waiting_reply' AND direction != 'internal')
+              )
+            """,
+            (ts,),
+        )
+        # 3. Auto-extracted todo tasks on already-replied threads, newsletters, or muted-SLA customers
+        db._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source IN ('offline_rule', 'ai')
+              AND task_type = 'todo'
+              AND status IN ('pending', 'snoozed')
+              AND email_id IN (
+                  SELECT e.id FROM emails e
+                  LEFT JOIN customers c ON c.id = e.customer_id
+                  WHERE e.reply_state IN ('replied', 'teammate_replied')
+                     OR e.ai_category = 'fyi_newsletter'
+                     OR COALESCE(c.ignore_sla, 0) = 1
+              )
+            """,
+            (ts,),
         )
         db._conn.commit()

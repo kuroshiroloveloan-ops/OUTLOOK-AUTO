@@ -20,6 +20,29 @@ _BULK_SENDER_RE = re.compile(
     r"(?:^|[._\-+])(?:no-?reply|noreply|do[-_]?not[-_]?reply|mailer-daemon|newsletter|bounces?)@",
     re.IGNORECASE,
 )
+_EINVOICE_BOT_SENDER_RE = re.compile(
+    r"(?:@|\.)(?:amazonses\.com|einvoice|ehoadon|meinvoice|sinvoice|easyinvoice|vnpt-invoice|softdreams|servicemail)",
+    re.IGNORECASE,
+)
+_EINVOICE_NOTICE_SUBJECT_RE = re.compile(
+    r"(?:hóa đơn điện tử số|phát hành hóa đơn điện tử|tài khoản tra cứu hóa đơn điện tử|thông báo phát hành hóa đơn|mã tra cứu hóa đơn)",
+    re.IGNORECASE,
+)
+_QUOTED_THREAD_SPLIT_RE = re.compile(
+    r"(?:^|\n)\s*(?:-{3,}\s*(?:Original Message|Thư gốc|Forwarded message)|From:\s+.+\r?\nSent:\s+|Từ:\s+.+\r?\nĐã gửi:\s+|发件人[:：]\s+.+\r?\n发送时间[:：])",
+    re.IGNORECASE,
+)
+
+
+def is_automated_einvoice_or_system_notice(subject: str, sender_email: str) -> bool:
+    subj = (subject or "").strip()
+    sender = (sender_email or "").strip().lower()
+    is_human_thread = bool(re.match(r"^\s*(?:re|fw|fwd|tr|tl|回复|答复|转发)\s*[:：]", subj, flags=re.IGNORECASE))
+    if not is_human_thread and _EINVOICE_NOTICE_SUBJECT_RE.search(subj):
+        return True
+    if _EINVOICE_BOT_SENDER_RE.search(sender) and not is_human_thread:
+        return True
+    return False
 _UNSUBSCRIBE_BODY_RE = re.compile(
     r"\b(?:unsubscribe|click here to opt[- ]?out)\b|hủy đăng ký nhận tin|bản tin khuyến mãi",
     re.IGNORECASE,
@@ -344,7 +367,9 @@ def _extract_deadline_from_text(full_text: str, base_dt: datetime) -> datetime |
         m_ymd = _DATE_YMD_RE.search(full_text)
         if m_ymd:
             try:
-                target_date = datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))).date()
+                cand = datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))).date()
+                if cand >= base_dt.date():
+                    target_date = cand
             except ValueError:
                 pass
 
@@ -355,7 +380,7 @@ def _extract_deadline_from_text(full_text: str, base_dt: datetime) -> datetime |
             yr_i = int(m_dmy.group(3)) if m_dmy.group(3) else base_dt.year
             try:
                 cand = datetime(yr_i, mon_i, day_i).date()
-                if cand >= (base_dt.date() - timedelta(days=1)):
+                if cand >= base_dt.date():
                     target_date = cand
             except ValueError:
                 pass
@@ -369,7 +394,9 @@ def _extract_deadline_from_text(full_text: str, base_dt: datetime) -> datetime |
             mon_i = _MONTH_MAP.get(mon_str, 0)
             if mon_i:
                 try:
-                    target_date = datetime(yr_i, mon_i, int(day_str)).date()
+                    cand = datetime(yr_i, mon_i, int(day_str)).date()
+                    if cand >= base_dt.date():
+                        target_date = cand
                 except ValueError:
                     pass
 
@@ -424,9 +451,12 @@ def analyze_email_offline(
     subj = (subject or "").strip()
     body = (body_text or "").strip()
     att = (attachment_texts or "").strip()
-    combined = f"{subj}\n{body[:3000]}\n{att[:2000]}".strip()
+    fresh_body = _QUOTED_THREAD_SPLIT_RE.split(body, maxsplit=1)[0].strip()
+    combined = f"{subj}\n{fresh_body[:2500]}\n{att[:2000]}".strip()
 
-    if _BULK_SENDER_RE.search(sender_email or "") and _UNSUBSCRIBE_BODY_RE.search(combined):
+    if is_automated_einvoice_or_system_notice(subj, sender_email):
+        is_bulk_newsletter = True
+    elif _BULK_SENDER_RE.search(sender_email or "") and _UNSUBSCRIBE_BODY_RE.search(combined):
         is_bulk_newsletter = True
     elif _BULK_SENDER_RE.search(sender_email or "") and not _ACTION_REQUEST_RE.search(combined):
         is_bulk_newsletter = True
@@ -472,7 +502,7 @@ def analyze_email_offline(
     needs_user_reply = bool(direction == "inbound" and has_action_or_question)
     expects_their_reply = bool(direction == "outbound" and has_action_or_question)
 
-    due_dt = _extract_deadline_from_text(combined, received_at)
+    due_dt = _extract_deadline_from_text(f"{subj}\n{fresh_body[:2000]}", received_at)
     tasks: list[ExtractedTaskSpec] = []
 
     clean_subj = re.sub(
