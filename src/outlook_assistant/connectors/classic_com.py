@@ -155,7 +155,10 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                 accounts = ns.Accounts
                 for i in range(1, int(accounts.Count) + 1):
                     acc = accounts.Item(i)
-                    smtp = normalize_email(str(getattr(acc, "SmtpAddress", "") or getattr(acc, "DisplayName", "") or ""))
+                    # IMPORTANT: Never touch Account.SmtpAddress here because Outlook Object Model Guard
+                    # prompts/blocks on SmtpAddress when Windows SecurityCenter2 marks AV out-of-date!
+                    # Account.DisplayName is 100% unguarded.
+                    smtp = normalize_email(str(getattr(acc, "DisplayName", "") or ""))
                     if smtp and smtp not in emails:
                         emails.append(smtp)
                         dom = extract_domain(smtp)
@@ -176,6 +179,27 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                     dom = extract_domain(maybe_email)
                     if dom and dom not in PUBLIC_FREEMAIL_DOMAINS and dom not in domains:
                         domains.append(dom)
+
+            # Unguarded fallback for Exchange accounts whose DisplayName is a person's name rather than email:
+            if not emails:
+                try:
+                    sent_f = ns.GetDefaultFolder(5)  # olFolderSentMail = 5
+                    stbl = sent_f.GetTable()
+                    stbl.Columns.RemoveAll()
+                    stbl.Columns.Add(_PROP_SENDER_SMTP)
+                    stbl.Columns.Add(_PROP_SENDER_EMAIL)
+                    if not stbl.EndOfTable:
+                        srow = stbl.GetNextRow()
+                        if srow is not None:
+                            svals = srow.GetValues()
+                            cand_addr = normalize_email(str(svals[0] or "")) or normalize_email(str(svals[1] or ""))
+                            if cand_addr:
+                                emails.append(cand_addr)
+                                dom = extract_domain(cand_addr)
+                                if dom and dom not in PUBLIC_FREEMAIL_DOMAINS:
+                                    domains.append(dom)
+                except Exception:
+                    pass
 
             return {
                 "ok": True,
@@ -360,6 +384,32 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
             entry_id = str(payload.get("entry_id") or "")
             item = ns.GetItemFromID(entry_id, store_id) if store_id else ns.GetItemFromID(entry_id)
 
+            # Read unguarded Attachments metadata FIRST before touching OOM-guarded Body/Recipients
+            atts_out: list[dict[str, Any]] = []
+            try:
+                atts = item.Attachments
+                for i in range(1, int(atts.Count) + 1):
+                    a = atts.Item(i)
+                    fname = str(getattr(a, "FileName", "") or f"attachment_{i}.bin")
+                    fsize = int(getattr(a, "Size", 0) or 0)
+                    cid = ""
+                    try:
+                        cid = str(a.PropertyAccessor.GetProperty(_PROP_ATTACH_CID) or "")
+                    except Exception:
+                        pass
+                    atts_out.append(
+                        {
+                            "att_index": i,
+                            "filename": fname,
+                            "ext": Path(fname).suffix.lower(),
+                            "size_bytes": fsize,
+                            "content_id": cid,
+                            "is_inline_noise": is_inline_signature_noise(fname, fsize, cid),
+                        }
+                    )
+            except Exception:
+                pass
+
             body_text = str(getattr(item, "Body", "") or "")
             body_html = str(getattr(item, "HTMLBody", "") or "")
 
@@ -396,31 +446,6 @@ def execute_com_operation_in_process(cmd: str, payload: dict[str, Any]) -> dict[
                         cc_recips.append(entry_dict)
                     elif rtype == 1:
                         to_recips.append(entry_dict)
-            except Exception:
-                pass
-
-            atts_out: list[dict[str, Any]] = []
-            try:
-                atts = item.Attachments
-                for i in range(1, int(atts.Count) + 1):
-                    a = atts.Item(i)
-                    fname = str(getattr(a, "FileName", "") or f"attachment_{i}.bin")
-                    fsize = int(getattr(a, "Size", 0) or 0)
-                    cid = ""
-                    try:
-                        cid = str(a.PropertyAccessor.GetProperty(_PROP_ATTACH_CID) or "")
-                    except Exception:
-                        pass
-                    atts_out.append(
-                        {
-                            "att_index": i,
-                            "filename": fname,
-                            "ext": Path(fname).suffix.lower(),
-                            "size_bytes": fsize,
-                            "content_id": cid,
-                            "is_inline_noise": is_inline_signature_noise(fname, fsize, cid),
-                        }
-                    )
             except Exception:
                 pass
 
@@ -714,7 +739,7 @@ class ClassicOutlookComConnector(MailConnector):
                 attachments=[],
             )
 
-        timeout_s = 10.0 if is_background else 20.0
+        timeout_s = 4.0 if is_background else 15.0
         try:
             res = self._rpc(
                 "fetch_detail",

@@ -398,4 +398,41 @@ def test_onboarding_auto_selects_inbox_and_sent_when_user_skips_step2(tmp_path: 
     assert {m["folder_id"] for m in monitored} == {"f_in", "f_sent"}
 
 
+def test_test_connection_never_touches_oom_guarded_account_smtp_address(monkeypatch) -> None:
+    import outlook_assistant.connectors.classic_com as cmod
+
+    class GuardedAccount:
+        DisplayName = "user@corp-test.com.vn"
+
+        @property
+        def SmtpAddress(self):
+            raise RuntimeError("OOM Guard modal triggered on Account.SmtpAddress!")
+
+    class FakeCollection:
+        def __init__(self, items):
+            self._items = items
+            self.Count = len(items)
+
+        def Item(self, idx):
+            return self._items[idx - 1]
+
+    class FakeStore:
+        DisplayName = "Archives"
+        StoreID = "st-arch"
+
+    class FakeNamespace:
+        Accounts = FakeCollection([GuardedAccount()])
+        Stores = FakeCollection([FakeStore()])
+
+    class FakeOutlook:
+        Version = "16.0.0.20326"
+
+    monkeypatch.setattr(cmod, "_get_outlook_app_and_ns", lambda: (FakeOutlook(), FakeNamespace()))
+    res = cmod.execute_com_operation_in_process("test_connection", {})
+    assert res["ok"] is True
+    assert res["detected_emails"] == ["user@corp-test.com.vn"]
+    assert res["detected_domains"] == ["corp-test.com.vn"]
+
+
+
 
