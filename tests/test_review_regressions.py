@@ -3056,6 +3056,87 @@ def test_compact_right_detail_pane_maximizes_email_reading_space(tmp_path: Path)
     assert "reader-focus-mode" in js_txt
 
 
+def test_electron_bridge_callbacks_host_exe_shortcut_and_single_exe_packaging_config(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    import threading
+    from outlook_assistant.desktop_shell import (
+        build_electron_bridge_callbacks,
+        create_desktop_shortcut,
+    )
+
+    bridge_calls: list[tuple[str, dict]] = []
+    secret_tok = "bridge-tok-123"
+
+    class _FakeElectronBridge(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            assert self.headers.get("X-Bridge-Token") == secret_tok
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            body = json.loads(raw.decode("utf-8") or "{}")
+            bridge_calls.append((self.path, body))
+            if self.path == "/pick-folder":
+                resp = {"ok": True, "path": str(tmp_path / "picked_export_dir")}
+            elif self.path == "/pick-pst":
+                resp = {"ok": True, "path": str(tmp_path / "archive.pst")}
+            else:
+                resp = {"ok": True}
+            payload = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = HTTPServer(("127.0.0.1", 0), _FakeElectronBridge)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cbs = build_electron_bridge_callbacks(port, secret_tok)
+        assert cbs["pick_folder_fn"]("C:/Downloads") == str(tmp_path / "picked_export_dir")
+        assert cbs["pick_pst_fn"]("C:/Users") == str(tmp_path / "archive.pst")
+        cbs["show_popup_fn"]([{"id": 1, "title": "Nhắc báo giá"}])
+        cbs["focus_main_fn"](42)
+        assert [p for p, _ in bridge_calls] == ["/pick-folder", "/pick-pst", "/show-popup", "/focus-main"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Verify OWA_HOST_EXE makes create_desktop_shortcut target the outer Electron .exe
+    fake_electron_exe = tmp_path / "OutlookWorkAssistant.exe"
+    fake_electron_exe.write_bytes(b"MZ-ELECTRON-HOST")
+    fake_desktop = tmp_path / "Desktop"
+    monkeypatch.setenv("OWA_HOST_EXE", str(fake_electron_exe))
+    lnk = create_desktop_shortcut(desktop_dir_override=fake_desktop)
+    assert lnk.is_file()
+    # Read back via ASCII temp copy because WScript.Shell.CreateShortCut uses Win32 ANSI API on 'ợ'
+    ascii_read_copy = fake_desktop / "readback_check.lnk"
+    ascii_read_copy.write_bytes(lnk.read_bytes())
+    import win32com.client
+
+    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(str(ascii_read_copy))
+    assert Path(sc.Targetpath).resolve() == fake_electron_exe.resolve()
+
+    # Verify electron/package.json & electron/main.js exist and configure single-file NSIS one-click .exe bundling backend
+    repo_root = Path(__file__).resolve().parents[1]
+    pkg_json_path = repo_root / "electron" / "package.json"
+    main_js_path = repo_root / "electron" / "main.js"
+    assert pkg_json_path.is_file()
+    assert main_js_path.is_file()
+    pkg = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    assert pkg["build"]["nsis"]["oneClick"] is True
+    assert pkg["build"]["nsis"]["runAfterFinish"] is True
+    assert pkg["build"]["nsis"]["perMachine"] is False
+    extra_froms = [x["from"] for x in pkg["build"]["extraResources"]]
+    assert "../dist/OutlookWorkAssistant" in extra_froms
+
+
+
 
 
 

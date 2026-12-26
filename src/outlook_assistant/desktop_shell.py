@@ -122,7 +122,10 @@ def create_desktop_shortcut(
 
     bundle_dir = resolve_app_bundle_dir()
     if target_path is None:
-        if getattr(sys, "frozen", False):
+        host_exe_env = os.environ.get("OWA_HOST_EXE", "").strip()
+        if host_exe_env and Path(host_exe_env).is_file():
+            target_path = Path(host_exe_env).resolve()
+        elif getattr(sys, "frozen", False):
             target_path = Path(sys.executable).resolve()
         else:
             cand_exe = bundle_dir / "dist" / "OutlookWorkAssistant" / "OutlookWorkAssistant.exe"
@@ -260,6 +263,156 @@ def _bottom_right_popup_coords(width: int = 430, height: int = 330) -> tuple[int
     return (880, 420)
 
 
+def build_electron_bridge_callbacks(
+    bridge_port: int,
+    bridge_token: str,
+) -> dict[str, Any]:
+    """Build native dialog/window callbacks backed by Electron's local main-process HTTP bridge."""
+    base = f"http://127.0.0.1:{int(bridge_port)}"
+
+    def _call_bridge(path: str, payload: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
+        if bridge_port <= 0:
+            return {}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "X-Bridge-Token": bridge_token,
+            },
+            method="POST",
+        )
+        try:
+            with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
+    def _pick_folder(default_dir: str) -> str:
+        res = _call_bridge("/pick-folder", {"default_dir": default_dir}, timeout=300.0)
+        return str(res.get("path") or "")
+
+    def _pick_pst(default_dir: str) -> str:
+        res = _call_bridge("/pick-pst", {"default_dir": default_dir}, timeout=300.0)
+        return str(res.get("path") or "")
+
+    def _show_popup(items: list[dict[str, Any]]) -> None:
+        if items:
+            _call_bridge("/show-popup", {"count": len(items)}, timeout=5.0)
+
+    def _focus_main(email_id: int | None = None) -> None:
+        _call_bridge("/focus-main", {"email_id": email_id}, timeout=5.0)
+
+    return {
+        "pick_folder_fn": _pick_folder,
+        "pick_pst_fn": _pick_pst,
+        "show_popup_fn": _show_popup,
+        "focus_main_fn": _focus_main,
+    }
+
+
+def _is_win32_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0x00000000
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        res = kernel32.WaitForSingleObject(handle, 0)
+        return res != WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _run_headless_backend_for_electron(
+    data_dir: Path,
+    preferred_port: int,
+    parent_pid: int,
+    bridge_port: int,
+    bridge_token: str,
+    smoke_mode: bool = False,
+) -> int:
+    import signal
+
+    cbs = (
+        build_electron_bridge_callbacks(bridge_port, bridge_token)
+        if bridge_port > 0
+        else {
+            "pick_folder_fn": None,
+            "pick_pst_fn": None,
+            "show_popup_fn": None,
+            "focus_main_fn": None,
+        }
+    )
+    app = create_app(
+        data_dir=data_dir,
+        static_dir=resolve_static_dir(),
+        pick_folder_fn=cbs["pick_folder_fn"],
+        pick_pst_fn=cbs["pick_pst_fn"],
+        show_popup_fn=cbs["show_popup_fn"],
+        focus_main_fn=cbs["focus_main_fn"],
+        start_background_scheduler=not smoke_mode,
+    )
+    port = pick_server_port(preferred_port)
+    bg_server = BackgroundUvicornServer(app=app, port=port)
+    bg_server.start(timeout_sec=25.0)
+
+    inst_file = data_dir / "desktop_instance.json"
+    if not smoke_mode:
+        inst_file.write_text(
+            json.dumps(
+                {
+                    "pid": parent_pid if parent_pid > 0 else os.getpid(),
+                    "backend_pid": os.getpid(),
+                    "port": port,
+                    "url": bg_server.base_url,
+                    "shell": "electron",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
+    try:
+        while not stop_event.is_set():
+            if parent_pid > 0 and not _is_win32_pid_alive(parent_pid):
+                break
+            stop_event.wait(2.0)
+        return 0
+    finally:
+        app.state.scheduler.stop()
+        if not smoke_mode:
+            inst_file.unlink(missing_ok=True)
+        bg_server.stop()
+        try:
+            app.state.db.close()
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_args = argv if argv is not None else sys.argv[1:]
     if "--com-worker" in raw_args:
@@ -268,11 +421,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Outlook Work Assistant Desktop App")
     parser.add_argument("--smoke-test", action="store_true", help="Verify startup, WebView2 DOM, and exit cleanly")
     parser.add_argument("--data-dir", type=str, default="", help="Optional custom data directory")
+    parser.add_argument("--backend-server", action="store_true", help="Run embedded FastAPI backend for Electron shell")
+    parser.add_argument("--port", type=int, default=8788, help="Preferred loopback port for backend server")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Parent Electron PID for lifecycle watchdog")
+    parser.add_argument("--electron-bridge-port", type=int, default=0, help="Local Electron RPC bridge port")
+    parser.add_argument("--electron-bridge-token", type=str, default="", help="Local Electron RPC bridge auth token")
     args = parser.parse_args(raw_args)
 
     data_dir = Path(args.data_dir) if args.data_dir else resolve_data_dir()
     ensure_windowed_stdio(data_dir / "logs")
     app_ico_path = ensure_ico_file(data_dir)
+
+    if args.backend_server:
+        return _run_headless_backend_for_electron(
+            data_dir=data_dir,
+            preferred_port=args.port,
+            parent_pid=args.parent_pid,
+            bridge_port=args.electron_bridge_port,
+            bridge_token=args.electron_bridge_token,
+            smoke_mode=args.smoke_test,
+        )
 
     if sys.platform == "win32":
         try:

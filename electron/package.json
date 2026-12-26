@@ -1,0 +1,68 @@
+{
+  "name": "outlook-work-assistant",
+  "productName": "Outlook Work Assistant",
+  "version": "1.0.0",
+  "description": "Trợ Lý Outlook AI — Quản lý Mail, Phân loại Khách hàng & Chống Sót Việc",
+  "main": "main.js",
+  "author": "Outlook Work Assistant",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.vonmax.outlookworkassistant",
+    "productName": "Outlook Work Assistant",
+    "asar": true,
+    "compression": "maximum",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/OutlookWorkAssistant",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../assets/outlook-ai-logo.ico",
+        "to": "outlook-ai-logo.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "../assets/outlook-ai-logo.ico",
+      "signAndEditExecutable": true,
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Trợ Lý Outlook AI",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "OutlookWorkAssistant-Setup-${version}.exe"
+    }
+  }
+}
