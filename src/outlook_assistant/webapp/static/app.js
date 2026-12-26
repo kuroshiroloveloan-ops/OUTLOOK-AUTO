@@ -2047,6 +2047,7 @@
     const titleEl = document.getElementById('custSuggestedEmailsTitle');
     const btnScope = document.getElementById('btnToggleSuggestScope');
     const btnUnassigned = document.getElementById('btnSelectUnassignedOrgEmails');
+    const btnClearPicked = document.getElementById('btnClearPickedRuleValues');
     if (!wrap || !listBox) return;
 
     const mtype = document.getElementById('ruleTypeSelect').value;
@@ -2057,6 +2058,10 @@
     wrap.classList.remove('hidden');
     listBox.replaceChildren();
     const picked = getPickedRuleTokensSet();
+    if (btnClearPicked) {
+      btnClearPicked.disabled = picked.size === 0;
+      btnClearPicked.textContent = picked.size > 0 ? `Bỏ chọn hết (${picked.size})` : 'Bỏ chọn hết';
+    }
 
     if (mtype === 'domain') {
       titleEl.textContent = 'Đề xuất Tên miền @ có sẵn trong hộp thư (bấm để chọn nhanh):';
@@ -2132,7 +2137,13 @@
     document.getElementById('ruleDeptInput').focus();
   });
 
+  document.getElementById('btnClearPickedRuleValues').addEventListener('click', () => {
+    document.getElementById('ruleValueInput').value = '';
+    renderRuleCandidatePills();
+  });
+
   document.getElementById('ruleTypeSelect').addEventListener('change', () => {
+    document.getElementById('ruleValueInput').value = '';
     const mtype = document.getElementById('ruleTypeSelect').value;
     const inp = document.getElementById('ruleValueInput');
     if (mtype === 'email') inp.placeholder = 'Bấm chọn 1 hoặc nhiều email bên dưới (hoặc gõ để lọc)...';
@@ -2306,7 +2317,10 @@
   wireRuleValueAutocomplete();
   wireNewCustDomainAutocomplete();
 
-  document.getElementById('custTargetSelect').addEventListener('change', loadSelectedCustomerRules);
+  document.getElementById('custTargetSelect').addEventListener('change', () => {
+    document.getElementById('ruleValueInput').value = '';
+    loadSelectedCustomerRules();
+  });
 
   document.getElementById('editSelectedCustType').addEventListener('change', async (e) => {
     const cid = Number(document.getElementById('custTargetSelect').value);

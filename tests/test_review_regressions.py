@@ -1820,6 +1820,7 @@ def test_customer_candidate_emails_suggestion_and_multi_email_rule_save(tmp_path
     html_txt = client.get("/").text
     assert 'id="ruleValueSuggest"' in html_txt
     assert 'id="custSuggestedEmailsList"' in html_txt
+    assert 'id="btnClearPickedRuleValues"' in html_txt
 
     db: Database = app.state.db
     acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
