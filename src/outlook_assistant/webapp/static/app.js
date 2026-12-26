@@ -43,6 +43,8 @@
     composeGroupId: null,
     cqsActiveTab: 'groups',
     didAutoSyncOutlookGroups: false,
+    selectedCustDetail: null,
+    ruleSuggestAllScope: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -1945,7 +1947,9 @@
     if (!cid) return;
     const data = await api(`/api/customers/${cid}`);
     const cust = data.customer || {};
+    state.selectedCustDetail = cust;
     document.getElementById('editSelectedCustType').value = cust.entity_type || 'customer';
+    renderRuleCandidatePills();
 
     const rules = cust.rules || [];
     if (!rules.length) {
@@ -1971,6 +1975,336 @@
       box.appendChild(chip);
     }
   }
+
+  function getPickedRuleTokensSet() {
+    return new Set(parseEmailTokens(document.getElementById('ruleValueInput').value).map((x) => x.toLowerCase()));
+  }
+
+  function toggleRuleValueToken(token) {
+    const clean = String(token || '').trim().toLowerCase();
+    if (!clean) return;
+    const mtype = document.getElementById('ruleTypeSelect').value;
+    if (mtype === 'subject_keyword') {
+      document.getElementById('ruleValueInput').value = clean;
+      return;
+    }
+    const cur = parseEmailTokens(document.getElementById('ruleValueInput').value);
+    const idx = cur.findIndex((x) => x.toLowerCase() === clean);
+    if (idx >= 0) cur.splice(idx, 1);
+    else cur.push(clean);
+    document.getElementById('ruleValueInput').value = cur.join('; ');
+    renderRuleCandidatePills();
+  }
+
+  function getAllCandidateEmailsForRulePicker() {
+    const cust = state.selectedCustDetail || {};
+    const orgCands = cust.candidate_emails || [];
+    if (!state.ruleSuggestAllScope) return orgCands;
+
+    const merged = [...orgCands];
+    const seen = new Set(orgCands.map((x) => x.email.toLowerCase()));
+    for (const ct of state.contacts) {
+      const em = String(ct.email || '').toLowerCase();
+      if (em && !seen.has(em)) {
+        seen.add(em);
+        merged.push({
+          email: em,
+          name: ct.name || '',
+          domain: em.split('@')[1] || '',
+          count: ct.interaction_count || 1,
+          department: ct.department || '',
+        });
+      }
+    }
+    return merged;
+  }
+
+  function getAllCandidateDomainsForRulePicker() {
+    const cust = state.selectedCustDetail || {};
+    const orgDoms = cust.candidate_domains || [];
+    const seen = new Set(orgDoms.map((d) => d.domain));
+    const out = [...orgDoms];
+    const counts = {};
+    for (const ct of state.contacts) {
+      const em = String(ct.email || '').toLowerCase();
+      if (em.includes('@')) {
+        const d = em.split('@')[1];
+        counts[d] = (counts[d] || 0) + 1;
+      }
+    }
+    for (const [d, cnt] of Object.entries(counts).sort((a, b) => b[1] - a[1])) {
+      if (!seen.has(d)) {
+        seen.add(d);
+        out.push({ domain: d, count: cnt, is_org_domain: false });
+      }
+    }
+    return out;
+  }
+
+  function renderRuleCandidatePills() {
+    const wrap = document.getElementById('custSuggestedEmailsWrap');
+    const listBox = document.getElementById('custSuggestedEmailsList');
+    const titleEl = document.getElementById('custSuggestedEmailsTitle');
+    const btnScope = document.getElementById('btnToggleSuggestScope');
+    const btnUnassigned = document.getElementById('btnSelectUnassignedOrgEmails');
+    if (!wrap || !listBox) return;
+
+    const mtype = document.getElementById('ruleTypeSelect').value;
+    if (mtype === 'subject_keyword') {
+      wrap.classList.add('hidden');
+      return;
+    }
+    wrap.classList.remove('hidden');
+    listBox.replaceChildren();
+    const picked = getPickedRuleTokensSet();
+
+    if (mtype === 'domain') {
+      titleEl.textContent = 'Đề xuất Tên miền @ có sẵn trong hộp thư (bấm để chọn nhanh):';
+      btnScope.classList.add('hidden');
+      btnUnassigned.classList.add('hidden');
+      const doms = getAllCandidateDomainsForRulePicker().slice(0, 40);
+      if (!doms.length) {
+        listBox.appendChild(mkEl('span', 'helper-text', 'Chưa có tên miền nào trong danh sách mail.'));
+        return;
+      }
+      for (const d of doms) {
+        const isPicked = picked.has(d.domain.toLowerCase());
+        const chip = mkEl(
+          'button',
+          'chip clickable suggest-mail-chip' + (isPicked ? ' is-picked' : (d.is_org_domain ? ' chip-teal' : '')),
+          `${isPicked ? '✓ ' : '@'}${d.domain} (${d.count})`
+        );
+        chip.type = 'button';
+        chip.addEventListener('click', () => toggleRuleValueToken(d.domain));
+        listBox.appendChild(chip);
+      }
+      return;
+    }
+
+    // mtype === 'email'
+    btnScope.classList.remove('hidden');
+    btnUnassigned.classList.remove('hidden');
+    btnScope.textContent = state.ruleSuggestAllScope ? 'Chỉ hiện mail đơn vị này' : 'Xem mọi mail hộp thư';
+    titleEl.textContent = state.ruleSuggestAllScope
+      ? 'Tất cả địa chỉ Email trong hộp thư (bấm tích chọn 1 hoặc nhiều mail):'
+      : 'Đề xuất nhanh các Email thuộc đơn vị đang chọn (bấm tích chọn 1 hoặc nhiều mail):';
+
+    const items = getAllCandidateEmailsForRulePicker();
+    if (!items.length) {
+      listBox.appendChild(
+        mkEl('span', 'helper-text', 'Chưa có mail gợi ý riêng cho đơn vị này — hãy bấm "Xem mọi mail hộp thư" ở góc phải.')
+      );
+      return;
+    }
+
+    for (const it of items.slice(0, 80)) {
+      const addr = it.email.toLowerCase();
+      const isPicked = picked.has(addr);
+      const deptSuffix = it.department ? ` • ${it.department}` : '';
+      const label = `${isPicked ? '✓ ' : ''}${addr}${deptSuffix}`;
+      const cls = 'chip clickable suggest-mail-chip' + (isPicked ? ' is-picked' : (it.department ? ' chip-dept' : ''));
+      const chip = mkEl('button', cls, label);
+      chip.type = 'button';
+      chip.title = `${it.name ? it.name + ' <' + addr + '>' : addr} (${it.count || 1} lần xuất hiện)` +
+        (it.department ? ` — Đang ở: ${it.department}` : ' — Chưa gắn bộ phận');
+      chip.addEventListener('click', () => toggleRuleValueToken(addr));
+      listBox.appendChild(chip);
+    }
+  }
+
+  document.getElementById('btnToggleSuggestScope').addEventListener('click', () => {
+    state.ruleSuggestAllScope = !state.ruleSuggestAllScope;
+    renderRuleCandidatePills();
+  });
+
+  document.getElementById('btnSelectUnassignedOrgEmails').addEventListener('click', () => {
+    const orgCands = ((state.selectedCustDetail || {}).candidate_emails || []).filter((x) => !x.department);
+    if (!orgCands.length) {
+      showToast('Tất cả email của đơn vị này đều đã được gắn Bộ phận.');
+      return;
+    }
+    document.getElementById('ruleTypeSelect').value = 'email';
+    document.getElementById('ruleValueInput').value = appendUniqueRecipients(
+      document.getElementById('ruleValueInput').value,
+      orgCands.map((x) => x.email)
+    );
+    renderRuleCandidatePills();
+    document.getElementById('ruleDeptInput').focus();
+  });
+
+  document.getElementById('ruleTypeSelect').addEventListener('change', () => {
+    const mtype = document.getElementById('ruleTypeSelect').value;
+    const inp = document.getElementById('ruleValueInput');
+    if (mtype === 'email') inp.placeholder = 'Bấm chọn 1 hoặc nhiều email bên dưới (hoặc gõ để lọc)...';
+    else if (mtype === 'domain') inp.placeholder = 'Bấm chọn tên miền @ bên dưới (VD: dhslogistics.vn)...';
+    else inp.placeholder = 'Nhập từ khóa trên tiêu đề (VD: TPV-VM, HARMAN)...';
+    renderRuleCandidatePills();
+  });
+
+  function wireRuleValueAutocomplete() {
+    const inp = document.getElementById('ruleValueInput');
+    const drop = document.getElementById('ruleValueSuggest');
+    if (!inp || !drop) return;
+
+    const closeDrop = () => drop.classList.add('hidden');
+
+    const renderDrop = () => {
+      const mtype = document.getElementById('ruleTypeSelect').value;
+      if (mtype === 'subject_keyword') {
+        closeDrop();
+        return;
+      }
+      const parts = inp.value.split(/[;,]/);
+      const lastTok = (parts[parts.length - 1] || '').trim().toLowerCase();
+      const picked = getPickedRuleTokensSet();
+
+      drop.replaceChildren();
+      if (mtype === 'domain') {
+        const doms = getAllCandidateDomainsForRulePicker()
+          .filter((d) => !lastTok || d.domain.toLowerCase().includes(lastTok))
+          .slice(0, 20);
+        if (!doms.length) {
+          closeDrop();
+          return;
+        }
+        for (const d of doms) {
+          const btn = mkEl('button', 'contact-suggest-item');
+          btn.type = 'button';
+          const isPicked = picked.has(d.domain.toLowerCase());
+          btn.append(
+            mkEl('strong', '', `${isPicked ? '✓ ' : '@'}${d.domain}`),
+            mkEl('span', 'helper-text', `${d.count} mail${d.is_org_domain ? ' • Đơn vị này' : ''}`)
+          );
+          btn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean);
+            inp.value = appendUniqueRecipients(prefix.join('; '), [d.domain]) + '; ';
+            renderRuleCandidatePills();
+            closeDrop();
+          });
+          drop.appendChild(btn);
+        }
+        drop.classList.remove('hidden');
+        return;
+      }
+
+      // mtype === 'email': combine selected org candidates + all mailbox contacts
+      const orgList = (state.selectedCustDetail || {}).candidate_emails || [];
+      const seen = new Set();
+      const combined = [];
+      for (const x of orgList) {
+        seen.add(x.email.toLowerCase());
+        combined.push({ ...x, isOrg: true });
+      }
+      for (const ct of state.contacts) {
+        const em = String(ct.email || '').toLowerCase();
+        if (em && !seen.has(em)) {
+          seen.add(em);
+          combined.push({
+            email: em,
+            name: ct.name || '',
+            count: ct.interaction_count || 1,
+            department: ct.department || '',
+            company_name: ct.company_name || '',
+            isOrg: false,
+          });
+        }
+      }
+
+      const matches = combined
+        .filter(
+          (c) =>
+            !lastTok ||
+            c.email.includes(lastTok) ||
+            String(c.name || '').toLowerCase().includes(lastTok) ||
+            String(c.department || '').toLowerCase().includes(lastTok) ||
+            String(c.company_name || '').toLowerCase().includes(lastTok)
+        )
+        .slice(0, 25);
+
+      if (!matches.length) {
+        closeDrop();
+        return;
+      }
+
+      for (const c of matches) {
+        const btn = mkEl('button', 'contact-suggest-item');
+        btn.type = 'button';
+        const isPicked = picked.has(c.email);
+        const disp = c.name && c.name.toLowerCase() !== c.email ? `${c.name} <${c.email}>` : c.email;
+        const rightMeta = [
+          c.isOrg ? 'Đơn vị này' : c.company_name,
+          c.department || '',
+        ].filter(Boolean).join(' • ');
+        btn.append(
+          mkEl('span', '', `${isPicked ? '✓ ' : ''}${disp}`),
+          mkEl('span', c.department ? 'chip chip-dept' : 'helper-text', rightMeta || `${c.count || 1} mail`)
+        );
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean);
+          inp.value = appendUniqueRecipients(prefix.join('; '), [c.email]) + '; ';
+          renderRuleCandidatePills();
+          renderDrop();
+        });
+        drop.appendChild(btn);
+      }
+      drop.classList.remove('hidden');
+    };
+
+    inp.addEventListener('focus', renderDrop);
+    inp.addEventListener('click', renderDrop);
+    inp.addEventListener('input', () => {
+      renderRuleCandidatePills();
+      renderDrop();
+    });
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeDrop();
+    });
+    inp.addEventListener('blur', () => setTimeout(closeDrop, 160));
+  }
+
+  function wireNewCustDomainAutocomplete() {
+    const inp = document.getElementById('newCustDomainInput');
+    const drop = document.getElementById('newCustDomainSuggest');
+    if (!inp || !drop) return;
+    const closeDrop = () => drop.classList.add('hidden');
+    const renderDrop = () => {
+      const q = inp.value.trim().toLowerCase().replace(/^@/, '');
+      const doms = getAllCandidateDomainsForRulePicker()
+        .filter((d) => !q || d.domain.toLowerCase().includes(q))
+        .slice(0, 15);
+      if (!doms.length) {
+        closeDrop();
+        return;
+      }
+      drop.replaceChildren();
+      for (const d of doms) {
+        const btn = mkEl('button', 'contact-suggest-item');
+        btn.type = 'button';
+        btn.append(mkEl('strong', '', `@${d.domain}`), mkEl('span', 'helper-text', `${d.count} mail`));
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          inp.value = d.domain;
+          if (!document.getElementById('newCustNameInput').value.trim()) {
+            document.getElementById('newCustNameInput').value = d.domain.split('.')[0].toUpperCase();
+          }
+          closeDrop();
+        });
+        drop.appendChild(btn);
+      }
+      drop.classList.remove('hidden');
+    };
+    inp.addEventListener('focus', renderDrop);
+    inp.addEventListener('input', renderDrop);
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeDrop();
+    });
+    inp.addEventListener('blur', () => setTimeout(closeDrop, 160));
+  }
+
+  wireRuleValueAutocomplete();
+  wireNewCustDomainAutocomplete();
 
   document.getElementById('custTargetSelect').addEventListener('change', loadSelectedCustomerRules);
 
@@ -2029,10 +2363,10 @@
     const mval = document.getElementById('ruleValueInput').value.trim();
     const dept = document.getElementById('ruleDeptInput').value.trim();
     if (!cid || !mval) {
-      showToast('Vui lòng chọn Đơn vị và nhập Email / Tên miền / Từ khóa cần gắn quy tắc.');
+      showToast('Vui lòng chọn Đơn vị và bấm chọn (hoặc nhập) ít nhất 1 Email / Tên miền / Từ khóa.');
       return;
     }
-    await api(`/api/customers/${cid}/rules`, {
+    const res = await api(`/api/customers/${cid}/rules`, {
       method: 'POST',
       json: { match_type: mtype, match_value: mval, department: dept, reapply: true },
     });
@@ -2041,7 +2375,12 @@
     await refreshCenterPane(true);
     if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
     await loadContactsGroupsAndQuickSteps();
-    showToast(dept ? `Đã lưu quy tắc & gắn vào "${dept}"!` : 'Đã lưu quy tắc phân loại & cập nhật hộp thư!');
+    const cnt = res.added_count || 1;
+    showToast(
+      dept
+        ? `Đã lưu ${cnt} quy tắc & gắn vào "${dept}"!`
+        : `Đã lưu ${cnt} quy tắc phân loại & cập nhật hộp thư!`
+    );
   });
 
   document.getElementById('btnExecuteMerge').addEventListener('click', async () => {

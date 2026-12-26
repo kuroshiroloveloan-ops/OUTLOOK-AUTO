@@ -684,9 +684,10 @@
                 </select>
                 <input type="text" id="newCustNameInput" placeholder="Tên đơn vị (VD: DHSLOGISTICS)" style="flex:1;min-width:0;">
               </div>
-              <div style="display:flex;gap:6px;min-width:0;">
-                <input type="text" id="newCustDomainInput" placeholder="Tên miền @ (VD: dhslogistics.vn)" style="flex:1;min-width:0;">
+              <div style="display:flex;gap:6px;min-width:0;position:relative;">
+                <input type="text" id="newCustDomainInput" placeholder="Tên miền @ (Bấm chọn hoặc gõ)" autocomplete="off" style="flex:1;min-width:0;">
                 <button type="button" class="btn btn-sm btn-primary" id="btnCreateCustomer">Tạo đơn vị</button>
+                <div id="newCustDomainSuggest" class="contact-suggest-dropdown hidden"></div>
               </div>
             </div>
           </div>
@@ -701,10 +702,22 @@
                 <option value="subject_keyword">Theo từ khóa trên Tiêu đề (Mã khách / Dự án / Chứng từ)</option>
               </select>
             </div>
-            <div class="field">
-              <label for="ruleValueInput">Giá trị khớp (Email / Tên miền / Từ khóa)</label>
-              <input type="text" id="ruleValueInput" placeholder="VD: buyer@estec.com hoặc dhslogistics.vn">
+            <div class="field" style="position:relative;">
+              <label for="ruleValueInput">Giá trị khớp (Bấm chọn nhanh hoặc chọn nhiều mail cùng lúc)</label>
+              <input type="text" id="ruleValueInput" placeholder="Bấm vào đây hoặc tích chọn email bên dưới..." autocomplete="off">
+              <div id="ruleValueSuggest" class="contact-suggest-dropdown hidden"></div>
             </div>
+          </div>
+
+          <div id="custSuggestedEmailsWrap" class="suggested-emails-box">
+            <div class="suggested-emails-hdr">
+              <span id="custSuggestedEmailsTitle">Đề xuất nhanh từ danh sách mail của đơn vị này (bấm tích chọn 1 hoặc nhiều mail):</span>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-xs" id="btnSelectUnassignedOrgEmails">Chọn hết mail chưa chia BP</button>
+                <button type="button" class="btn btn-xs" id="btnToggleSuggestScope">Xem mọi mail hộp thư</button>
+              </div>
+            </div>
+            <div id="custSuggestedEmailsList" class="suggested-emails-list"></div>
           </div>
 
           <div class="field" style="margin-top:8px;">

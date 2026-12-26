@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import re
 import threading
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -690,6 +691,14 @@ def create_app(
         cust = db.get_customer(customer_id)
         if not cust:
             raise HTTPException(404, "Không tìm thấy khách hàng.")
+        s = load_settings(data_dir)
+        cand_emails, cand_domains = db.list_customer_candidate_emails(
+            customer_id=customer_id,
+            internal_domains=s.internal_domains,
+            my_emails=s.my_emails,
+        )
+        cust["candidate_emails"] = cand_emails
+        cust["candidate_domains"] = cand_domains
         return {"ok": True, "customer": cust}
 
     @app.post("/api/customers")
@@ -770,17 +779,34 @@ def create_app(
     @app.post("/api/customers/{customer_id}/rules")
     def api_add_customer_rule(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         mtype = str(payload.get("match_type") or "email")
-        mval = str(payload.get("match_value") or "").strip().lower()
+        raw_val = str(payload.get("match_value") or "").strip()
+        extra_vals = [str(v).strip() for v in (payload.get("match_values") or []) if str(v).strip()]
         dept = str(payload.get("department") or "").strip()
-        if not mval:
+
+        values: list[str] = []
+        if mtype in ("email", "domain"):
+            tokens = [t.strip().lower() for t in re.split(r"[;,]+", raw_val) if t.strip()]
+            tokens.extend([v.lower() for v in extra_vals])
+            for tok in tokens:
+                if tok not in values:
+                    values.append(tok)
+        else:
+            if raw_val:
+                values.append(raw_val.lower())
+            for v in extra_vals:
+                if v.lower() not in values:
+                    values.append(v.lower())
+
+        if not values:
             raise HTTPException(400, "Giá trị quy tắc không được để trống.")
-        rid = db.add_customer_rule(customer_id, mtype, mval, department=dept)
+
+        rule_ids = [db.add_customer_rule(customer_id, mtype, val, department=dept) for val in values]
         if payload.get("reapply", True):
             s = load_settings(data_dir)
             reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
             recompute_thread_states_and_sla_tasks(db, s)
             bus.publish("counts_updated", db.get_dashboard_counts())
-        return {"ok": True, "rule_id": rid}
+        return {"ok": True, "rule_id": rule_ids[0], "rule_ids": rule_ids, "added_count": len(rule_ids)}
 
     @app.delete("/api/customer-rules/{rule_id}")
     def api_delete_customer_rule(rule_id: int) -> dict[str, Any]:

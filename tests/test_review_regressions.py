@@ -1805,6 +1805,95 @@ def test_task_board_year_rollover_cc_filter_archive_cutoff_and_dedup(tmp_path: P
     db.close()
 
 
+def test_customer_candidate_emails_suggestion_and_multi_email_rule_save(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'id="ruleValueSuggest"' in html_txt
+    assert 'id="custSuggestedEmailsList"' in html_txt
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_estec = db.upsert_customer("ESTEC", primary_domain="estec.example.com", entity_type="customer")
+    c_firm = db.upsert_customer("FIRM INTERNAL", primary_domain="firm.com.cn", entity_type="internal")
+    db.add_customer_rule(c_firm, "domain", "firm.com.cn")
+
+    db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="cand-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="201",
+            internet_msg_id="<c201@estec.example.com>",
+            in_reply_to="",
+            conversation_topic="PO & Shipping",
+            subject="PO & Shipping",
+            sender_name="Buyer One",
+            sender_email="buyer1@estec.example.com",
+            to_recipients=[
+                {"name": "Sales1", "email": "sales1@firm.vn"},
+                {"name": "Sales3", "email": "sales3@firm.vn"},
+            ],
+            cc_recipients=[
+                {"name": "Estec Docs", "email": "docs@estec.example.com"},
+                {"name": "Sales2", "email": "sales2@firm.vn"},
+                {"name": "Customs", "email": "customs@firm.vn"},
+                {"name": "Lulu CN", "email": "lulu@firm.com.cn"},
+            ],
+            received_at_iso="2026-12-26T02:00:00Z",
+        ),
+        c_estec,
+        "inbound",
+        True,
+        normalize_thread_key("PO & Shipping", c_estec),
+    )
+    db.harvest_contacts_from_emails(["sales3@firm.vn"])
+
+    # 1. GET /api/customers/{c_estec} returns candidate_emails for ESTEC without typing
+    estec_detail = client.get(f"/api/customers/{c_estec}").json()["customer"]
+    estec_addrs = [x["email"] for x in estec_detail["candidate_emails"]]
+    assert "buyer1@estec.example.com" in estec_addrs
+    assert "docs@estec.example.com" in estec_addrs
+
+    # 2. GET /api/customers/{c_firm} (entity_type='internal') automatically includes internal colleague emails (@firm.vn & @firm.com.cn)!
+    firm_detail = client.get(f"/api/customers/{c_firm}").json()["customer"]
+    firm_addrs = [x["email"] for x in firm_detail["candidate_emails"]]
+    assert "sales1@firm.vn" in firm_addrs
+    assert "sales2@firm.vn" in firm_addrs
+    assert "customs@firm.vn" in firm_addrs
+    assert "lulu@firm.com.cn" in firm_addrs
+
+    # 3. POST /api/customers/{c_firm}/rules accepts multiple semicolon-separated picked emails in 1 click!
+    r_multi = client.post(
+        f"/api/customers/{c_firm}/rules",
+        json={
+            "match_type": "email",
+            "match_value": "sales1@firm.vn; sales2@firm.vn",
+            "department": "BP Kinh doanh",
+            "reapply": True,
+        },
+    )
+    assert r_multi.status_code == 200
+    assert r_multi.json()["added_count"] == 2
+
+    firm_after = client.get(f"/api/customers/{c_firm}").json()["customer"]
+    rule_map = {r["match_value"]: r["department"] for r in firm_after["rules"] if r["match_type"] == "email"}
+    assert rule_map["sales1@firm.vn"] == "BP Kinh doanh"
+    assert rule_map["sales2@firm.vn"] == "BP Kinh doanh"
+
+
+
 
 
 

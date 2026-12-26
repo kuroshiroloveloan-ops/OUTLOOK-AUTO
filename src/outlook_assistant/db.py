@@ -785,6 +785,142 @@ class Database:
             ]
             return d
 
+    def list_customer_candidate_emails(
+        self,
+        customer_id: int,
+        internal_domains: list[str] | None = None,
+        my_emails: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Discover candidate email addresses and domains from synced mail history for rapid 1-click rule assignment."""
+        my_set = {str(e).strip().lower() for e in (my_emails or []) if str(e).strip()}
+        int_doms = {str(d).strip().lower().lstrip("@") for d in (internal_domains or []) if str(d).strip()}
+        for me in my_set:
+            if "@" in me:
+                int_doms.add(me.split("@", 1)[1])
+
+        with self._lock:
+            c_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            if not c_row:
+                return ([], [])
+            etype = str(c_row["entity_type"] or "customer")
+            pdom = str(c_row["primary_domain"] or "").strip().lower().lstrip("@")
+
+            rule_rows = self._conn.execute("SELECT * FROM customer_rules").fetchall()
+            target_doms: set[str] = set()
+            if pdom:
+                target_doms.add(pdom)
+            email_rule_map: dict[str, tuple[int, str]] = {}
+            for r in rule_rows:
+                rcid = int(r["customer_id"])
+                mtype = str(r["match_type"])
+                mval = str(r["match_value"] or "").strip().lower()
+                if rcid == customer_id and mtype == "domain" and mval:
+                    target_doms.add(mval.lstrip("@"))
+                elif mtype == "email" and mval:
+                    email_rule_map[mval] = (rcid, str(r["department"] or ""))
+
+            if etype == "internal":
+                target_doms |= int_doms
+
+            cand_map: dict[str, dict[str, Any]] = {}
+            dom_counts: dict[str, int] = {}
+
+            def _add_candidate(addr_raw: str, name_raw: str, weight: int = 1, from_this_org: bool = False) -> None:
+                addr = (addr_raw or "").strip().lower()
+                if not addr or "@" not in addr:
+                    return
+                dom = addr.split("@", 1)[1]
+                dom_counts[dom] = dom_counts.get(dom, 0) + max(1, weight)
+
+                if etype != "internal" and (addr in my_set or dom in int_doms):
+                    # Do not suggest user's own internal colleagues under an external Customer/Supplier
+                    return
+
+                matches_org_dom = dom in target_doms
+                ruled_info = email_rule_map.get(addr)
+                ruled_for_this = ruled_info is not None and ruled_info[0] == customer_id
+                if not (from_this_org or matches_org_dom or ruled_for_this):
+                    return
+
+                item = cand_map.get(addr)
+                if item is None:
+                    item = {
+                        "email": addr,
+                        "name": "",
+                        "domain": dom,
+                        "count": 0,
+                        "department": ruled_info[1] if ruled_for_this else "",
+                        "matches_domain": matches_org_dom,
+                    }
+                    cand_map[addr] = item
+                item["count"] += max(1, weight)
+                clean_n = (name_raw or "").strip().strip("'\"")
+                if clean_n and clean_n.lower() != addr and len(clean_n) > len(item["name"]):
+                    item["name"] = clean_n
+
+            # 1. Pull from harvested contacts table
+            for ct in self._conn.execute("SELECT * FROM contacts").fetchall():
+                ct_cid = int(ct["customer_id"]) if ct["customer_id"] is not None else None
+                _add_candidate(
+                    str(ct["email"] or ""),
+                    str(ct["name"] or ""),
+                    weight=int(ct["interaction_count"] or 1),
+                    from_this_org=(ct_cid == customer_id),
+                )
+
+            # 2. Pull directly from emails (sender + To/CC recipients) so even unharvested or internal colleagues appear
+            if etype == "internal":
+                em_rows = self._conn.execute(
+                    "SELECT sender_name, sender_email, recipients_json, customer_id FROM emails"
+                ).fetchall()
+            else:
+                em_rows = self._conn.execute(
+                    "SELECT sender_name, sender_email, recipients_json, customer_id FROM emails WHERE customer_id = ?",
+                    (customer_id,),
+                ).fetchall()
+
+            for er in em_rows:
+                er_cid = int(er["customer_id"]) if er["customer_id"] is not None else None
+                is_direct_org_mail = (er_cid == customer_id) and (etype != "internal")
+                _add_candidate(
+                    str(er["sender_email"] or ""),
+                    str(er["sender_name"] or ""),
+                    weight=1,
+                    from_this_org=is_direct_org_mail,
+                )
+                try:
+                    recips = json.loads(er["recipients_json"] or "{}")
+                except Exception:
+                    recips = {}
+                for bucket in ("to", "cc"):
+                    for p in recips.get(bucket) or []:
+                        p_em = str(p.get("email") or "").strip().lower()
+                        if not p_em or "@" not in p_em:
+                            continue
+                        p_dom = p_em.split("@", 1)[1]
+                        # On external customer threads, include recipients matching target_doms (or all non-internal if no target_doms yet)
+                        allow_recip = (p_dom in target_doms) or (not target_doms and etype != "internal" and p_dom not in int_doms)
+                        _add_candidate(p_em, str(p.get("name") or ""), weight=1, from_this_org=allow_recip)
+
+            candidates = sorted(
+                cand_map.values(),
+                key=lambda x: (
+                    0 if not x["department"] else 1,
+                    0 if x["matches_domain"] else 1,
+                    -int(x["count"]),
+                    x["email"],
+                ),
+            )
+            domains_out = [
+                {"domain": d, "count": cnt, "is_org_domain": d in target_doms}
+                for d, cnt in sorted(
+                    dom_counts.items(),
+                    key=lambda kv: (0 if kv[0] in target_doms else 1, -kv[1], kv[0]),
+                )
+                if (etype == "internal" or d not in int_doms)
+            ][:60]
+            return (candidates[:120], domains_out)
+
     def update_customer(
         self,
         customer_id: int,
@@ -2168,6 +2304,12 @@ class Database:
                 for r in self._conn.execute("SELECT id, display_name, entity_type, default_department, primary_domain FROM customers").fetchall()
             }
             dom_to_cust = {meta[3]: cid for cid, meta in cust_meta.items() if meta[3]}
+            for dr in self._conn.execute(
+                "SELECT customer_id, match_value FROM customer_rules WHERE match_type = 'domain'"
+            ).fetchall():
+                dval = str(dr["match_value"] or "").strip().lower().lstrip("@")
+                if dval:
+                    dom_to_cust[dval] = int(dr["customer_id"])
 
             rows = self._conn.execute(
                 "SELECT sender_name, sender_email, recipients_json, customer_id, department, direction FROM emails"

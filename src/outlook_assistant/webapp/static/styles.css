@@ -605,6 +605,49 @@ dialog::backdrop {
   background: var(--color-primary-soft);
 }
 
+.suggested-emails-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-primary-border);
+  background: var(--color-surface-alt);
+}
+
+.suggested-emails-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-fg-secondary);
+}
+
+.suggested-emails-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 108px;
+  overflow-y: auto;
+}
+
+.suggest-mail-chip {
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.suggest-mail-chip:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.suggest-mail-chip.is-picked {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #ffffff;
+}
+
 .customer-filter-wrap input {
   width: 100%;
   height: 30px;
