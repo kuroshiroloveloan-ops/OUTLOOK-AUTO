@@ -36,15 +36,9 @@ def main() -> None:
     }
 
     notes = (
-        f"## Trợ Lý Outlook AI ({tag}) — Bản tự động xuất bản mới nhất từ nhánh `main`\n\n"
-        "### Tải về & Sử dụng ngay (Chọn 1 trong 2 file `.exe` bên dưới):\n"
-        "1. **`OutlookWorkAssistant-Setup.exe` *(Khuyên dùng)***: Tải 1 file duy nhất này về và **nhấp đúp mở là tự cài đặt, tự tạo biểu tượng ngoài màn hình Desktop & Start Menu và tự bật ứng dụng chạy luôn ngay lập tức** (không cần quyền Admin, không cần tải thêm bất kỳ thư viện nào).\n"
-        "2. **`OutlookWorkAssistant-Portable.exe` *(Bản chạy trực tiếp không cài đặt)***: 1 file `.exe` độc lập duy nhất đã nhúng sẵn toàn bộ Node + Electron + Giao diện + Bộ xử lý Outlook/Python và quy tắc Khách hàng/Bộ phận chung — để ở đâu bấm mở chạy luôn ở đó.\n\n"
-        "### Cập nhật tự động cho máy đã cài từ trước:\n"
-        f"- Trên các máy đã mở sẵn phần mềm, chỉ cần bấm nút **`Cập nhật`** trên thanh công cụ là phần mềm tự tải bản `{tag}` này về nâng cấp và khởi động lại ngay (giữ nguyên 100% cấu hình & lịch sử mail, đồng thời tự động gộp bổ sung các quy tắc Khách hàng / Bộ phận mới).\n\n"
-        "### Thông tin kiểm tra tệp:\n"
-        f"- **`OutlookWorkAssistant-Setup.exe`**: `{setup_size / (1024 * 1024):.2f} MB` — SHA-256: `{setup_sha}`\n"
-        f"- **`OutlookWorkAssistant-Portable.exe`**: `{port_size / (1024 * 1024):.2f} MB` — SHA-256-PORTABLE: `{port_sha}`\n"
+        f"Phiên bản mới: **{tag}**\n\n"
+        f"- `OutlookWorkAssistant-Setup.exe` ({setup_size / (1024 * 1024):.1f} MB) — SHA-256: `{setup_sha}`\n"
+        f"- `OutlookWorkAssistant-Portable.exe` ({port_size / (1024 * 1024):.1f} MB) — SHA-256-PORTABLE: `{port_sha}`\n"
     )
 
     with httpx.Client(timeout=httpx.Timeout(600.0, connect=30.0), follow_redirects=True) as client:

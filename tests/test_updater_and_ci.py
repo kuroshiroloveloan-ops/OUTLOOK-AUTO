@@ -402,3 +402,26 @@ def test_dual_portable_and_setup_exe_targets_and_1366_topbar_no_overflow(tmp_pat
     js_txt = client.get("/static/app.js").text
     assert "Có bản mới v${info.latest_version}!" not in js_txt
 
+
+def test_minimal_direct_update_ui_removes_release_notes_clutter(tmp_path: Path) -> None:
+    save_settings(tmp_path, AppSettings(onboarding_completed=True))
+    client = TestClient(create_app(data_dir=tmp_path))
+
+    html_txt = client.get("/").text
+    # Essential direct-update elements remain
+    assert 'id="btnCheckAppUpdate"' in html_txt
+    assert 'id="updateDialog"' in html_txt
+    assert 'id="btnStartSelfUpdate"' in html_txt
+    assert 'id="updProgressWrap"' in html_txt
+
+    # Verbose release-notes & multi-card clutter MUST NOT exist in UI
+    assert "updNotesWrap" not in html_txt
+    assert "updReleaseNotesBox" not in html_txt
+    assert "Thông tin bản phát hành mới nhất" not in html_txt
+    assert "update-safe-note" not in html_txt
+
+    js_txt = client.get("/static/app.js").text
+    assert "info.release_notes" not in js_txt
+    assert "startDirectSelfUpdate" in js_txt
+
+

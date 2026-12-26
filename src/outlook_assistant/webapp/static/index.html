@@ -1416,53 +1416,30 @@
     <div id="attPreviewBody" class="att-preview-body"></div>
   </dialog>
 
-  <!-- 13. In-App 1-Click Self-Update Dialog (GitHub Releases Auto-Download & Restart) -->
-  <dialog id="updateDialog" closedby="any" aria-labelledby="updateDialogTitle">
+  <!-- 13. Minimal Direct 1-Click Self-Update Dialog -->
+  <dialog id="updateDialog" closedby="any" aria-labelledby="updateDialogTitle" style="max-width:430px;">
     <div class="dialog-header">
-      <h1 id="updateDialogTitle">Kiểm Tra &amp; Cập Nhật Phiên Bản Mới</h1>
+      <h1 id="updateDialogTitle">Cập Nhật Phiên Bản Mới</h1>
       <button type="button" class="btn btn-sm" data-close-dialog="updateDialog">Đóng</button>
     </div>
     <div class="dialog-body">
-      <div class="form-grid">
-        <div class="update-version-grid">
-          <div class="update-ver-card">
-            <div class="helper-text">Phiên bản đang chạy trên máy</div>
-            <div class="update-ver-num" id="updCurrentVersionLabel">v1.1.0</div>
-          </div>
-          <div class="update-ver-card is-latest">
-            <div class="helper-text">Phiên bản mới nhất trên GitHub</div>
-            <div class="update-ver-num" id="updLatestVersionLabel">Đang kiểm tra...</div>
-          </div>
-        </div>
-
-        <div class="update-status-banner" id="updStatusBanner">
-          Đang kết nối tới GitHub Releases để kiểm tra bản dựng mới nhất...
-        </div>
-
-        <div class="update-safe-note">
-          <strong>✓ An toàn dữ liệu 100%:</strong> Quá trình nâng cấp giữ nguyên toàn bộ tài khoản hộp thư, quy tắc phân loại Khách hàng / Bộ phận, Mail Quan Trọng, nhắc hẹn và lịch sử email đã đồng bộ trên máy.
-        </div>
-
-        <div id="updNotesWrap" class="card hidden" style="padding:9px 12px;">
-          <div style="font-size:12px;font-weight:700;margin-bottom:4px;color:var(--color-fg-secondary);">Thông tin bản phát hành mới nhất:</div>
-          <pre id="updReleaseNotesBox" class="update-notes-pre"></pre>
+      <div class="form-grid" style="gap:10px;">
+        <div class="update-status-banner" id="updStatusBanner" role="status" aria-live="polite">
+          Đang kiểm tra phiên bản mới...
         </div>
 
         <div id="updProgressWrap" class="update-progress-wrap hidden">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;font-size:12px;font-weight:600;">
-            <span id="updProgressText">Đang tải gói cài đặt...</span>
+            <span id="updProgressText">Đang tải bản cập nhật...</span>
             <span id="updProgressPct">0%</span>
           </div>
-          <div class="update-progress-track">
-            <div class="update-progress-fill" id="updProgressFill" style="width:0%;"></div>
-          </div>
+          <progress id="updProgressFill" class="owa-native-progress" max="100" value="0" aria-labelledby="updProgressText"></progress>
         </div>
       </div>
     </div>
     <div class="dialog-footer">
-      <button type="button" class="btn" id="btnRecheckUpdate">Kiểm tra lại</button>
       <button type="button" class="btn" data-close-dialog="updateDialog">Đóng</button>
-      <button type="button" class="btn btn-primary" id="btnStartSelfUpdate">Tải bản mới &amp; Khởi động lại ngay</button>
+      <button type="button" class="btn btn-primary" id="btnStartSelfUpdate">Cập nhật ngay</button>
     </div>
   </dialog>
 
