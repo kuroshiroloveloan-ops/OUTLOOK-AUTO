@@ -249,8 +249,11 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
     from outlook_assistant.followup_tracker import normalize_thread_key
 
     with db._lock:
+        valid_cust_ids = {
+            int(r["id"]) for r in db._conn.execute("SELECT id FROM customers").fetchall()
+        }
         rows = db._conn.execute(
-            "SELECT id, subject, sender_name, sender_email, recipients_json, direction FROM emails"
+            "SELECT id, subject, sender_name, sender_email, recipients_json, direction, customer_id, department, COALESCE(manual_customer_lock, 0) AS manual_lock FROM emails"
         ).fetchall()
 
     updated = 0
@@ -271,7 +274,10 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
             internal_domains=internal_domains,
             folder_role=folder_role,
         )
-        new_tkey = normalize_thread_key(str(r["subject"] or ""), ident.customer_id)
+        is_locked = int(r["manual_lock"] or 0) == 1 and r["customer_id"] is not None and int(r["customer_id"]) in valid_cust_ids
+        eff_cid = int(r["customer_id"]) if is_locked else ident.customer_id
+        eff_dept = (str(r["department"] or "") or ident.department) if is_locked else ident.department
+        new_tkey = normalize_thread_key(str(r["subject"] or ""), eff_cid)
         with db._lock:
             db._conn.execute(
                 """
@@ -280,9 +286,9 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
                 WHERE id = ?
                 """,
                 (
-                    ident.customer_id,
-                    ident.department,
-                    ident.direction,
+                    eff_cid,
+                    eff_dept,
+                    ident.direction if not is_locked else str(r["direction"]),
                     int(ident.is_direct_to_me),
                     new_tkey,
                     int(r["id"]),
@@ -321,18 +327,28 @@ def merge_customers(db: Database, target_customer_id: int, source_customer_id: i
             "UPDATE tasks SET customer_id = ? WHERE customer_id = ?",
             (target_customer_id, source_customer_id),
         )
+        db._conn.execute(
+            "UPDATE contacts SET customer_id = ? WHERE customer_id = ?",
+            (target_customer_id, source_customer_id),
+        )
+        db._conn.execute(
+            "UPDATE contact_groups SET customer_id = ? WHERE customer_id = ?",
+            (target_customer_id, source_customer_id),
+        )
         src_rules = db._conn.execute(
-            "SELECT match_type, match_value FROM customer_rules WHERE customer_id = ?",
+            "SELECT match_type, match_value, department FROM customer_rules WHERE customer_id = ?",
             (source_customer_id,),
         ).fetchall()
         for r in src_rules:
             db._conn.execute(
                 """
-                INSERT INTO customer_rules(customer_id, match_type, match_value)
-                VALUES (?, ?, ?)
-                ON CONFLICT(match_type, match_value) DO UPDATE SET customer_id = excluded.customer_id
+                INSERT INTO customer_rules(customer_id, match_type, match_value, department)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(match_type, match_value) DO UPDATE SET
+                    customer_id = excluded.customer_id,
+                    department = COALESCE(NULLIF(excluded.department, ''), customer_rules.department)
                 """,
-                (target_customer_id, r["match_type"], r["match_value"]),
+                (target_customer_id, r["match_type"], r["match_value"], r["department"] or ""),
             )
         if src.get("primary_domain"):
             db._conn.execute(

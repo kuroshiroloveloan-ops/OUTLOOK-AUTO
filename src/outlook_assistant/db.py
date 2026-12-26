@@ -321,6 +321,8 @@ class Database:
         if "department" not in email_cols:
             self._conn.execute("ALTER TABLE emails ADD COLUMN department TEXT NOT NULL DEFAULT ''")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_department ON emails(department)")
+        if "manual_customer_lock" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN manual_customer_lock INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -1121,6 +1123,156 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)).fetchone()
             return int(row["id"]) if row else None
+
+    def find_customer_by_name(self, display_name: str) -> int | None:
+        name_clean = display_name.strip()
+        if not name_clean:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM customers WHERE lower(display_name) = lower(?)",
+                (name_clean,),
+            ).fetchone()
+            return int(row["id"]) if row else None
+
+    def delete_customer(self, customer_id: int) -> None:
+        now_ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed', completed_at = ?
+                WHERE (customer_id = ? OR email_id IN (SELECT id FROM emails WHERE customer_id = ?))
+                  AND source = 'sla_tracker'
+                  AND status IN ('pending', 'snoozed')
+                """,
+                (now_ts, customer_id, customer_id),
+            )
+            self._conn.execute("UPDATE tasks SET customer_id = NULL WHERE customer_id = ?", (customer_id,))
+            self._conn.execute("UPDATE contacts SET customer_id = NULL WHERE customer_id = ?", (customer_id,))
+            self._conn.execute("UPDATE contact_groups SET customer_id = NULL WHERE customer_id = ?", (customer_id,))
+            self._conn.execute(
+                """
+                UPDATE emails
+                SET customer_id = NULL,
+                    manual_customer_lock = 0,
+                    reply_state = CASE WHEN reply_state IN ('unreplied', 'waiting_reply') THEN 'none' ELSE reply_state END
+                WHERE customer_id = ?
+                """,
+                (customer_id,),
+            )
+            self._conn.execute("DELETE FROM customer_rules WHERE customer_id = ?", (customer_id,))
+            self._conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+            self._conn.commit()
+
+    def assign_emails_to_customer(
+        self,
+        email_ids: list[int],
+        customer_id: int,
+        department: str = "",
+        scope: str = "thread",
+    ) -> dict[str, Any]:
+        from outlook_assistant.customer_resolver import PUBLIC_FREEMAIL_DOMAINS
+        from outlook_assistant.followup_tracker import normalize_subject_base, normalize_thread_key
+
+        clean_ids = [int(x) for x in email_ids if int(x) > 0]
+        if not clean_ids:
+            return {"updated_emails": 0, "added_rules": 0, "needs_reapply": False}
+
+        cust = self.get_customer(customer_id)
+        if not cust:
+            raise ValueError("Không tìm thấy đơn vị đích.")
+        dept_clean = department.strip() or str(cust.get("default_department") or "")
+        etype = str(cust.get("entity_type") or "customer")
+
+        target_eids: set[int] = set()
+        added_rules = 0
+        needs_reapply = False
+
+        if scope == "thread":
+            subj_bases: set[str] = set()
+            for eid in clean_ids:
+                th_list = self.list_thread_emails(eid)
+                if th_list:
+                    for m in th_list:
+                        target_eids.add(int(m["id"]))
+                        sb = normalize_subject_base(str(m.get("subject") or ""))
+                        if sb and sb != "no-subject" and len(sb) >= 5:
+                            subj_bases.add(sb)
+                else:
+                    target_eids.add(eid)
+            for sb in subj_bases:
+                self.add_customer_rule(customer_id, "subject_keyword", sb[:140], department=dept_clean)
+                added_rules += 1
+
+        elif scope == "sender_email":
+            with self._lock:
+                ph = ",".join("?" for _ in clean_ids)
+                senders = {
+                    str(r["sender_email"] or "").strip().lower()
+                    for r in self._conn.execute(
+                        f"SELECT sender_email FROM emails WHERE id IN ({ph})",
+                        clean_ids,
+                    ).fetchall()
+                    if str(r["sender_email"] or "").strip()
+                }
+            for s_em in senders:
+                self.add_customer_rule(customer_id, "email", s_em, department=dept_clean)
+                added_rules += 1
+            target_eids.update(clean_ids)
+            needs_reapply = True
+
+        elif scope == "domain":
+            with self._lock:
+                ph = ",".join("?" for _ in clean_ids)
+                senders = {
+                    str(r["sender_email"] or "").strip().lower()
+                    for r in self._conn.execute(
+                        f"SELECT sender_email FROM emails WHERE id IN ({ph})",
+                        clean_ids,
+                    ).fetchall()
+                    if "@" in str(r["sender_email"] or "")
+                }
+            for s_em in senders:
+                dom = s_em.split("@", 1)[1]
+                if dom in PUBLIC_FREEMAIL_DOMAINS:
+                    self.add_customer_rule(customer_id, "email", s_em, department=dept_clean)
+                else:
+                    self.add_customer_rule(customer_id, "domain", dom, department=dept_clean)
+                added_rules += 1
+            target_eids.update(clean_ids)
+            needs_reapply = True
+
+        else:
+            # selected_only
+            target_eids.update(clean_ids)
+
+        lock_val = 1 if scope in ("selected_only", "thread") else 0
+        with self._lock:
+            for tid in target_eids:
+                row = self._conn.execute("SELECT subject, direction, department FROM emails WHERE id = ?", (tid,)).fetchone()
+                if not row:
+                    continue
+                new_tkey = normalize_thread_key(str(row["subject"] or ""), customer_id)
+                eff_dept = dept_clean if department.strip() else (str(row["department"] or "") or dept_clean)
+                next_dir = "internal" if etype == "internal" else (
+                    "inbound" if str(row["direction"]) == "internal" else str(row["direction"])
+                )
+                self._conn.execute(
+                    """
+                    UPDATE emails
+                    SET customer_id = ?, department = ?, direction = ?, thread_key = ?, manual_customer_lock = ?
+                    WHERE id = ?
+                    """,
+                    (customer_id, eff_dept, next_dir, new_tkey, lock_val, tid),
+                )
+            self._conn.commit()
+
+        return {
+            "updated_emails": len(target_eids),
+            "added_rules": added_rules,
+            "needs_reapply": needs_reapply,
+        }
 
     def list_customers_with_stats(self) -> list[dict[str, Any]]:
         with self._lock:

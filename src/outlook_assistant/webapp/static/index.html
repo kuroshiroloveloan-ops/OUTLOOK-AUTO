@@ -182,6 +182,7 @@
                 <option value="supplier">Nhà cung cấp</option>
                 <option value="internal">Nội bộ công ty</option>
               </select>
+              <button type="button" class="btn btn-xs" id="btnRenameCustQuick" title="Sửa / Đổi tên hiển thị của Đơn vị này">Đổi tên</button>
               <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu đơn vị quan trọng (VIP)">VIP</button>
               <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc đơn vị này">Xóa báo Chưa rep</button>
               <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động">Tắt nhắc SLA</button>
@@ -226,6 +227,7 @@
         <div class="batch-bar hidden" id="batchActionBar">
           <span id="batchCountLabel">Đã chọn 0 mail</span>
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btnBatchAssignCustomer" title="Gán các mail / luồng mail hoặc đuôi mail đã tích vào Khách hàng / NCC / Nội bộ &amp; Bộ phận">Gán vào Đơn vị / BP</button>
             <button type="button" class="btn" id="btnBatchDownloadFiles" title="Chọn thư mục và tải toàn bộ file đính kèm của các mail đã tích">Tải File</button>
             <button type="button" class="btn" id="btnBatchExportMails" title="Xuất lưu các mail đã tích ra .EML, .MSG, .HTML hoặc bảng Excel">Tải Mail / Excel</button>
             <button type="button" class="btn" id="btnBatchAnalyzeAi" title="Phân tích AI sâu cho các mail đã tích">Quét AI</button>
@@ -255,7 +257,8 @@
                 </button>
                 <button type="button" class="btn btn-xs" id="btnComposeReplyAll" title="Trả lời tất cả (Reply All) ngay trên App">Reply All</button>
                 <button type="button" class="btn btn-xs" id="btnComposeForward" title="Chuyển tiếp (Forward) email này sang người/bộ phận khác">Chuyển tiếp</button>
-                <button type="button" class="btn btn-xs" id="btnQuickClassifySender" title="Gắn quy tắc Khách hàng / Nhà cung cấp / Nội bộ & Bộ phận cho người gửi này">Phân loại / BP</button>
+                <button type="button" class="btn btn-xs" id="btnAssignSingleThread" title="Chuyển mail hoặc toàn bộ luồng mail này sang một Khách hàng / NCC / Nội bộ &amp; Bộ phận">Gán Đơn vị / Luồng</button>
+                <button type="button" class="btn btn-xs" id="btnQuickClassifySender" title="Gắn quy tắc Khách hàng / Nhà cung cấp / Nội bộ & Bộ phận cho người gửi này">Quy tắc / BP</button>
                 <button type="button" class="btn btn-xs" id="btnMarkEmailHandled" title="Đánh dấu công việc của email này đã xong để không hiện nhắc lại nữa">✓ Đã xử lý xong</button>
                 <button type="button" class="btn btn-xs hidden" id="btnJumpToWorkTab">Nhắc việc</button>
                 <button type="button" class="btn btn-xs" id="btnOpenOriginalOutlook" title="Mở cửa sổ email gốc trên Outlook">Mở Outlook</button>
@@ -660,11 +663,16 @@
     <div class="dialog-body">
       <div class="form-grid">
         <div class="card">
-          <h3 class="card-title" style="margin-bottom:8px;">1. Chọn hoặc Tạo mới Đơn vị (Khách hàng / Nhà cung cấp / Nội bộ)</h3>
+          <h3 class="card-title" style="margin-bottom:8px;">1. Chọn, Đổi Tên, Xóa hoặc Tạo mới Đơn vị (Khách hàng / Nhà cung cấp / Nội bộ)</h3>
           <div class="form-row">
             <div class="field">
               <label for="custTargetSelect">Đơn vị đang chọn</label>
               <select id="custTargetSelect"></select>
+              <div style="display:flex;gap:6px;margin-top:4px;align-items:center;min-width:0;">
+                <input type="text" id="editSelectedCustNameInput" placeholder="Đổi tên hiển thị đơn vị..." aria-label="Đổi tên đơn vị đang chọn" style="flex:1;min-width:0;height:28px;padding:0 8px;font-size:12px;">
+                <button type="button" class="btn btn-xs btn-primary" id="btnSaveCustRename" title="Lưu tên mới (Nếu trùng tên đơn vị đã có sẽ tự động gộp vào nhau)">Lưu tên</button>
+                <button type="button" class="btn btn-xs btn-danger" id="btnDeleteSelectedCust" title="Xóa hồ sơ đơn vị này khỏi danh sách (Giữ nguyên 100% email gốc)">Xóa</button>
+              </div>
               <div style="display:flex;gap:6px;margin-top:4px;align-items:center;min-width:0;">
                 <span class="helper-text" style="flex-shrink:0;">Loại đơn vị này:</span>
                 <select id="editSelectedCustType" style="height:28px;padding:0 8px;font-size:12px;border-radius:5px;border:1px solid var(--color-border);flex:1;min-width:0;">
@@ -692,14 +700,14 @@
             </div>
           </div>
 
-          <h3 class="card-title" style="margin:14px 0 6px;">2. Gắn Quy tắc nhận diện Email thuộc Đơn vị &amp; Bộ phận nào</h3>
+          <h3 class="card-title" style="margin:14px 0 6px;">2. Gắn Quy tắc gom Email lẻ • Đuôi mail (@domain) • Luồng mail vào Đơn vị &amp; Bộ phận</h3>
           <div class="form-row">
             <div class="field">
               <label for="ruleTypeSelect">Cách nhận diện Mail</label>
               <select id="ruleTypeSelect">
-                <option value="email">Theo địa chỉ Email cụ thể (Phân đúng người / bộ phận)</option>
-                <option value="domain">Theo tên miền (@abc.com)</option>
-                <option value="subject_keyword">Theo từ khóa trên Tiêu đề (Mã khách / Dự án / Chứng từ)</option>
+                <option value="email">Theo Địa chỉ Email lẻ (Phân đúng từng người / bộ phận)</option>
+                <option value="domain">Theo Đuôi mail / Tên miền (@foster.co.jp, @abc.com...)</option>
+                <option value="subject_keyword">Theo Luồng mail / Từ khóa Tiêu đề (Gom cả luồng mail về đơn vị này)</option>
               </select>
             </div>
             <div class="field" style="position:relative;">
@@ -1170,6 +1178,66 @@
   </dialog>
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- 11. Quick Assign Selected Emails / Threads / Domains to Organization & Department Dialog -->
+  <dialog id="assignEmailsDialog" closedby="any" aria-labelledby="assignEmailsDialogTitle" style="max-width:640px;">
+    <div class="dialog-header">
+      <h1 id="assignEmailsDialogTitle">Gán Mail • Luồng Mail • Đuôi Mail Vào Đơn Vị &amp; Bộ Phận</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="assignEmailsDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div id="assignEmailsSummaryBox" class="ai-box" style="font-size:12.5px;font-weight:600;"></div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="assignTargetCustSelect">Chọn Đơn vị có sẵn</label>
+            <select id="assignTargetCustSelect"></select>
+          </div>
+          <div class="field">
+            <label for="assignNewCustNameInput">Hoặc tạo mới Đơn vị ngay tại đây</label>
+            <div style="display:flex;gap:5px;min-width:0;">
+              <select id="assignNewCustTypeSelect" style="width:118px;padding:6px;flex-shrink:0;">
+                <option value="customer">Khách hàng</option>
+                <option value="supplier">Nhà cung cấp</option>
+                <option value="internal">Nội bộ</option>
+              </select>
+              <input type="text" id="assignNewCustNameInput" placeholder="Tên mới (nếu tạo mới)..." style="flex:1;min-width:0;">
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="assignScopeSelect">Cách gom các mail đã chọn vào Đơn vị trên</label>
+          <select id="assignScopeSelect">
+            <option value="thread">Gom toàn bộ Luồng mail này (Tất cả mail cũ &amp; mới chung tiêu đề luồng)</option>
+            <option value="selected_only">Chỉ gán riêng các Email vừa tích chọn (Không ảnh hưởng mail khác)</option>
+            <option value="sender_email">Gán theo Địa chỉ Email người gửi (Tự động áp dụng cho mọi mail của người này)</option>
+            <option value="domain">Gán theo toàn bộ Đuôi mail @domain của người gửi (Áp dụng cho cả công ty đó)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="assignDeptInput">Thuộc Bộ phận nào? (Tùy chọn — bấm chọn nhanh hoặc để trống)</label>
+          <input type="text" id="assignDeptInput" placeholder="VD: BP Mua hàng, BP Chứng từ / XNK...">
+          <div class="chip-row" id="assignDeptPresetChips" style="margin-top:4px;">
+            <button type="button" class="chip clickable" data-assign-dept="BP Mua hàng">BP Mua hàng</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Kinh doanh">BP Kinh doanh</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Chứng từ / XNK">BP Chứng từ / XNK</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Kế toán">BP Kế toán</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Kho / Giao nhận">BP Kho / Giao nhận</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Kỹ thuật / QA">BP Kỹ thuật / QA</button>
+            <button type="button" class="chip clickable" data-assign-dept="BP Sản xuất">BP Sản xuất</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="assignEmailsDialog">Hủy</button>
+      <button type="button" class="btn btn-primary" id="btnConfirmAssignEmails">Áp dụng Gán Đơn vị</button>
+    </div>
+  </dialog>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

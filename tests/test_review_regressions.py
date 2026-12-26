@@ -1894,6 +1894,197 @@ def test_customer_candidate_emails_suggestion_and_multi_email_rule_save(tmp_path
     assert rule_map["sales2@firm.vn"] == "BP Kinh doanh"
 
 
+def test_rename_delete_customer_and_assign_emails_threads_domains(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'id="editSelectedCustNameInput"' in html_txt
+    assert 'id="btnSaveCustRename"' in html_txt
+    assert 'id="btnDeleteSelectedCust"' in html_txt
+    assert 'id="btnRenameCustQuick"' in html_txt
+    assert 'id="btnBatchAssignCustomer"' in html_txt
+    assert 'id="assignEmailsDialog"' in html_txt
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_foster = db.upsert_customer("FOSTER", primary_domain="foster.co.jp")
+    c_foster_com = db.upsert_customer("FOSTER COM", primary_domain="foster.com.vn")
+    c_ugly = db.upsert_customer("hhlogistics hhlogistics (hh@gmail.com)", primary_domain="", entity_type="supplier")
+    c_junk = db.upsert_customer("JUNK BOT", primary_domain="junkbot.example")
+
+    e_f1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="f-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="301",
+            internet_msg_id="<f1@foster.co.jp>",
+            in_reply_to="",
+            conversation_topic="Foster Order 1",
+            subject="Foster Order 1",
+            sender_name="Foster JP",
+            sender_email="jp@foster.co.jp",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-25T01:00:00Z",
+        ),
+        c_foster,
+        "inbound",
+        True,
+        normalize_thread_key("Foster Order 1", c_foster),
+    )
+    e_f2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="f-2",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="302",
+            internet_msg_id="<f2@foster.com.vn>",
+            in_reply_to="",
+            conversation_topic="Foster VN Order 2",
+            subject="Foster VN Order 2",
+            sender_name="Foster VN",
+            sender_email="vn@foster.com.vn",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-25T02:00:00Z",
+        ),
+        c_foster_com,
+        "inbound",
+        True,
+        normalize_thread_key("Foster VN Order 2", c_foster_com),
+    )
+    e_junk = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="j-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="303",
+            internet_msg_id="<j1@junkbot.example>",
+            in_reply_to="",
+            conversation_topic="Promo",
+            subject="Promo notice",
+            sender_name="Bot",
+            sender_email="bot@junkbot.example",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-25T03:00:00Z",
+        ),
+        c_junk,
+        "inbound",
+        True,
+        normalize_thread_key("Promo notice", c_junk),
+    )
+
+    # 1. Rename ugly customer cleanly
+    r_ren = client.put(f"/api/customers/{c_ugly}", json={"display_name": "HH LOGISTICS"})
+    assert r_ren.status_code == 200
+    assert r_ren.json()["customer"]["display_name"] == "HH LOGISTICS"
+
+    # 2. Renaming "FOSTER COM" to existing name "FOSTER" auto-merges into "FOSTER" without UNIQUE constraint crash!
+    r_ren_merge = client.put(f"/api/customers/{c_foster_com}", json={"display_name": "FOSTER"})
+    assert r_ren_merge.status_code == 200
+    assert r_ren_merge.json()["merged_into_id"] == c_foster
+    assert db.get_email(e_f1)["customer_id"] == c_foster
+    assert db.get_email(e_f2)["customer_id"] == c_foster
+
+    # 3. Delete JUNK BOT customer -> removes customer profile & rules, preserves email safely
+    r_del = client.delete(f"/api/customers/{c_junk}")
+    assert r_del.status_code == 200
+    assert db.get_customer(c_junk) is None
+    assert db.get_email(e_junk) is not None
+    assert db.get_email(e_junk)["customer_id"] is None
+
+    # 4. Assign an entire Conversation Thread (2 emails sharing thread subject) into FOSTER + BP Mua hàng
+    e_th1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="th-assign-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="304",
+            internet_msg_id="<ta1@gmail.com>",
+            in_reply_to="",
+            conversation_topic="Shipment Lot FVB-2026-999 urgent",
+            subject="Shipment Lot FVB-2026-999 urgent",
+            sender_name="Trucker",
+            sender_email="driver99@gmail.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-26T01:00:00Z",
+        ),
+        c_ugly,
+        "inbound",
+        True,
+        normalize_thread_key("Shipment Lot FVB-2026-999 urgent", c_ugly),
+    )
+    e_th2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="th-assign-2",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="305",
+            internet_msg_id="<ta2@firm.vn>",
+            in_reply_to="<ta1@gmail.com>",
+            conversation_topic="Shipment Lot FVB-2026-999 urgent",
+            subject="RE: Shipment Lot FVB-2026-999 urgent",
+            sender_name="Sales1",
+            sender_email="sales1@firm.vn",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-26T02:00:00Z",
+        ),
+        None,
+        "internal",
+        True,
+        normalize_thread_key("RE: Shipment Lot FVB-2026-999 urgent", None),
+    )
+
+    r_assign_th = client.post(
+        "/api/emails/assign-customer",
+        json={
+            "email_ids": [e_th1],
+            "customer_id": c_foster,
+            "department": "BP Kho / Giao nhận",
+            "scope": "thread",
+        },
+    )
+    assert r_assign_th.status_code == 200
+    assert r_assign_th.json()["updated_emails"] >= 2
+    assert db.get_email(e_th1)["customer_id"] == c_foster
+    assert db.get_email(e_th1)["department"] == "BP Kho / Giao nhận"
+    assert db.get_email(e_th2)["customer_id"] == c_foster
+
+    # 5. Assign selected_only email with manual lock -> survives full rule reapply!
+    r_assign_one = client.post(
+        "/api/emails/assign-customer",
+        json={
+            "email_ids": [e_junk],
+            "customer_id": c_ugly,
+            "department": "BP Chứng từ / XNK",
+            "scope": "selected_only",
+        },
+    )
+    assert r_assign_one.status_code == 200
+    client.post("/api/classification/reapply")
+    assert db.get_email(e_junk)["customer_id"] == c_ugly
+    assert db.get_email(e_junk)["department"] == "BP Chứng từ / XNK"
+
+
+
 
 
 

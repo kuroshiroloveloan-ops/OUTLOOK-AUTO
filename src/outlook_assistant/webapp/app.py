@@ -720,9 +720,21 @@ def create_app(
 
     @app.put("/api/customers/{customer_id}")
     def api_update_customer(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        new_name = str(payload.get("display_name") or "").strip() if payload.get("display_name") is not None else None
+        merged_into_id: int | None = None
+        effective_cid = customer_id
+
+        if new_name:
+            existing_same_name = db.find_customer_by_name(new_name)
+            if existing_same_name is not None and existing_same_name != customer_id:
+                merge_customers(db, target_customer_id=existing_same_name, source_customer_id=customer_id)
+                merged_into_id = existing_same_name
+                effective_cid = existing_same_name
+                new_name = None
+
         db.update_customer(
-            customer_id=customer_id,
-            display_name=payload.get("display_name"),
+            customer_id=effective_cid,
+            display_name=new_name,
             is_vip=payload.get("is_vip"),
             ignore_sla=payload.get("ignore_sla"),
             sla_reply_hours=payload.get("sla_reply_hours"),
@@ -732,12 +744,61 @@ def create_app(
             default_department=payload.get("default_department"),
         )
         s = load_settings(data_dir)
-        if payload.get("reapply") or "entity_type" in payload or "default_department" in payload:
+        if merged_into_id is not None or payload.get("reapply") or "entity_type" in payload or "default_department" in payload:
             reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
         recompute_thread_states_and_sla_tasks(db, s)
         counts = db.get_dashboard_counts()
         bus.publish("counts_updated", counts)
-        return {"ok": True, "customer": db.get_customer(customer_id), "counts": counts}
+        return {
+            "ok": True,
+            "customer": db.get_customer(effective_cid),
+            "merged_into_id": merged_into_id,
+            "counts": counts,
+        }
+
+    @app.delete("/api/customers/{customer_id}")
+    def api_delete_customer(customer_id: int) -> dict[str, Any]:
+        cust = db.get_customer(customer_id)
+        if not cust:
+            raise HTTPException(404, "Không tìm thấy đơn vị.")
+        db.delete_customer(customer_id)
+        s = load_settings(data_dir)
+        recompute_thread_states_and_sla_tasks(db, s)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "counts": counts}
+
+    @app.post("/api/emails/assign-customer")
+    def api_assign_emails_to_customer(payload: dict[str, Any]) -> dict[str, Any]:
+        email_ids = [int(x) for x in (payload.get("email_ids") or []) if int(x) > 0]
+        if not email_ids:
+            raise HTTPException(400, "Chưa chọn email nào để gán.")
+        new_name = str(payload.get("new_customer_name") or "").strip()
+        new_type = str(payload.get("new_customer_type") or "customer").strip()
+        if new_name:
+            target_cid = db.upsert_customer(display_name=new_name, entity_type=new_type)
+        elif payload.get("customer_id"):
+            target_cid = int(payload["customer_id"])
+        else:
+            raise HTTPException(400, "Vui lòng chọn hoặc nhập tên Đơn vị đích.")
+
+        dept = str(payload.get("department") or "").strip()
+        scope = str(payload.get("scope") or "thread").strip()
+        res = db.assign_emails_to_customer(
+            email_ids=email_ids,
+            customer_id=target_cid,
+            department=dept,
+            scope=scope,
+        )
+        s = load_settings(data_dir)
+        if res.get("needs_reapply"):
+            reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+        else:
+            db.harvest_contacts_from_emails(s.my_emails)
+        recompute_thread_states_and_sla_tasks(db, s)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "customer_id": target_cid, **res, "counts": counts}
 
     @app.post("/api/customers/{customer_id}/mark-all-replied")
     def api_mark_customer_all_replied(customer_id: int) -> dict[str, Any]:
