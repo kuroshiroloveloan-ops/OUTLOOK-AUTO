@@ -187,22 +187,34 @@
             </label>
           </div>
 
-          <!-- Quick Organization, Entity Type & Department Filter Bar (visible when an organization is selected) -->
+          <!-- Quick Organization, Entity Type & Department Filter Bar (ultra-compact 1-2 line strip when an organization is selected) -->
           <div class="customer-context-bar hidden" id="customerContextBar">
-            <div class="customer-context-meta" id="customerContextMeta"></div>
-            <div class="customer-context-actions">
-              <select id="ctxEntityTypeSelect" class="ctx-type-select" aria-label="Đổi phân loại Đơn vị">
-                <option value="customer">Khách hàng</option>
-                <option value="supplier">Nhà cung cấp</option>
-                <option value="internal">Nội bộ công ty</option>
-              </select>
-              <button type="button" class="btn btn-xs" id="btnRenameCustQuick" title="Sửa / Đổi tên hiển thị của Đơn vị này">Đổi tên</button>
-              <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu đơn vị quan trọng (VIP)">VIP</button>
-              <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc đơn vị này">Xóa báo Chưa rep</button>
-              <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động">Tắt nhắc SLA</button>
-              <button type="button" class="btn btn-xs btn-primary" id="btnOpenDeptRuleForCust" title="Phân chia email của đơn vị này theo từng Bộ phận">+ Chia Bộ phận</button>
-              <button type="button" class="btn btn-xs hidden" id="btnMoveCustInternal">Chuyển Nội bộ</button>
+            <div class="customer-context-top-row">
+              <div class="customer-context-meta" id="customerContextMeta"></div>
+              <div class="customer-context-inline-btns">
+                <button type="button" class="btn btn-xs btn-primary" id="btnOpenDeptRuleForCust" title="Phân chia email của đơn vị này theo từng Bộ phận">+ Chia BP</button>
+                <button type="button" class="btn btn-xs" id="btnToggleCustActionsMenu" title="Mở tùy chỉnh Loại đơn vị, Đổi tên, Đặt VIP, Tắt nhắc SLA" aria-expanded="false">Tùy chỉnh ▾</button>
+              </div>
             </div>
+
+            <div class="cust-actions-popover hidden" id="custActionsPopover">
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+                <span class="helper-text" style="flex-shrink:0;">Phân loại:</span>
+                <select id="ctxEntityTypeSelect" class="ctx-type-select" aria-label="Đổi phân loại Đơn vị" style="flex:1;min-width:0;">
+                  <option value="customer">Khách hàng</option>
+                  <option value="supplier">Nhà cung cấp</option>
+                  <option value="internal">Nội bộ công ty</option>
+                </select>
+              </div>
+              <div class="customer-context-actions">
+                <button type="button" class="btn btn-xs" id="btnRenameCustQuick" title="Sửa / Đổi tên hiển thị của Đơn vị này">Đổi tên</button>
+                <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu đơn vị quan trọng (VIP)">VIP</button>
+                <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc đơn vị này">Xóa báo Chưa rep</button>
+                <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động">Tắt nhắc SLA</button>
+                <button type="button" class="btn btn-xs hidden" id="btnMoveCustInternal">Chuyển Nội bộ</button>
+              </div>
+            </div>
+
             <div class="dept-pills-row hidden" id="ctxDepartmentPills"></div>
           </div>
 
@@ -229,46 +241,53 @@
             <div class="filter-toolbar-row">
               <div class="filter-toolbar-left">
                 <button type="button" class="seg-pill active" id="btnToggleGroupThreads" title="Gom các email chung tiêu đề &amp; luồng trao đổi vào cùng một dòng">Gộp luồng</button>
-                <button type="button" class="btn btn-xs is-active" id="btnToggleAdvFilters" title="Ẩn / Hiện bộ lọc Người gửi, Người nhận, Chiều mail &amp; Ngày tháng" aria-expanded="true">Bộ lọc ▴</button>
+                <button type="button" class="btn btn-xs" id="btnToggleAdvFilters" title="Mở / Đóng bảng lọc Người gửi, Người nhận, Chiều mail, Đính kèm &amp; Ngày tháng" aria-expanded="false">Bộ lọc ▾</button>
+                <div id="activeFilterBadgesRow" class="active-filter-badges-row"></div>
               </div>
               <button type="button" class="btn btn-xs" id="btnClearDates" title="Xóa toàn bộ từ khóa &amp; bộ lọc đang chọn">Xóa lọc</button>
             </div>
 
-            <div class="adv-filters-grid" id="advEmailFiltersPanel">
-              <div class="adv-filter-cell">
-                <input type="text" id="filterSenderInput" placeholder="Người gửi (Từ: tên / mail)..." aria-label="Lọc theo người gửi" autocomplete="off">
-                <div id="filterSenderSuggest" class="contact-suggest-dropdown hidden"></div>
+            <div class="adv-filters-popover hidden" id="advEmailFiltersPanel">
+              <div class="adv-filters-grid">
+                <div class="adv-filter-cell">
+                  <input type="text" id="filterSenderInput" placeholder="Người gửi (Từ: tên / mail)..." aria-label="Lọc theo người gửi" autocomplete="off">
+                  <div id="filterSenderSuggest" class="contact-suggest-dropdown hidden"></div>
+                </div>
+                <div class="adv-filter-cell">
+                  <input type="text" id="filterRecipientInput" placeholder="Người nhận / CC (tên / mail)..." aria-label="Lọc theo người nhận hoặc CC" autocomplete="off">
+                  <div id="filterRecipientSuggest" class="contact-suggest-dropdown hidden"></div>
+                </div>
+                <select id="filterDirectionSelect" aria-label="Lọc theo chiều mail và vai trò nhận">
+                  <option value="">Chiều mail: Tất cả</option>
+                  <option value="inbound">Khách / Ngoài gửi đến</option>
+                  <option value="direct_to_me">Gửi trực tiếp tôi (To)</option>
+                  <option value="cc_only">Tôi ở ô CC</option>
+                  <option value="outbound">Mail tôi gửi đi</option>
+                  <option value="outbound_teammate">Đồng nghiệp gửi khách</option>
+                  <option value="internal">Mail nội bộ</option>
+                </select>
+                <select id="filterAttachmentSelect" aria-label="Lọc theo file đính kèm">
+                  <option value="">Đính kèm: Tất cả</option>
+                  <option value="has_files">Có file đính kèm</option>
+                  <option value="pdf">Có file PDF</option>
+                  <option value="excel">Có file Excel / CSV</option>
+                  <option value="word">Có file Word</option>
+                  <option value="no_files">Không đính kèm</option>
+                  <option value="starred">★ Đã gắn sao</option>
+                </select>
+                <label class="date-field-inline" title="Lọc từ ngày">
+                  <span>Từ</span>
+                  <input type="date" id="filterDateFrom" aria-label="Từ ngày">
+                </label>
+                <label class="date-field-inline" title="Lọc đến ngày">
+                  <span>Đến</span>
+                  <input type="date" id="filterDateTo" aria-label="Đến ngày">
+                </label>
               </div>
-              <div class="adv-filter-cell">
-                <input type="text" id="filterRecipientInput" placeholder="Người nhận / CC (tên / mail)..." aria-label="Lọc theo người nhận hoặc CC" autocomplete="off">
-                <div id="filterRecipientSuggest" class="contact-suggest-dropdown hidden"></div>
+              <div class="adv-filters-popover-footer">
+                <span class="helper-text">Gõ hoặc chọn bộ lọc — danh sách mail cập nhật tức thì</span>
+                <button type="button" class="btn btn-xs btn-primary" id="btnCloseAdvFilters">Xong</button>
               </div>
-              <select id="filterDirectionSelect" aria-label="Lọc theo chiều mail và vai trò nhận">
-                <option value="">Chiều mail: Tất cả</option>
-                <option value="inbound">Khách / Ngoài gửi đến</option>
-                <option value="direct_to_me">Gửi trực tiếp tôi (To)</option>
-                <option value="cc_only">Tôi ở ô CC</option>
-                <option value="outbound">Mail tôi gửi đi</option>
-                <option value="outbound_teammate">Đồng nghiệp gửi khách</option>
-                <option value="internal">Mail nội bộ</option>
-              </select>
-              <select id="filterAttachmentSelect" aria-label="Lọc theo file đính kèm">
-                <option value="">Đính kèm: Tất cả</option>
-                <option value="has_files">Có file đính kèm</option>
-                <option value="pdf">Có file PDF</option>
-                <option value="excel">Có file Excel / CSV</option>
-                <option value="word">Có file Word</option>
-                <option value="no_files">Không đính kèm</option>
-                <option value="starred">★ Đã gắn sao</option>
-              </select>
-              <label class="date-field-inline" title="Lọc từ ngày">
-                <span>Từ</span>
-                <input type="date" id="filterDateFrom" aria-label="Từ ngày">
-              </label>
-              <label class="date-field-inline" title="Lọc đến ngày">
-                <span>Đến</span>
-                <input type="date" id="filterDateTo" aria-label="Đến ngày">
-              </label>
             </div>
           </div>
 

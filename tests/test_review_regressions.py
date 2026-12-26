@@ -2910,6 +2910,31 @@ def test_remove_outsider_suggested_emails_from_organization_and_reclassify(tmp_p
     assert "AKTRION" in (moved_mail["customer_name"] or "").upper()
 
 
+def test_compact_center_pane_header_collapses_filters_and_org_actions_by_default(tmp_path: Path) -> None:
+    import re
+
+    save_settings(tmp_path, AppSettings(onboarding_completed=True))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'id="btnToggleCustActionsMenu"' in html_txt
+    assert 'id="custActionsPopover"' in html_txt
+    # Advanced filter panel must start collapsed (hidden) by default so email list gets maximum vertical space
+    assert re.search(r'id="advEmailFiltersPanel"[^>]*class="[^"]*\bhidden\b', html_txt) or re.search(
+        r'class="[^"]*\bhidden\b[^"]*"[^>]*id="advEmailFiltersPanel"',
+        html_txt,
+    )
+    assert 'id="btnToggleAdvFilters"' in html_txt
+    assert 'aria-expanded="false"' in html_txt
+
+    css_txt = client.get("/static/styles.css").text
+    dept_block = re.search(r"\.dept-pills-row\s*\{([^}]*)\}", css_txt)
+    assert dept_block is not None
+    assert "nowrap" in dept_block.group(1)
+
+
+
 
 
 

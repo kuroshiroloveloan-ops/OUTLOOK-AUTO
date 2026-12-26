@@ -11,7 +11,8 @@
     filterRecipient: '',
     filterDirection: '',
     filterAttachment: '',
-    advFiltersOpen: true,
+    advFiltersOpen: false,
+    custActionsMenuOpen: false,
     dateFrom: '',
     dateTo: '',
     emails: [],
@@ -397,15 +398,36 @@
     }
   }
 
+  function setCustActionsMenuOpen(nextOpen) {
+    state.custActionsMenuOpen = Boolean(nextOpen);
+    const pop = document.getElementById('custActionsPopover');
+    const btn = document.getElementById('btnToggleCustActionsMenu');
+    if (pop) pop.classList.toggle('hidden', !state.custActionsMenuOpen);
+    if (btn) {
+      btn.textContent = state.custActionsMenuOpen ? 'Tùy chỉnh ▴' : 'Tùy chỉnh ▾';
+      btn.classList.toggle('is-active', state.custActionsMenuOpen);
+      btn.setAttribute('aria-expanded', state.custActionsMenuOpen ? 'true' : 'false');
+    }
+  }
+
+  function setAdvFiltersOpen(nextOpen) {
+    state.advFiltersOpen = Boolean(nextOpen);
+    const pop = document.getElementById('advEmailFiltersPanel');
+    if (pop) pop.classList.toggle('hidden', !state.advFiltersOpen);
+    updateAdvFilterIndicator();
+  }
+
   function renderCustomerContextBar() {
     const bar = document.getElementById('customerContextBar');
     if (!bar) return;
     if (state.customerId === null) {
+      setCustActionsMenuOpen(false);
       bar.classList.add('hidden');
       return;
     }
     const cust = state.customers.find((x) => x.id === state.customerId);
     if (!cust) {
+      setCustActionsMenuOpen(false);
       bar.classList.add('hidden');
       return;
     }
@@ -417,11 +439,11 @@
     const meta = document.getElementById('customerContextMeta');
     meta.replaceChildren();
     const domText = cust.primary_domain ? `@${cust.primary_domain}` : entityTypeLabel(cType);
-    const statText = `${cust.email_count || 0} mail` +
-      (cust.ignore_sla || cType === 'internal'
-        ? ' • Không nhắc SLA khách ngoài'
-        : (cust.unreplied_count > 0 ? ` • ${cust.unreplied_count} chưa rep` : ''));
+    const vipTag = cust.is_vip ? '★ VIP • ' : '';
+    const statText = `• ${vipTag}${cust.email_count || 0} mail` +
+      (cust.unreplied_count > 0 && !cust.ignore_sla && cType !== 'internal' ? ` (${cust.unreplied_count} chưa rep)` : '');
     meta.append(mkEl('strong', '', domText), mkEl('span', '', statText));
+    meta.title = `${domText} ${statText}`;
 
     const btnVip = document.getElementById('btnToggleCustVip');
     btnVip.textContent = cust.is_vip ? '★ VIP' : 'Đặt VIP';
@@ -436,14 +458,16 @@
     btnMute.textContent = cust.ignore_sla ? 'Đang tắt nhắc SLA' : 'Tắt nhắc SLA';
     btnMute.classList.toggle('is-active', Boolean(cust.ignore_sla));
 
-    // Render Department Filter Pills for selected organization
+    // Render Single-Line Horizontal Scrollable Department Pills (active & non-zero first, never wraps onto 3-5 rows)
     const deptRow = document.getElementById('ctxDepartmentPills');
     if (deptRow) {
       deptRow.replaceChildren();
-      const depts = cust.departments || [];
-      if (depts.length > 0 || state.departmentFilter) {
+      const rawDepts = cust.departments || [];
+      const visibleDepts = rawDepts.filter((d) => Number(d.count || 0) > 0 || state.departmentFilter === d.name);
+      const deptsToShow = visibleDepts.length > 0 ? visibleDepts : rawDepts;
+      if (deptsToShow.length > 0 || state.departmentFilter) {
         deptRow.classList.remove('hidden');
-        const allPill = mkEl('button', 'seg-pill' + (!state.departmentFilter ? ' active' : ''), 'Tất cả Bộ phận');
+        const allPill = mkEl('button', 'seg-pill' + (!state.departmentFilter ? ' active' : ''), 'Tất cả BP');
         allPill.type = 'button';
         allPill.addEventListener('click', () => {
           state.departmentFilter = '';
@@ -451,10 +475,11 @@
         });
         deptRow.appendChild(allPill);
 
-        for (const d of depts) {
+        for (const d of deptsToShow) {
           const isAct = state.departmentFilter === d.name;
           const p = mkEl('button', 'seg-pill' + (isAct ? ' active' : ''), `${d.name} (${d.count})`);
           p.type = 'button';
+          p.title = `${d.name}: ${d.count} mail (cuộn chuột để xem thêm bộ phận)`;
           p.addEventListener('click', () => {
             state.departmentFilter = isAct ? '' : d.name;
             refreshCenterPane();
@@ -1827,14 +1852,32 @@
   }
 
   function updateAdvFilterIndicator() {
-    const panelCnt = [
-      state.filterSender,
-      state.filterRecipient,
-      state.filterDirection,
-      state.filterAttachment,
-      state.dateFrom,
-      state.dateTo,
-    ].filter(Boolean).length;
+    const activeItems = [];
+    if (state.filterSender) activeItems.push({ label: `Từ: ${state.filterSender}`, clear: () => { state.filterSender = ''; document.getElementById('filterSenderInput').value = ''; } });
+    if (state.filterRecipient) activeItems.push({ label: `Đến: ${state.filterRecipient}`, clear: () => { state.filterRecipient = ''; document.getElementById('filterRecipientInput').value = ''; } });
+    if (state.filterDirection) {
+      const sel = document.getElementById('filterDirectionSelect');
+      const txt = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/^Chiều mail:\s*/i, '') : state.filterDirection;
+      activeItems.push({ label: txt, clear: () => { state.filterDirection = ''; document.getElementById('filterDirectionSelect').value = ''; } });
+    }
+    if (state.filterAttachment) {
+      const sel = document.getElementById('filterAttachmentSelect');
+      const txt = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/^Đính kèm:\s*/i, '') : state.filterAttachment;
+      activeItems.push({ label: txt, clear: () => { state.filterAttachment = ''; document.getElementById('filterAttachmentSelect').value = ''; } });
+    }
+    if (state.dateFrom || state.dateTo) {
+      activeItems.push({
+        label: `${state.dateFrom || '…'}→${state.dateTo || '…'}`,
+        clear: () => {
+          state.dateFrom = '';
+          state.dateTo = '';
+          document.getElementById('filterDateFrom').value = '';
+          document.getElementById('filterDateTo').value = '';
+        },
+      });
+    }
+
+    const panelCnt = activeItems.length;
     const anyCnt = panelCnt + (state.searchQuery ? 1 : 0) + (state.searchScope !== 'all' ? 1 : 0);
 
     const btnAdv = document.getElementById('btnToggleAdvFilters');
@@ -1844,6 +1887,23 @@
       btnAdv.classList.toggle('is-active', state.advFiltersOpen || panelCnt > 0);
       btnAdv.setAttribute('aria-expanded', state.advFiltersOpen ? 'true' : 'false');
     }
+
+    const badgesBox = document.getElementById('activeFilterBadgesRow');
+    if (badgesBox) {
+      badgesBox.replaceChildren();
+      for (const it of activeItems.slice(0, 2)) {
+        const b = mkEl('button', 'active-filter-mini-pill clickable', `${it.label} ×`);
+        b.type = 'button';
+        b.title = `Bấm để bỏ lọc: ${it.label}`;
+        b.addEventListener('click', () => {
+          it.clear();
+          updateAdvFilterIndicator();
+          refreshCenterPane();
+        });
+        badgesBox.appendChild(b);
+      }
+    }
+
     const btnClear = document.getElementById('btnClearDates');
     if (btnClear) {
       btnClear.classList.toggle('is-active', anyCnt > 0);
@@ -1978,9 +2038,49 @@
   });
 
   document.getElementById('btnToggleAdvFilters').addEventListener('click', () => {
-    state.advFiltersOpen = !state.advFiltersOpen;
-    document.getElementById('advEmailFiltersPanel').classList.toggle('hidden', !state.advFiltersOpen);
-    updateAdvFilterIndicator();
+    setCustActionsMenuOpen(false);
+    setAdvFiltersOpen(!state.advFiltersOpen);
+  });
+
+  document.getElementById('btnCloseAdvFilters').addEventListener('click', () => {
+    setAdvFiltersOpen(false);
+  });
+
+  document.getElementById('btnToggleCustActionsMenu').addEventListener('click', () => {
+    setAdvFiltersOpen(false);
+    setCustActionsMenuOpen(!state.custActionsMenuOpen);
+  });
+
+  const deptPillsStrip = document.getElementById('ctxDepartmentPills');
+  if (deptPillsStrip) {
+    deptPillsStrip.addEventListener('wheel', (ev) => {
+      if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+        ev.preventDefault();
+        deptPillsStrip.scrollLeft += ev.deltaY;
+      }
+    }, { passive: false });
+  }
+
+  document.addEventListener('mousedown', (ev) => {
+    if (state.advFiltersOpen) {
+      const filterBar = document.getElementById('emailFilterBar');
+      if (filterBar && !filterBar.contains(ev.target)) {
+        setAdvFiltersOpen(false);
+      }
+    }
+    if (state.custActionsMenuOpen) {
+      const custBar = document.getElementById('customerContextBar');
+      if (custBar && !custBar.contains(ev.target)) {
+        setCustActionsMenuOpen(false);
+      }
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (state.advFiltersOpen) setAdvFiltersOpen(false);
+      if (state.custActionsMenuOpen) setCustActionsMenuOpen(false);
+    }
   });
 
   wireFilterContactAutocomplete('filterSenderInput', 'filterSenderSuggest', (val) => {

@@ -581,10 +581,30 @@ dialog::backdrop {
 .dept-pills-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  padding-top: 3px;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  padding: 2px 0 1px;
   border-top: 1px dashed var(--color-border);
+}
+
+.dept-pills-row::-webkit-scrollbar {
+  height: 4px;
+}
+
+.dept-pills-row::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 999px;
+}
+
+.dept-pills-row .seg-pill {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chip-dept {
@@ -836,13 +856,15 @@ dialog::backdrop {
 }
 
 .pane-header {
-  padding: 9px 12px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--color-border);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
   background: var(--color-surface);
   flex-shrink: 0;
+  position: relative;
+  z-index: 12;
 }
 
 .pane-title-row {
@@ -854,7 +876,8 @@ dialog::backdrop {
 
 .pane-title {
   font-weight: 700;
-  font-size: 14px;
+  font-size: 13.5px;
+  line-height: 1.25;
   margin: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -873,20 +896,58 @@ dialog::backdrop {
 .customer-context-bar {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 7px 9px;
+  gap: 4px;
+  padding: 4px 7px;
   border-radius: var(--radius-sm);
   background: var(--color-surface-alt);
   border: 1px solid var(--color-border);
+  position: relative;
 }
 
-.customer-context-meta {
-  font-size: 11.5px;
-  color: var(--color-muted);
+.customer-context-top-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+}
+
+.customer-context-meta {
+  font-size: 11px;
+  color: var(--color-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.customer-context-inline-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.customer-context-inline-btns .btn-xs {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.cust-actions-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  z-index: 36;
+  padding: 8px 9px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  border: 1px solid var(--color-primary);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
 }
 
 .customer-context-actions {
@@ -938,23 +999,82 @@ dialog::backdrop {
 .email-filter-stack {
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
+  gap: 4px;
+  position: relative;
 }
 
 .filter-toolbar-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
+}
+
+.filter-toolbar-row .seg-pill,
+.filter-toolbar-row .btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .filter-toolbar-left {
   display: flex;
   align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex-wrap: nowrap;
   min-width: 0;
+  overflow: hidden;
+}
+
+.active-filter-badges-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.active-filter-mini-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--color-primary-border);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adv-filters-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 35;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  border: 1px solid var(--color-primary);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.adv-filters-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--color-border);
 }
 
 .adv-filters-grid {
@@ -1237,8 +1357,8 @@ mark.owa-hl {
 .mail-row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 11px 14px;
+  gap: 9px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--color-border);
   transition: background var(--transition-fast);
 }
@@ -1250,7 +1370,7 @@ mark.owa-hl {
 .mail-row.selected {
   background: var(--color-primary-soft);
   border-left: 3px solid var(--color-primary);
-  padding-left: 11px;
+  padding-left: 9px;
 }
 
 .mail-row input[type="checkbox"] {
@@ -1385,23 +1505,24 @@ mark.owa-hl {
 }
 
 .mail-subject {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--color-fg);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 
 .mail-summary {
-  font-size: 12px;
+  font-size: 11.5px;
+  line-height: 1.38;
   color: var(--color-muted);
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
 .chip-row {
