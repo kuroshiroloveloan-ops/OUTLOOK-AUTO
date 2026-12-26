@@ -1,24 +1,93 @@
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import email
 from email import policy
 from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup
 
 from outlook_assistant.attachment_reader import is_inline_signature_noise
 from outlook_assistant.models import RawAttachmentMeta, RawMailDetail, RawMailHeader
 
+_EXT_TO_RASTER_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_SAFE_RASTER_MIMES = set(_EXT_TO_RASTER_MIME.values()) | {"image/jpg"}
+_CID_SRC_RE = re.compile(r'(["\'])\s*cid:([^"\'>\s]+)\s*\1', re.IGNORECASE)
+
+
+def build_cid_data_uri_map(
+    image_entries: list[tuple[str, str, str, bytes]],
+    max_single_bytes: int = 5 * 1024 * 1024,
+) -> dict[str, str]:
+    """Build lookup keys (full cid, cid before @, filename) -> safe raster data:image/...;base64 URI."""
+    cid_map: dict[str, str] = {}
+    for cid_raw, fname_raw, mime_raw, data in image_entries:
+        if not data or len(data) > max_single_bytes:
+            continue
+        ext = Path(fname_raw or "").suffix.lower()
+        mime = (mime_raw or "").strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if mime not in _SAFE_RASTER_MIMES:
+            mime = _EXT_TO_RASTER_MIME.get(ext, "")
+        if not mime:
+            continue
+        b64 = base64.b64encode(data).decode("ascii")
+        uri = f"data:{mime};base64,{b64}"
+
+        clean_cid = (cid_raw or "").strip("<> \t\r\n").lower()
+        clean_fname = (fname_raw or "").strip().lower()
+        if clean_cid:
+            cid_map[clean_cid] = uri
+            short_cid = clean_cid.split("@", 1)[0].strip()
+            if short_cid and short_cid not in cid_map:
+                cid_map[short_cid] = uri
+        if clean_fname and clean_fname not in cid_map:
+            cid_map[clean_fname] = uri
+    return cid_map
+
+
+def replace_cid_sources_in_html(body_html: str, cid_map: dict[str, str]) -> str:
+    """Replace <img src='cid:...'> references with inlined safe raster data URIs."""
+    if not body_html or not cid_map or "cid:" not in body_html.lower():
+        return body_html
+
+    def _repl(match: re.Match[str]) -> str:
+        quote_ch = match.group(1)
+        raw_token = unquote(match.group(2) or "").strip("<> ").lower()
+        uri = cid_map.get(raw_token)
+        if not uri and "@" in raw_token:
+            uri = cid_map.get(raw_token.split("@", 1)[0])
+        if not uri:
+            return match.group(0)
+        return f"{quote_ch}{uri}{quote_ch}"
+
+    return _CID_SRC_RE.sub(_repl, body_html)
+
+
+def _clean_extracted_plain_text(text: str) -> str:
+    cleaned = re.sub(r"[\ufffc\ufffd]+", "", text or "")
+    return cleaned.strip()
+
 
 def _decode_part_bytes(raw: bytes, declared_charset: str | None) -> str:
     candidates = []
     if declared_charset:
         candidates.append(declared_charset)
-    candidates.extend(["utf-8", "utf-8-sig", "cp1258", "windows-1258", "cp1252", "iso-8859-1"])
+    candidates.extend(["utf-8", "utf-8-sig", "cp1258", "windows-1258", "gb18030", "cp1252", "iso-8859-1"])
     for enc in candidates:
         try:
             return raw.decode(enc)
@@ -73,6 +142,7 @@ def parse_eml_bytes(
     plain_parts: list[str] = []
     html_parts: list[str] = []
     attachments: list[RawAttachmentMeta] = []
+    cid_image_entries: list[tuple[str, str, str, bytes]] = []
     att_idx = 0
 
     for part in msg.walk():
@@ -84,9 +154,9 @@ def parse_eml_bytes(
         cid = str(part.get("Content-ID") or "").strip("<> ")
         payload_bytes = part.get_payload(decode=True) or b""
 
-        is_attachment = bool(fname or cdisp == "attachment" or (cdisp == "inline" and not ctype.startswith("text/")))
+        is_attachment = bool(fname or cdisp == "attachment" or ((cid or cdisp == "inline") and not ctype.startswith("text/")))
         if is_attachment:
-            safe_fname = str(fname or f"attachment_{att_idx + 1}.bin").strip()
+            safe_fname = str(fname or (cid.split("@", 1)[0] if cid else "") or f"attachment_{att_idx + 1}.bin").strip()
             ext = Path(safe_fname).suffix.lower()
             noise = is_inline_signature_noise(safe_fname, len(payload_bytes), cid)
             attachments.append(
@@ -99,6 +169,8 @@ def parse_eml_bytes(
                     is_inline_noise=noise,
                 )
             )
+            if ctype.startswith("image/") or ext in _EXT_TO_RASTER_MIME:
+                cid_image_entries.append((cid, safe_fname, ctype, payload_bytes))
             att_idx += 1
         elif ctype == "text/plain":
             plain_parts.append(_decode_part_bytes(payload_bytes, part.get_content_charset()))
@@ -106,12 +178,15 @@ def parse_eml_bytes(
             html_parts.append(_decode_part_bytes(payload_bytes, part.get_content_charset()))
 
     body_html = "\n".join(html_parts).strip()
-    body_text = "\n".join(plain_parts).strip()
+    if body_html and cid_image_entries:
+        body_html = replace_cid_sources_in_html(body_html, build_cid_data_uri_map(cid_image_entries))
+
+    body_text = _clean_extracted_plain_text("\n".join(plain_parts))
     if not body_text and body_html:
         soup = BeautifulSoup(body_html, "html.parser")
         for bad in soup(["script", "style"]):
             bad.decompose()
-        body_text = soup.get_text("\n").strip()
+        body_text = _clean_extracted_plain_text(soup.get_text("\n"))
 
     uid = message_uid or f"eml:{hashlib.sha1(raw_bytes).hexdigest()}"
     raw_meta: dict[str, Any] = {}
@@ -162,7 +237,8 @@ def save_attachment_from_eml(
         cdisp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "").lower()
         fname = part.get_filename()
-        is_attachment = bool(fname or cdisp == "attachment" or (cdisp == "inline" and not ctype.startswith("text/")))
+        cid = str(part.get("Content-ID") or "").strip("<> ")
+        is_attachment = bool(fname or cdisp == "attachment" or ((cid or cdisp == "inline") and not ctype.startswith("text/")))
         if is_attachment:
             if cur_idx == att_index:
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +269,7 @@ def parse_msg_file(msg_path: Path, message_uid: str = "") -> RawMailDetail:
         else:
             rec_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
-        body_text = str(msg.body or "").strip()
+        body_text = _clean_extracted_plain_text(str(msg.body or ""))
         html_raw = msg.htmlBody
         if isinstance(html_raw, bytes):
             body_html = _decode_part_bytes(html_raw, "utf-8")
@@ -201,20 +277,32 @@ def parse_msg_file(msg_path: Path, message_uid: str = "") -> RawMailDetail:
             body_html = str(html_raw or "").strip()
 
         atts: list[RawAttachmentMeta] = []
+        cid_image_entries: list[tuple[str, str, str, bytes]] = []
         for idx, att in enumerate(msg.attachments):
             fname = str(att.longFilename or att.shortFilename or f"attachment_{idx + 1}.bin").strip()
             data = att.data if isinstance(att.data, bytes) else b""
-            cid = str(getattr(att, "cid", "") or "")
+            cid = str(getattr(att, "cid", "") or "").strip("<> ")
+            ext = Path(fname).suffix.lower()
             atts.append(
                 RawAttachmentMeta(
                     att_index=idx,
                     filename=fname,
-                    ext=Path(fname).suffix.lower(),
+                    ext=ext,
                     size_bytes=len(data),
                     content_id=cid,
                     is_inline_noise=is_inline_signature_noise(fname, len(data), cid),
                 )
             )
+            if ext in _EXT_TO_RASTER_MIME:
+                cid_image_entries.append((cid, fname, _EXT_TO_RASTER_MIME[ext], data))
+
+        if body_html and cid_image_entries:
+            body_html = replace_cid_sources_in_html(body_html, build_cid_data_uri_map(cid_image_entries))
+        if not body_text and body_html:
+            soup = BeautifulSoup(body_html, "html.parser")
+            for bad in soup(["script", "style"]):
+                bad.decompose()
+            body_text = _clean_extracted_plain_text(soup.get_text("\n"))
 
         uid = message_uid or f"msg:{hashlib.sha1(msg_path.read_bytes()).hexdigest()}"
         hdr = RawMailHeader(

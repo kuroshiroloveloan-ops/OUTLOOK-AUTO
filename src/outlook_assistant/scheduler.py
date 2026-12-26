@@ -65,7 +65,31 @@ class ReminderScheduler:
 
     def get_active_alerts(self) -> list[dict[str, Any]]:
         with self._lock:
+            snapshot = list(self._active_alerts)
+        if not snapshot:
+            return []
+        ids = [int(a["id"]) for a in snapshot if int(a.get("id") or 0) > 0]
+        if not ids:
+            return snapshot
+        placeholders = ",".join("?" for _ in ids)
+        with self.db._lock:
+            still_open = {
+                int(r[0])
+                for r in self.db._conn.execute(
+                    f"SELECT id FROM tasks WHERE id IN ({placeholders}) AND status IN ('pending', 'snoozed')",
+                    ids,
+                ).fetchall()
+            }
+        with self._lock:
+            self._active_alerts = [a for a in self._active_alerts if int(a.get("id") or 0) == 0 or int(a["id"]) in still_open]
             return list(self._active_alerts)
+
+    def remove_active_alerts(self, task_ids: list[int]) -> None:
+        drop = {int(x) for x in task_ids}
+        if not drop:
+            return
+        with self._lock:
+            self._active_alerts = [a for a in self._active_alerts if int(a.get("id") or 0) not in drop]
 
     def remove_active_alert(self, task_id: int) -> None:
         with self._lock:

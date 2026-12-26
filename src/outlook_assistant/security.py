@@ -30,7 +30,7 @@ _FORBIDDEN_TAGS = {
 
 _URL_ATTRS = {"href", "src", "srcset", "action", "formaction", "xlink:href", "background", "poster"}
 _SAFE_SCHEME_RE = re.compile(
-    r"^(?:https?://|mailto:|tel:|cid:|#|/|data:image/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$)",
+    r"^(?:https?://|mailto:|tel:|cid:|#|/|data:image/(?:png|jpeg|jpg|gif|webp|bmp);base64,[a-z0-9+/=\s]+$)",
     re.IGNORECASE,
 )
 _DANGEROUS_STYLE_RE = re.compile(r"expression\s*\(|javascript\s*:|vbscript\s*:|@import|url\s*\(", re.IGNORECASE)
@@ -118,5 +118,7 @@ def sanitize_email_html(raw_html: str) -> str:
         if tag.name and tag.name.lower() == "a" and tag.has_attr("href"):
             tag.attrs["target"] = "_blank"
             tag.attrs["rel"] = "noopener noreferrer"
+        elif tag.name and tag.name.lower() == "img":
+            tag.attrs["referrerpolicy"] = "no-referrer"
 
     return str(soup)

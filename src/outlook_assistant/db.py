@@ -156,6 +156,7 @@ class Database:
                 direction TEXT NOT NULL DEFAULT 'inbound',
                 is_direct_to_me INTEGER NOT NULL DEFAULT 1,
                 subject TEXT NOT NULL DEFAULT '',
+                subject_base TEXT NOT NULL DEFAULT '',
                 sender_name TEXT NOT NULL DEFAULT '',
                 sender_email TEXT NOT NULL DEFAULT '',
                 recipients_json TEXT NOT NULL DEFAULT '{}',
@@ -177,6 +178,7 @@ class Database:
                 extracted_refs_json TEXT NOT NULL DEFAULT '[]',
                 suggested_reply TEXT NOT NULL DEFAULT '',
                 reply_state TEXT NOT NULL DEFAULT 'none',
+                user_handled INTEGER NOT NULL DEFAULT 0,
                 raw_meta_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
@@ -251,6 +253,16 @@ class Database:
         }
         if "ignore_sla" not in cust_cols:
             self._conn.execute("ALTER TABLE customers ADD COLUMN ignore_sla INTEGER NOT NULL DEFAULT 0")
+
+        email_cols = {
+            str(r["name"]).lower()
+            for r in self._conn.execute("PRAGMA table_info(emails)").fetchall()
+        }
+        if "subject_base" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN subject_base TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_subject_base ON emails(subject_base, received_at ASC)")
+        if "user_handled" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN user_handled INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -266,11 +278,35 @@ class Database:
 
     def _repair_legacy_greeting_summaries(self) -> None:
         from outlook_assistant.analyzer import _is_greeting_only_line, is_automated_einvoice_or_system_notice
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
+        updated = False
+        # Backfill subject_base for existing emails
+        missing_sb = self._conn.execute(
+            "SELECT id, subject FROM emails WHERE subject_base = '' AND subject != ''"
+        ).fetchall()
+        for r in missing_sb:
+            sb = normalize_subject_base(str(r["subject"] or ""))
+            if sb:
+                self._conn.execute("UPDATE emails SET subject_base = ? WHERE id = ?", (sb, int(r["id"])))
+                updated = True
+
+        # Strip U+FFFD / U+FFFC placeholder characters from preview_text / body_text
+        bad_chars = self._conn.execute(
+            "SELECT id, preview_text, body_text FROM emails WHERE preview_text LIKE '%\ufffd%' OR preview_text LIKE '%\ufffc%' OR ai_summary LIKE '%\ufffd%' OR ai_summary LIKE '%\ufffc%'"
+        ).fetchall()
+        for r in bad_chars:
+            p_clean = re.sub(r"[\ufffc\ufffd]+", "", str(r["preview_text"] or "")).strip()
+            b_clean = re.sub(r"[\ufffc\ufffd]+", "", str(r["body_text"] or "")).strip()
+            self._conn.execute(
+                "UPDATE emails SET preview_text = ?, body_text = ? WHERE id = ?",
+                (p_clean, b_clean, int(r["id"])),
+            )
+            updated = True
 
         rows = self._conn.execute(
             "SELECT id, subject, body_text, preview_text, ai_summary FROM emails WHERE ai_summary != '' AND length(ai_summary) <= 36"
         ).fetchall()
-        updated = False
         for r in rows:
             cur_sum = str(r["ai_summary"] or "").strip()
             if not _is_greeting_only_line(cur_sum):
@@ -287,6 +323,23 @@ class Database:
             if new_sum and new_sum != cur_sum:
                 self._conn.execute("UPDATE emails SET ai_summary = ? WHERE id = ?", (new_sum, int(r["id"])))
                 self._refresh_email_fts(int(r["id"]))
+                updated = True
+
+        # Strip non-digit false-positive PO tags (e.g. "SOPHIA", "SO TO") from cached extracted_refs_json
+        ref_rows = self._conn.execute(
+            "SELECT id, extracted_refs_json FROM emails WHERE extracted_refs_json != '[]' AND extracted_refs_json != ''"
+        ).fetchall()
+        for rr in ref_rows:
+            try:
+                old_refs = json.loads(rr["extracted_refs_json"] or "[]")
+            except Exception:
+                continue
+            clean_refs = [x for x in old_refs if any(ch.isdigit() for ch in str(x))]
+            if len(clean_refs) != len(old_refs):
+                self._conn.execute(
+                    "UPDATE emails SET extracted_refs_json = ? WHERE id = ?",
+                    (json.dumps(clean_refs, ensure_ascii=False), int(rr["id"])),
+                )
                 updated = True
 
         # Reclassify automated e-invoice bot mails that were previously marked needs_user_reply
@@ -839,8 +892,12 @@ class Database:
             ensure_ascii=False,
         )
         raw_meta_str = json.dumps(header.raw_meta or {}, ensure_ascii=False)
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
         rec_utc = normalize_iso_utc(header.received_at_iso)
         inet_id = (header.internet_msg_id or "").strip()
+        subj_base = normalize_subject_base(header.subject)
+        clean_preview = re.sub(r"[\ufffc\ufffd]+", "", header.preview_text or "").strip()
         with self._lock:
             if inet_id:
                 existing = self._conn.execute(
@@ -892,7 +949,7 @@ class Database:
                     """
                     UPDATE emails
                     SET account_id = ?, message_uid = ?, connector_type = ?, store_id = ?,
-                        folder_id = ?, entry_id = ?, body_status = ?,
+                        folder_id = ?, entry_id = ?, body_status = ?, subject_base = ?,
                         is_unread = ?, importance = ?, has_attachments = ?,
                         customer_id = ?, direction = ?, is_direct_to_me = ?, thread_key = ?, recipients_json = ?
                     WHERE id = ?
@@ -905,6 +962,7 @@ class Database:
                         header.folder_id,
                         header.entry_id,
                         next_bstatus,
+                        subj_base,
                         int(header.is_unread),
                         int(header.importance),
                         int(header.has_attachments),
@@ -925,10 +983,10 @@ class Database:
                 INSERT INTO emails(
                     account_id, message_uid, connector_type, store_id, folder_id, entry_id,
                     internet_msg_id, in_reply_to, thread_key, customer_id, direction, is_direct_to_me,
-                    subject, sender_name, sender_email, recipients_json, received_at,
+                    subject, subject_base, sender_name, sender_email, recipients_json, received_at,
                     is_unread, importance, has_attachments, preview_text, body_text,
                     body_status, ai_status, raw_meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preview_only', 'pending', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preview_only', 'pending', ?)
                 """,
                 (
                     account_id,
@@ -944,6 +1002,7 @@ class Database:
                     direction,
                     int(is_direct_to_me),
                     header.subject,
+                    subj_base,
                     header.sender_name,
                     header.sender_email.strip().lower(),
                     recipients_payload,
@@ -951,8 +1010,8 @@ class Database:
                     int(header.is_unread),
                     int(header.importance),
                     int(header.has_attachments),
-                    header.preview_text,
-                    header.preview_text,
+                    clean_preview,
+                    clean_preview,
                     raw_meta_str,
                 ),
             )
@@ -960,6 +1019,13 @@ class Database:
             self._refresh_email_fts(eid)
             self._conn.commit()
             return eid
+
+    def update_email_body_html(self, email_id: int, raw_html: str) -> str:
+        clean_html = sanitize_email_html(raw_html) if raw_html else ""
+        with self._lock:
+            self._conn.execute("UPDATE emails SET body_html = ? WHERE id = ?", (clean_html, email_id))
+            self._conn.commit()
+        return clean_html
 
     def save_email_detail(
         self,
@@ -980,11 +1046,14 @@ class Database:
             cur_row = self._conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
             if not cur_row:
                 return
-            body_text = detail.body_text or cur_row["body_text"] or cur_row["preview_text"]
+            body_text = re.sub(r"[\ufffc\ufffd]+", "", detail.body_text or cur_row["body_text"] or cur_row["preview_text"] or "").strip()
+            from outlook_assistant.followup_tracker import normalize_subject_base
+
+            subj_base = normalize_subject_base(detail.header.subject or cur_row["subject"] or "")
             self._conn.execute(
                 """
                 UPDATE emails
-                SET body_text = ?, body_html = ?, body_status = ?,
+                SET body_text = ?, body_html = ?, body_status = ?, subject_base = ?,
                     has_attachments = ?, real_attachment_count = ?,
                     recipients_json = ?,
                     sender_email = COALESCE(NULLIF(?, ''), sender_email),
@@ -997,6 +1066,7 @@ class Database:
                     body_text,
                     clean_html,
                     detail.body_status,
+                    subj_base,
                     int(bool(detail.attachments) or bool(cur_row["has_attachments"])),
                     real_att_count,
                     recipients_payload,
@@ -1165,6 +1235,138 @@ class Database:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._email_row_to_dict(r) for r in rows]
 
+    @staticmethod
+    def _conversation_group_key(row_dict: dict[str, Any]) -> str:
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
+        sb = str(row_dict.get("subject_base") or "").strip()
+        if not sb and row_dict.get("subject"):
+            sb = normalize_subject_base(str(row_dict.get("subject") or ""))
+        if sb and sb != "no-subject" and (len(sb) >= 10 or any(ch.isdigit() for ch in sb)):
+            return f"sb:{sb}"
+        tkey = str(row_dict.get("thread_key") or "").strip()
+        if tkey and not tkey.endswith(":no-subject"):
+            return f"tk:{tkey}"
+        return f"id:{row_dict.get('id')}"
+
+    def list_thread_emails(self, email_id: int) -> list[dict[str, Any]]:
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
+        with self._lock:
+            target = self._conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
+            if not target:
+                return []
+            t_id = int(target["id"])
+            t_key = str(target["thread_key"] or "").strip()
+            s_base = str(target["subject_base"] or "").strip() or normalize_subject_base(str(target["subject"] or ""))
+            c_id = target["customer_id"]
+            inet_id = str(target["internet_msg_id"] or "").strip()
+            reply_to = str(target["in_reply_to"] or "").strip()
+
+            conds = ["e.id = ?"]
+            params: list[Any] = [t_id]
+
+            if t_key and not t_key.endswith(":no-subject"):
+                conds.append("e.thread_key = ?")
+                params.append(t_key)
+
+            if s_base and s_base != "no-subject":
+                if len(s_base) >= 10 or any(ch.isdigit() for ch in s_base):
+                    conds.append("e.subject_base = ?")
+                    params.append(s_base)
+                else:
+                    conds.append("(e.subject_base = ? AND (e.customer_id IS ? OR e.customer_id IS NULL))")
+                    params.extend([s_base, c_id])
+
+            if inet_id:
+                conds.append("e.in_reply_to = ?")
+                params.append(inet_id)
+            if reply_to:
+                conds.append("(e.internet_msg_id = ? OR e.in_reply_to = ?)")
+                params.extend([reply_to, reply_to])
+
+            sql = f"""
+                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+                FROM emails e
+                LEFT JOIN customers c ON c.id = e.customer_id
+                WHERE {' OR '.join(conds)}
+                ORDER BY e.received_at ASC, e.id ASC
+            """
+            rows = self._conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = self._email_row_to_dict(r)
+                # Strip heavy full base64 HTML in thread summary list except keep body_text/preview_text & basic meta
+                d.pop("body_html", None)
+                out.append(d)
+            return out
+
+    def _attach_thread_counts_and_group(
+        self,
+        items: list[dict[str, Any]],
+        group_threads: bool = False,
+        limit: int = 150,
+    ) -> list[dict[str, Any]]:
+        if not items:
+            return []
+
+        sb_keys: set[str] = set()
+        tk_keys: set[str] = set()
+        for it in items:
+            gk = self._conversation_group_key(it)
+            it["_conv_key"] = gk
+            if gk.startswith("sb:"):
+                sb_keys.add(gk[3:])
+            elif gk.startswith("tk:"):
+                tk_keys.add(gk[3:])
+
+        sb_counts: dict[str, int] = {}
+        tk_counts: dict[str, int] = {}
+        with self._lock:
+            if sb_keys:
+                ph = ",".join("?" for _ in sb_keys)
+                for r in self._conn.execute(
+                    f"SELECT subject_base, COUNT(*) AS cnt FROM emails WHERE subject_base IN ({ph}) GROUP BY subject_base",
+                    list(sb_keys),
+                ).fetchall():
+                    sb_counts[str(r["subject_base"])] = int(r["cnt"])
+            if tk_keys:
+                ph = ",".join("?" for _ in tk_keys)
+                for r in self._conn.execute(
+                    f"SELECT thread_key, COUNT(*) AS cnt FROM emails WHERE thread_key IN ({ph}) GROUP BY thread_key",
+                    list(tk_keys),
+                ).fetchall():
+                    tk_counts[str(r["thread_key"])] = int(r["cnt"])
+
+        for it in items:
+            gk = it["_conv_key"]
+            if gk.startswith("sb:"):
+                it["thread_count"] = max(1, sb_counts.get(gk[3:], 1))
+            elif gk.startswith("tk:"):
+                it["thread_count"] = max(1, tk_counts.get(gk[3:], 1))
+            else:
+                it["thread_count"] = 1
+
+        if not group_threads:
+            for it in items:
+                it.pop("_conv_key", None)
+            return items[:limit]
+
+        grouped_out: list[dict[str, Any]] = []
+        seen_groups: dict[str, dict[str, Any]] = {}
+        for it in items:
+            gk = it.pop("_conv_key")
+            if gk not in seen_groups:
+                seen_groups[gk] = it
+                grouped_out.append(it)
+            else:
+                rep = seen_groups[gk]
+                if it.get("reply_state") == "unreplied" and rep.get("reply_state") != "unreplied":
+                    rep["reply_state"] = "unreplied"
+                if (it.get("real_attachment_count") or 0) > 0 and not rep.get("has_attachments"):
+                    rep["has_attachments"] = 1
+        return grouped_out[:limit]
+
     def list_emails(
         self,
         view: str = "all",
@@ -1174,10 +1376,13 @@ class Database:
         date_to: str = "",
         limit: int = 150,
         offset: int = 0,
+        group_threads: bool = False,
     ) -> list[dict[str, Any]]:
+        fetch_limit = limit * 3 if group_threads else limit
         if search_query.strip():
-            results = self.search_emails_fts(search_query, customer_id=customer_id, limit=limit)
-            return self._filter_emails_in_memory(results, view=view, date_from=date_from, date_to=date_to)
+            results = self.search_emails_fts(search_query, customer_id=customer_id, limit=fetch_limit)
+            filtered = self._filter_emails_in_memory(results, view=view, date_from=date_from, date_to=date_to)
+            return self._attach_thread_counts_and_group(filtered, group_threads=group_threads, limit=limit)
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -1217,10 +1422,11 @@ class Database:
             ORDER BY e.received_at DESC
             LIMIT ? OFFSET ?
         """
-        params.extend([limit, offset])
+        params.extend([fetch_limit, offset])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._email_row_to_dict(r) for r in rows]
+            items = [self._email_row_to_dict(r) for r in rows]
+        return self._attach_thread_counts_and_group(items, group_threads=group_threads, limit=limit)
 
     def _filter_emails_in_memory(
         self, items: list[dict[str, Any]], view: str, date_from: str, date_to: str
@@ -1422,10 +1628,27 @@ class Database:
         source: str = "ai",
     ) -> int:
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT id FROM tasks WHERE email_id = ? AND task_type = ? AND lower(title) = ?",
-                (email_id, task_type, title.strip().lower()),
-            ).fetchone()
+            if source != "manual" and email_id:
+                em_row = self._conn.execute(
+                    "SELECT user_handled FROM emails WHERE id = ?",
+                    (email_id,),
+                ).fetchone()
+                if em_row and int(em_row["user_handled"] or 0) == 1:
+                    return 0
+                existing = self._conn.execute(
+                    """
+                    SELECT id FROM tasks
+                    WHERE email_id = ?
+                      AND (lower(title) = ? OR (task_type = ? AND source != 'manual'))
+                    LIMIT 1
+                    """,
+                    (email_id, title.strip().lower(), task_type),
+                ).fetchone()
+            else:
+                existing = self._conn.execute(
+                    "SELECT id FROM tasks WHERE email_id = ? AND task_type = ? AND lower(title) = ?",
+                    (email_id, task_type, title.strip().lower()),
+                ).fetchone()
             if existing:
                 return int(existing["id"])
             return self.create_task(
@@ -1531,14 +1754,86 @@ class Database:
             )
             self._conn.commit()
 
-    def complete_task(self, task_id: int, completed_iso: str | None = None) -> None:
+    def mark_email_work_handled(
+        self,
+        email_id: int,
+        completed_iso: str | None = None,
+        include_manual: bool = False,
+    ) -> list[int]:
         ts = normalize_iso_utc(completed_iso) if completed_iso else _now_iso()
+        completed_ids: list[int] = []
         with self._lock:
+            em = self._conn.execute(
+                "SELECT id, thread_key, subject_base, customer_id, received_at FROM emails WHERE id = ?",
+                (email_id,),
+            ).fetchone()
+            if not em:
+                return []
+
+            target_eids = {int(em["id"])}
+            t_key = str(em["thread_key"] or "").strip()
+            t_rec = str(em["received_at"] or "")
+            if t_key and not t_key.endswith(":no-subject") and t_rec:
+                earlier = self._conn.execute(
+                    "SELECT id FROM emails WHERE thread_key = ? AND received_at <= ?",
+                    (t_key, t_rec),
+                ).fetchall()
+                for r in earlier:
+                    target_eids.add(int(r["id"]))
+
+            ph = ",".join("?" for _ in target_eids)
+            eid_list = list(target_eids)
+            self._conn.execute(
+                f"""
+                UPDATE emails
+                SET user_handled = 1,
+                    reply_state = CASE
+                        WHEN reply_state = 'unreplied' THEN 'replied'
+                        WHEN reply_state = 'waiting_reply' THEN 'followed_up'
+                        ELSE reply_state
+                    END
+                WHERE id IN ({ph})
+                """,
+                eid_list,
+            )
+
+            task_sql = f"""
+                SELECT id FROM tasks
+                WHERE email_id IN ({ph})
+                  AND status IN ('pending', 'snoozed')
+            """
+            if not include_manual:
+                task_sql += " AND source != 'manual'"
+            rows_to_close = self._conn.execute(task_sql, eid_list).fetchall()
+            for tr in rows_to_close:
+                completed_ids.append(int(tr["id"]))
+
+            if completed_ids:
+                tph = ",".join("?" for _ in completed_ids)
+                self._conn.execute(
+                    f"UPDATE tasks SET status = 'completed', completed_at = ? WHERE id IN ({tph})",
+                    [ts, *completed_ids],
+                )
+            self._conn.commit()
+        return completed_ids
+
+    def complete_task(self, task_id: int, completed_iso: str | None = None) -> list[int]:
+        ts = normalize_iso_utc(completed_iso) if completed_iso else _now_iso()
+        closed_ids = [int(task_id)]
+        with self._lock:
+            row = self._conn.execute("SELECT email_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
             self._conn.execute(
                 "UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?",
                 (ts, task_id),
             )
             self._conn.commit()
+            linked_eid = int(row["email_id"]) if (row and row["email_id"] is not None) else None
+        if linked_eid is not None:
+            sibling_closed = self.mark_email_work_handled(linked_eid, completed_iso=ts, include_manual=False)
+            for sid in sibling_closed:
+                if sid not in closed_ids:
+                    closed_ids.append(sid)
+        return closed_ids
 
     def update_task(
         self,

@@ -72,7 +72,7 @@ _QUOTATION_ORDER_RE = re.compile(
     re.IGNORECASE,
 )
 _PO_REF_RE = re.compile(
-    r"\b(?:PO|SO|INV|BKG|PI|CONT|BL|TK)[\-#:\s]?[A-Z0-9]{2,}(?:[\-/][A-Z0-9]{1,})*\b",
+    r"\b(?:PO|SO|INV|BKG|PI|CONT|BL|TK)[\-#:\s]?(?=[A-Z0-9\-/]*\d)[A-Z0-9]{2,}(?:[\-/][A-Z0-9]{1,})*\b",
     re.IGNORECASE,
 )
 
@@ -147,8 +147,8 @@ _GREETING_ONLY_EXACT = {
 
 
 def _is_greeting_only_line(line: str) -> bool:
-    s = (line or "").strip()
-    if not s:
+    s = re.sub(r"[\ufffc\ufffd]+", "", line or "").strip()
+    if not s or not any(ch.isalnum() for ch in s):
         return True
     norm = re.sub(r"[\s!！,，.。:：;；~～\-—]+", " ", s).strip().lower()
     if not norm:

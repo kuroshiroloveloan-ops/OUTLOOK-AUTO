@@ -11,6 +11,9 @@
     emails: [],
     selectedEmailId: null,
     currentEmail: null,
+    currentThreadEmails: [],
+    groupThreads: true,
+    threadOrderAsc: true,
     detailTab: 'mail',
     taskStatusFilter: 'open',
     currentDetailAttachments: [],
@@ -301,7 +304,10 @@
   }
 
   async function loadAndRenderEmails() {
-    const params = new URLSearchParams({ view: state.view });
+    const params = new URLSearchParams({
+      view: state.view,
+      group_threads: state.groupThreads ? 'true' : 'false',
+    });
     if (state.customerId) params.set('customer_id', String(state.customerId));
     if (state.searchQuery) params.set('q', state.searchQuery);
     if (state.dateFrom) params.set('date_from', state.dateFrom);
@@ -347,10 +353,13 @@
       const sum = mkEl('div', 'mail-summary', em.ai_summary || em.preview_text || '');
 
       const chips = mkEl('div', 'chip-row');
+      if ((em.thread_count || 1) > 1) {
+        chips.appendChild(mkEl('span', 'chip chip-teal', `${em.thread_count} mail trong luồng`));
+      }
       if (em.customer_name) chips.appendChild(mkEl('span', 'chip chip-teal', em.customer_name));
       if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
       else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
-      else if (em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã phản hồi'));
+      else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
       else if (em.reply_state === 'teammate_replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đồng nghiệp đã rep'));
 
       if (em.ai_priority === 'urgent') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
@@ -430,9 +439,12 @@
         btnDone.type = 'button';
         btnDone.addEventListener('click', async (ev) => {
           ev.stopPropagation();
-          await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
-          showToast('Đã đánh dấu hoàn thành công việc.');
-          refreshCenterPane();
+          const res = await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
+          updateCounts(res.counts);
+          showToast('Đã hoàn thành! Công việc này sẽ không hiện nhắc lại nữa.');
+          await loadCustomers();
+          await refreshCenterPane();
+          if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
         });
 
         const btnSnooze = mkEl('button', 'btn btn-xs', 'Hoãn 30p');
@@ -526,7 +538,88 @@
     }
   }
 
-  async function selectEmail(emailId, preferredTab = 'mail') {
+  function renderThreadTimelineAndTab(em) {
+    const threadList = em.thread_emails && em.thread_emails.length ? em.thread_emails : [em];
+    state.currentThreadEmails = threadList;
+    document.getElementById('detailThreadCount').textContent = String(threadList.length);
+
+    const bar = document.getElementById('threadTimelineBar');
+    bar.classList.toggle('hidden', threadList.length <= 1);
+
+    const curIdx = Math.max(0, threadList.findIndex((m) => m.id === em.id));
+    if (threadList.length > 1) {
+      document.getElementById('threadPositionLabel').textContent = `Luồng ${curIdx + 1}/${threadList.length}`;
+      document.getElementById('btnPrevThreadMail').disabled = curIdx <= 0;
+      document.getElementById('btnNextThreadMail').disabled = curIdx >= threadList.length - 1;
+
+      const pillsWrap = document.getElementById('threadStepPills');
+      pillsWrap.replaceChildren();
+      threadList.forEach((m, idx) => {
+        const who = m.direction === 'outbound'
+          ? 'Bạn'
+          : (m.sender_name || (m.sender_email || '').split('@')[0] || 'Mail');
+        const shortWho = who.length > 14 ? who.slice(0, 13) + '…' : who;
+        const pill = mkEl(
+          'button',
+          'thread-step-pill' + (m.id === em.id ? ' active' : ''),
+          `#${idx + 1} ${shortWho} (${fmtDate(m.received_at).slice(-5)})`
+        );
+        pill.type = 'button';
+        pill.title = `${m.sender_name || m.sender_email} • ${fmtDate(m.received_at)}\n${m.subject || ''}`;
+        pill.addEventListener('click', () => selectEmail(m.id, 'mail'));
+        pillsWrap.appendChild(pill);
+      });
+    }
+
+    // Render full thread cards list in "Luồng mail" tab
+    const cardsBox = document.getElementById('detailThreadList');
+    cardsBox.replaceChildren();
+    document.getElementById('btnReverseThreadOrder').textContent = state.threadOrderAsc
+      ? 'Thứ tự: Cũ → Mới'
+      : 'Thứ tự: Mới → Cũ';
+
+    const ordered = state.threadOrderAsc ? [...threadList] : [...threadList].reverse();
+    for (const m of ordered) {
+      const origIdx = threadList.findIndex((x) => x.id === m.id) + 1;
+      const isCurrent = m.id === em.id;
+      const card = mkEl('div', 'thread-msg-card' + (isCurrent ? ' is-current' : ''));
+
+      const hdr = mkEl('div', 'thread-msg-header');
+      const left = mkEl('div', 'chip-row');
+      left.appendChild(mkEl('span', 'chip' + (isCurrent ? ' chip-teal' : ''), `#${origIdx}`));
+      const dirLabel = m.direction === 'outbound'
+        ? 'Bạn gửi đi'
+        : (m.direction === 'internal' ? 'Nội bộ' : 'Khách gửi');
+      left.appendChild(mkEl('span', 'chip', dirLabel));
+      const senderTxt = m.sender_name && m.sender_email && m.sender_name !== m.sender_email
+        ? `${m.sender_name} <${m.sender_email}>`
+        : (m.sender_email || m.sender_name || '');
+      left.appendChild(mkEl('strong', '', senderTxt));
+      if (isCurrent) left.appendChild(mkEl('span', 'chip chip-ok', 'Đang mở'));
+
+      const right = mkEl('div', 'chip-row');
+      right.appendChild(mkEl('span', 'mail-time', fmtDate(m.received_at)));
+      if (!isCurrent) {
+        const btnOpenMsg = mkEl('button', 'btn btn-xs btn-primary', 'Xem chi tiết & Ảnh / File');
+        btnOpenMsg.type = 'button';
+        btnOpenMsg.addEventListener('click', () => selectEmail(m.id, 'mail'));
+        right.appendChild(btnOpenMsg);
+      } else {
+        const btnSwitchRead = mkEl('button', 'btn btn-xs', 'Đọc khung lớn');
+        btnSwitchRead.type = 'button';
+        btnSwitchRead.addEventListener('click', () => setDetailTab('mail'));
+        right.appendChild(btnSwitchRead);
+      }
+      hdr.append(left, right);
+
+      const bodyPreview = (m.body_text || m.ai_summary || m.preview_text || '(Bấm "Xem chi tiết & Ảnh / File" để nạp toàn bộ nội dung email cũ này)').trim();
+      const bodyBox = mkEl('div', 'thread-msg-body', bodyPreview);
+      card.append(hdr, bodyBox);
+      cardsBox.appendChild(card);
+    }
+  }
+
+  async function selectEmail(emailId, preferredTab = null) {
     const isSameEmail = state.selectedEmailId === emailId;
     state.selectedEmailId = emailId;
     if (['tasks_board', 'appointments'].includes(state.view)) {
@@ -703,7 +796,13 @@
     const mailTasks = em.tasks || [];
     const openTaskCnt = mailTasks.filter((t) => t.status !== 'completed').length;
     document.getElementById('detailTaskCount').textContent = String(openTaskCnt);
-    renderDetailTasks(mailTasks);
+    renderDetailTasks(mailTasks, Boolean(em.user_handled));
+    renderThreadTimelineAndTab(em);
+
+    const btnHandled = document.getElementById('btnMarkEmailHandled');
+    const isFullyDone = Boolean(em.user_handled) && openTaskCnt === 0 && em.reply_state !== 'unreplied';
+    btnHandled.textContent = isFullyDone ? '✓ Đã hoàn tất' : '✓ Đã xử lý xong';
+    btnHandled.classList.toggle('is-active', isFullyDone);
     document.getElementById('replyDraftInput').value = em.suggested_reply || '';
 
     // Tab 1: Full-Height Sandboxed Email Body Viewer
@@ -724,42 +823,48 @@
     }
   }
 
-  function renderDetailTasks(tasks) {
+  function renderDetailTasks(tasks, isEmailHandled = false) {
     const box = document.getElementById('detailTasksList');
     box.replaceChildren();
-    if (!tasks.length) {
-      box.appendChild(mkEl('div', 'helper-text', 'Chưa có nhắc hẹn nào gắn với mail này. Bạn có thể bấm "+ Nhắc sau 30p" hoặc "+ Đặt lịch hẹn".'));
+    const openTasks = (tasks || []).filter((t) => t.status !== 'completed');
+    const doneCount = (tasks || []).length - openTasks.length;
+
+    if (!openTasks.length) {
+      const msg = (doneCount > 0 || isEmailHandled)
+        ? '✓ Đã xử lý xong công việc của email này (sẽ không hiện nhắc lại nữa).'
+        : 'Chưa có nhắc hẹn nào đang mở. Bạn có thể bấm "+ Nhắc sau 30p" hoặc "+ Đặt lịch hẹn".';
+      box.appendChild(mkEl('div', 'helper-text', msg));
       return;
     }
-    for (const t of tasks) {
-      const isDone = t.status === 'completed';
-      const isOverdue = !isDone && isPastDue(t.due_at);
+    for (const t of openTasks) {
+      const isOverdue = isPastDue(t.due_at);
       const row = mkEl('div', 'task-item-card' + (isOverdue ? ' overdue' : ''));
       const left = mkEl('div');
-      const title = mkEl('div', '', (isDone ? '✓ ' : '') + t.title);
+      const title = mkEl('div', '', t.title);
       title.style.fontWeight = '700';
-      if (isDone) title.style.textDecoration = 'line-through';
       const sub = mkEl('div', 'helper-text', t.due_at ? `Hạn / Nhắc: ${fmtDate(t.due_at)}` : 'Không đặt hạn giờ');
       left.append(title, sub);
 
       const right = mkEl('div');
       right.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;';
-      if (!isDone) {
-        const bDone = mkEl('button', 'btn btn-sm btn-primary', 'Xong');
-        bDone.type = 'button';
-        bDone.addEventListener('click', async () => {
-          await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
-          selectEmail(state.selectedEmailId, 'work');
-          if (['tasks_board', 'appointments'].includes(state.view)) loadAndRenderTasksBoard();
-        });
-        const bPush = mkEl('button', 'btn btn-sm', 'Lịch Outlook');
-        bPush.type = 'button';
-        bPush.addEventListener('click', async () => {
-          await api(`/api/tasks/${t.id}/push-outlook`, { method: 'POST' });
-          showToast('Đã đẩy nhắc hẹn sang Outlook Calendar / Task.');
-        });
-        right.append(bDone, bPush);
-      }
+      const bDone = mkEl('button', 'btn btn-sm btn-primary', '✓ Đã xong');
+      bDone.type = 'button';
+      bDone.addEventListener('click', async () => {
+        const res = await api(`/api/tasks/${t.id}/complete`, { method: 'POST' });
+        updateCounts(res.counts);
+        showToast('Đã hoàn thành! Công việc này sẽ không hiện nhắc lại nữa.');
+        await loadCustomers();
+        await selectEmail(state.selectedEmailId, 'work');
+        if (['tasks_board', 'appointments'].includes(state.view)) await loadAndRenderTasksBoard();
+        else await refreshCenterPane(true);
+      });
+      const bPush = mkEl('button', 'btn btn-sm', 'Lịch Outlook');
+      bPush.type = 'button';
+      bPush.addEventListener('click', async () => {
+        await api(`/api/tasks/${t.id}/push-outlook`, { method: 'POST' });
+        showToast('Đã đẩy nhắc hẹn sang Outlook Calendar / Task.');
+      });
+      right.append(bDone, bPush);
       row.append(left, right);
       box.appendChild(row);
     }
@@ -1122,6 +1227,41 @@
   for (const tabBtn of document.querySelectorAll('#detailTabsBar [data-detail-tab]')) {
     tabBtn.addEventListener('click', () => setDetailTab(tabBtn.dataset.detailTab));
   }
+
+  document.getElementById('btnToggleGroupThreads').addEventListener('click', () => {
+    state.groupThreads = !state.groupThreads;
+    document.getElementById('btnToggleGroupThreads').classList.toggle('active', state.groupThreads);
+    refreshCenterPane();
+  });
+
+  document.getElementById('btnMarkEmailHandled').addEventListener('click', async () => {
+    if (!state.selectedEmailId) return;
+    const res = await api(`/api/emails/${state.selectedEmailId}/mark-handled`, { method: 'POST' });
+    updateCounts(res.counts);
+    showToast('Đã đánh dấu xử lý xong! Email và nhắc việc này sẽ không hiện nhắc lại nữa.');
+    await loadCustomers();
+    await refreshCenterPane(true);
+    await selectEmail(state.selectedEmailId, state.detailTab);
+  });
+
+  document.getElementById('btnOpenThreadTab').addEventListener('click', () => setDetailTab('thread'));
+
+  document.getElementById('btnPrevThreadMail').addEventListener('click', () => {
+    const list = state.currentThreadEmails || [];
+    const idx = list.findIndex((m) => m.id === state.selectedEmailId);
+    if (idx > 0) selectEmail(list[idx - 1].id, 'mail');
+  });
+
+  document.getElementById('btnNextThreadMail').addEventListener('click', () => {
+    const list = state.currentThreadEmails || [];
+    const idx = list.findIndex((m) => m.id === state.selectedEmailId);
+    if (idx >= 0 && idx < list.length - 1) selectEmail(list[idx + 1].id, 'mail');
+  });
+
+  document.getElementById('btnReverseThreadOrder').addEventListener('click', () => {
+    state.threadOrderAsc = !state.threadOrderAsc;
+    if (state.currentEmail) renderThreadTimelineAndTab(state.currentEmail);
+  });
 
   document.getElementById('btnJumpToWorkTab').addEventListener('click', () => {
     setDetailTab('work');
@@ -1822,9 +1962,11 @@
       tplSel.appendChild(o);
     }
 
-    const accounts = envRes.accounts || [];
-    if (accounts.length) {
-      const label = accounts.map((a) => a.account_name).join(' + ');
+    const allAccs = envRes.accounts || [];
+    const enabledAccs = allAccs.filter((a) => a.enabled);
+    const displayAccs = enabledAccs.length ? enabledAccs : allAccs;
+    if (displayAccs.length) {
+      const label = displayAccs.map((a) => a.account_name).join(' + ');
       const syncTime = healthRes.last_sync_at ? ` • ${fmtDate(healthRes.last_sync_at)}` : '';
       document.getElementById('connectionStatusText').textContent = `${label}${syncTime}`;
     } else {

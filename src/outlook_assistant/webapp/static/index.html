@@ -169,6 +169,7 @@
           </div>
 
           <div class="filter-bar" id="emailFilterBar">
+            <button type="button" class="seg-pill active" id="btnToggleGroupThreads" title="Gom các email chung tiêu đề &amp; luồng trao đổi vào cùng một dòng">Gộp luồng</button>
             <input type="date" id="filterDateFrom" title="Từ ngày" aria-label="Từ ngày">
             <span style="color:var(--color-muted);font-size:12px;">→</span>
             <input type="date" id="filterDateTo" title="Đến ngày" aria-label="Đến ngày">
@@ -225,6 +226,7 @@
             <div class="detail-header-top">
               <div class="chip-row" id="detailBadges"></div>
               <div class="detail-header-actions">
+                <button type="button" class="btn btn-xs" id="btnMarkEmailHandled" title="Đánh dấu công việc của email này đã xong để không hiện nhắc lại nữa">✓ Đã xử lý xong</button>
                 <button type="button" class="btn btn-xs btn-primary" id="btnJumpToWorkTab" title="Mở khung soạn nháp trả lời & nhắc việc">
                   <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
                   <span>Trả lời / Nhắc việc</span>
@@ -242,7 +244,12 @@
           <div class="detail-tabs" id="detailTabsBar" role="tablist" aria-label="Chế độ xem chi tiết email">
             <button type="button" class="detail-tab active" data-detail-tab="mail" role="tab" aria-selected="true">
               <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              <span>Nội dung & Tóm tắt</span>
+              <span>Nội dung &amp; Tóm tắt</span>
+            </button>
+            <button type="button" class="detail-tab" data-detail-tab="thread" role="tab" aria-selected="false">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Luồng mail</span>
+              <span class="tab-count" id="detailThreadCount">1</span>
             </button>
             <button type="button" class="detail-tab" data-detail-tab="files" role="tab" aria-selected="false">
               <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
@@ -251,12 +258,12 @@
             </button>
             <button type="button" class="detail-tab" data-detail-tab="work" role="tab" aria-selected="false">
               <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-              <span>Việc cần làm & Trả lời</span>
+              <span>Việc &amp; Trả lời</span>
               <span class="tab-count" id="detailTaskCount">0</span>
             </button>
           </div>
 
-          <!-- TAB 1: Reading View (Compact Summary + Slim Attachment Bar + Full-Height Email Body) -->
+          <!-- TAB 1: Reading View (Compact Summary + Thread Timeline + Slim Attachment Bar + Full-Height Email Body) -->
           <div class="detail-tab-panel" id="detailTabMail" data-tab-panel="mail">
             <div class="ai-strip" id="detailAiBox">
               <div class="ai-strip-main">
@@ -264,6 +271,18 @@
                 <span id="detailAiSummary" class="ai-strip-text"></span>
               </div>
               <div id="detailRefsRow" class="chip-row"></div>
+            </div>
+
+            <div class="thread-timeline-bar hidden" id="threadTimelineBar">
+              <div class="thread-timeline-left">
+                <span class="thread-timeline-label" id="threadPositionLabel">Luồng 1/1</span>
+                <div class="thread-step-list" id="threadStepPills"></div>
+              </div>
+              <div class="thread-timeline-actions">
+                <button type="button" class="btn btn-xs" id="btnPrevThreadMail" title="Xem email cũ hơn trong luồng này">← Mail cũ</button>
+                <button type="button" class="btn btn-xs" id="btnNextThreadMail" title="Xem email mới hơn trong luồng này">Mail mới →</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnOpenThreadTab" title="Xem danh sách đầy đủ mọi email cũ và mới trong luồng">Xem cả luồng</button>
+              </div>
             </div>
 
             <div class="quick-att-strip hidden" id="quickAttStrip">
@@ -280,6 +299,20 @@
 
             <div class="email-body-card">
               <iframe id="emailBodyFrame" class="email-iframe" sandbox="" title="Nội dung email đã làm sạch an toàn"></iframe>
+            </div>
+          </div>
+
+          <!-- TAB 1.5: Full Conversation Thread History (All Older & Newer Emails in Thread) -->
+          <div class="detail-tab-panel hidden" id="detailTabThread" data-tab-panel="thread">
+            <div class="card detail-panel-scroll">
+              <div class="card-header" style="flex-wrap:wrap;">
+                <div>
+                  <h3 class="card-title">Lịch sử toàn bộ Email trong cùng Luồng hội thoại</h3>
+                  <div class="helper-text" id="detailThreadSubtitle">Bấm vào bất kỳ email cũ nào bên dưới để mở đầy đủ nội dung HTML, hình ảnh &amp; file đính kèm.</div>
+                </div>
+                <button type="button" class="btn btn-xs" id="btnReverseThreadOrder">Thứ tự: Cũ → Mới</button>
+              </div>
+              <div class="thread-cards-list" id="detailThreadList"></div>
             </div>
           </div>
 

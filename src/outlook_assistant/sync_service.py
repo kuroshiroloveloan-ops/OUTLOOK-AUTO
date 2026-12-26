@@ -13,8 +13,11 @@ from outlook_assistant.config import AppSettings, load_settings, save_settings
 from outlook_assistant.connectors.base import MailConnector, detect_outlook_environment
 from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
 from outlook_assistant.connectors.file_importer import (
+    _EXT_TO_RASTER_MIME,
+    build_cid_data_uri_map,
     parse_eml_bytes,
     parse_msg_file,
+    replace_cid_sources_in_html,
     save_attachment_from_eml,
     save_attachment_from_msg,
 )
@@ -374,32 +377,107 @@ class SyncService:
             expects_their_reply=result.expects_their_reply,
         )
 
-        for tspec in result.tasks:
-            due_iso = tspec.due_at_iso
-            remind_iso = due_iso
-            if due_iso:
-                try:
-                    due_parsed = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
-                    rem_dt = due_parsed - timedelta(minutes=max(0, int(tspec.remind_before_minutes)))
-                    remind_iso = rem_dt.isoformat(timespec="seconds")
-                except Exception:
-                    remind_iso = due_iso
-            else:
-                remind_iso = (now_dt + timedelta(hours=2)).isoformat(timespec="seconds")
+        if not bool(em.get("user_handled")):
+            for tspec in result.tasks:
+                due_iso = tspec.due_at_iso
+                remind_iso = due_iso
+                if due_iso:
+                    try:
+                        due_parsed = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
+                        rem_dt = due_parsed - timedelta(minutes=max(0, int(tspec.remind_before_minutes)))
+                        remind_iso = rem_dt.isoformat(timespec="seconds")
+                    except Exception:
+                        remind_iso = due_iso
+                else:
+                    remind_iso = (now_dt + timedelta(hours=2)).isoformat(timespec="seconds")
 
-            self.db.upsert_auto_task(
-                email_id=email_id,
-                customer_id=em.get("customer_id"),
-                title=tspec.title,
-                task_type=tspec.task_type,
-                priority=tspec.priority,
-                due_at=due_iso,
-                remind_at=remind_iso,
-                description=tspec.evidence,
-                source=result.source,
-            )
+                self.db.upsert_auto_task(
+                    email_id=email_id,
+                    customer_id=em.get("customer_id"),
+                    title=tspec.title,
+                    task_type=tspec.task_type,
+                    priority=tspec.priority,
+                    due_at=due_iso,
+                    remind_at=remind_iso,
+                    description=tspec.evidence,
+                    source=result.source,
+                )
 
         return self.db.get_email(email_id)
+
+    def heal_inline_cid_images(self, email_id: int) -> dict[str, Any] | None:
+        """Resolve <img src='cid:...'> in already-hydrated emails into safe raster data URIs and cache in SQLite."""
+        em = self.db.get_email(email_id)
+        if not em:
+            return None
+        cur_html = str(em.get("body_html") or "")
+        if "cid:" not in cur_html.lower():
+            return em
+
+        raw_meta = json.loads(em.get("raw_meta_json") or "{}")
+        source_path = str(raw_meta.get("source_path") or "")
+
+        try:
+            if source_path and Path(source_path).is_file():
+                sp = Path(source_path)
+                if sp.suffix.lower() == ".eml":
+                    reparsed = parse_eml_bytes(sp.read_bytes(), message_uid=str(em["message_uid"]), source_path=source_path)
+                    if reparsed.body_html and "data:image/" in reparsed.body_html:
+                        self.db.update_email_body_html(email_id, reparsed.body_html)
+                        return self.db.get_email(email_id)
+                elif sp.suffix.lower() == ".msg":
+                    reparsed = parse_msg_file(sp, message_uid=str(em["message_uid"]))
+                    if reparsed.body_html and "data:image/" in reparsed.body_html:
+                        self.db.update_email_body_html(email_id, reparsed.body_html)
+                        return self.db.get_email(email_id)
+
+            acc = self.db.get_account(int(em["account_id"]))
+            conn = self.get_connector_for_account(acc)
+            if isinstance(conn, DirectImapConnector):
+                raw_rfc822 = conn._fetch_raw_rfc822(str(em.get("folder_id") or "INBOX"), str(em.get("entry_id") or ""))
+                reparsed = parse_eml_bytes(
+                    raw_rfc822,
+                    message_uid=str(em["message_uid"]),
+                    connector_type="imap_direct",
+                    store_id=str(em.get("store_id") or ""),
+                    folder_id=str(em.get("folder_id") or "INBOX"),
+                )
+                if reparsed.body_html:
+                    self.db.update_email_body_html(email_id, reparsed.body_html)
+                    return self.db.get_email(email_id)
+
+            if conn is not None and not getattr(conn, "oom_guarded", False):
+                temp_dir = self.data_dir / "temp_extract"
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                img_entries: list[tuple[str, str, str, bytes]] = []
+                for att in em.get("attachments") or []:
+                    fname = str(att.get("filename") or "")
+                    ext = str(att.get("ext") or Path(fname).suffix).lower()
+                    fsize = int(att.get("size_bytes") or 0)
+                    if ext not in _EXT_TO_RASTER_MIME or fsize > 5 * 1024 * 1024:
+                        continue
+                    tmp_file = temp_dir / f"cid_{email_id}_{att['att_index']}{ext}"
+                    try:
+                        conn.save_attachment_to(em, int(att["att_index"]), tmp_file)
+                        if tmp_file.is_file():
+                            img_entries.append(
+                                (
+                                    str(att.get("content_id") or ""),
+                                    fname,
+                                    _EXT_TO_RASTER_MIME[ext],
+                                    tmp_file.read_bytes(),
+                                )
+                            )
+                    finally:
+                        tmp_file.unlink(missing_ok=True)
+                if img_entries:
+                    replaced = replace_cid_sources_in_html(cur_html, build_cid_data_uri_map(img_entries))
+                    if replaced != cur_html:
+                        self.db.update_email_body_html(email_id, replaced)
+                        return self.db.get_email(email_id)
+        except Exception:
+            pass
+        return em
 
     def hydrate_email_on_demand(self, email_id: int, force_com_prompt: bool = False) -> dict[str, Any] | None:
         em = self.db.get_email(email_id)

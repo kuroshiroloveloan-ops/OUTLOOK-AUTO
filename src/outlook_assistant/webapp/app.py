@@ -535,6 +535,7 @@ def create_app(
         date_to: str = "",
         limit: int = 150,
         offset: int = 0,
+        group_threads: bool = False,
     ) -> dict[str, Any]:
         emails = db.list_emails(
             view=view,
@@ -544,6 +545,7 @@ def create_app(
             date_to=date_to,
             limit=limit,
             offset=offset,
+            group_threads=group_threads,
         )
         return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
 
@@ -554,7 +556,24 @@ def create_app(
             raise HTTPException(404, "Không tìm thấy email.")
         if hydrate and em.get("body_status") in ("preview_only", "oom_guarded"):
             em = sync_service.hydrate_email_on_demand(email_id, force_com_prompt=force_com_prompt) or em
+        if hydrate and "cid:" in str(em.get("body_html") or "").lower():
+            em = sync_service.heal_inline_cid_images(email_id) or em
+        thread_emails = db.list_thread_emails(email_id)
+        em["thread_emails"] = thread_emails
+        em["thread_count"] = max(1, len(thread_emails))
         return {"ok": True, "email": em}
+
+    @app.post("/api/emails/{email_id}/mark-handled")
+    def api_mark_email_handled(email_id: int) -> dict[str, Any]:
+        em = db.get_email(email_id)
+        if not em:
+            raise HTTPException(404, "Không tìm thấy email.")
+        closed_ids = db.mark_email_work_handled(email_id, include_manual=True)
+        scheduler.remove_active_alerts(closed_ids)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
+        return {"ok": True, "completed_task_ids": closed_ids, "counts": counts}
 
     @app.post("/api/emails/analyze")
     def api_analyze_selected_emails(payload: dict[str, Any]) -> dict[str, Any]:
@@ -794,11 +813,12 @@ def create_app(
 
     @app.post("/api/tasks/{task_id}/complete")
     def api_complete_task(task_id: int) -> dict[str, Any]:
-        db.complete_task(task_id)
-        scheduler.remove_active_alert(task_id)
-        bus.publish("counts_updated", db.get_dashboard_counts())
+        closed_ids = db.complete_task(task_id)
+        scheduler.remove_active_alerts(closed_ids)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
         bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
-        return {"ok": True, "task": db.get_task(task_id)}
+        return {"ok": True, "task": db.get_task(task_id), "completed_task_ids": closed_ids, "counts": counts}
 
     @app.post("/api/tasks/{task_id}/snooze")
     def api_snooze_task(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:

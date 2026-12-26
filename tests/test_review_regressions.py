@@ -999,6 +999,371 @@ def test_no_continuous_oom_prompts_imap_autodiscover_and_seamless_switch(tmp_pat
     assert db.get_email(eid)["entry_id"] == "501"
 
 
+def test_thread_view_groups_same_subject_across_replies_and_internal_forwards(tmp_path: Path) -> None:
+    import sqlite3
+
+    # Simulate an existing assistant.db whose emails table was created BEFORE subject_base / user_handled existed
+    legacy_db = tmp_path / "assistant.db"
+    raw = sqlite3.connect(str(legacy_db))
+    raw.execute(
+        """
+        CREATE TABLE emails (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            message_uid TEXT NOT NULL UNIQUE,
+            connector_type TEXT NOT NULL,
+            store_id TEXT NOT NULL DEFAULT '',
+            folder_id TEXT NOT NULL DEFAULT '',
+            entry_id TEXT NOT NULL DEFAULT '',
+            internet_msg_id TEXT NOT NULL DEFAULT '',
+            in_reply_to TEXT NOT NULL DEFAULT '',
+            thread_key TEXT NOT NULL DEFAULT '',
+            customer_id INTEGER,
+            direction TEXT NOT NULL DEFAULT 'inbound',
+            is_direct_to_me INTEGER NOT NULL DEFAULT 1,
+            subject TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            sender_email TEXT NOT NULL DEFAULT '',
+            recipients_json TEXT NOT NULL DEFAULT '{}',
+            received_at TEXT NOT NULL DEFAULT '',
+            is_unread INTEGER NOT NULL DEFAULT 0,
+            importance INTEGER NOT NULL DEFAULT 1,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            real_attachment_count INTEGER NOT NULL DEFAULT 0,
+            preview_text TEXT NOT NULL DEFAULT '',
+            body_text TEXT NOT NULL DEFAULT '',
+            body_html TEXT NOT NULL DEFAULT '',
+            body_status TEXT NOT NULL DEFAULT 'preview_only',
+            ai_status TEXT NOT NULL DEFAULT 'pending',
+            ai_summary TEXT NOT NULL DEFAULT '',
+            ai_category TEXT NOT NULL DEFAULT '',
+            ai_priority TEXT NOT NULL DEFAULT 'normal',
+            needs_user_reply INTEGER NOT NULL DEFAULT 0,
+            expects_their_reply INTEGER NOT NULL DEFAULT 0,
+            extracted_refs_json TEXT NOT NULL DEFAULT '[]',
+            suggested_reply TEXT NOT NULL DEFAULT '',
+            reply_state TEXT NOT NULL DEFAULT 'none',
+            raw_meta_json TEXT NOT NULL DEFAULT '{}'
+        );
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    save_settings(
+        tmp_path,
+        AppSettings(onboarding_completed=True, my_emails=["sales@firm.vn"], internal_domains=["firm.vn"]),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'data-detail-tab="thread"' in html_txt
+    assert 'id="threadTimelineBar"' in html_txt
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("Classic", "classic_com", "sales@firm.vn", {}, "")
+    c_cust = db.upsert_customer("ESTECVINA", primary_domain="estec.example.com")
+
+    e1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="th-1",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f_in",
+            entry_id="e1",
+            internet_msg_id="<m1@estec.example.com>",
+            in_reply_to="",
+            conversation_topic="Booking PO-2026-777 schedule",
+            subject="Booking PO-2026-777 schedule",
+            sender_name="Estec Buyer",
+            sender_email="buyer@estec.example.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-12-20T02:00:00Z",
+            preview_text="Initial booking request",
+        ),
+        c_cust,
+        "inbound",
+        True,
+        normalize_thread_key("Booking PO-2026-777 schedule", c_cust),
+    )
+
+    # Internal forward has customer_id=None and direction='internal', yet shares the exact same normalized subject
+    e2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="th-2",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f_sent",
+            entry_id="e2",
+            internet_msg_id="<m2@firm.vn>",
+            in_reply_to="<m1@estec.example.com>",
+            conversation_topic="Booking PO-2026-777 schedule",
+            subject="FW: Booking PO-2026-777 schedule",
+            sender_name="Sales",
+            sender_email="sales@firm.vn",
+            to_recipients=[{"name": "Warehouse", "email": "wh@firm.vn"}],
+            received_at_iso="2026-12-21T04:00:00Z",
+            preview_text="Forwarding to warehouse team",
+        ),
+        None,
+        "internal",
+        False,
+        normalize_thread_key("FW: Booking PO-2026-777 schedule", None),
+    )
+
+    e3 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="th-3",
+            connector_type="classic_com",
+            store_id="s1",
+            folder_id="f_in",
+            entry_id="e3",
+            internet_msg_id="<m3@estec.example.com>",
+            in_reply_to="<m2@firm.vn>",
+            conversation_topic="Booking PO-2026-777 schedule",
+            subject="回复: RE: Booking PO-2026-777 schedule",
+            sender_name="Estec Buyer",
+            sender_email="buyer@estec.example.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-12-25T08:00:00Z",
+            preview_text="Updated ETD confirmation",
+        ),
+        c_cust,
+        "inbound",
+        True,
+        normalize_thread_key("回复: RE: Booking PO-2026-777 schedule", c_cust),
+    )
+
+    # Grouped list collapses the 3 messages into 1 latest thread representative with thread_count=3
+    grouped = client.get("/api/emails?view=all&group_threads=true").json()["emails"]
+    assert len(grouped) == 1
+    assert grouped[0]["id"] == e3
+    assert grouped[0]["thread_count"] == 3
+
+    # Ungrouped list still returns all 3 individual emails when requested
+    ungrouped = client.get("/api/emails?view=all&group_threads=false").json()["emails"]
+    assert len(ungrouped) == 3
+
+    # Opening any email in the thread returns all 3 chronological thread_emails (oldest -> newest)
+    detail_res = client.get(f"/api/emails/{e3}?hydrate=false").json()["email"]
+    assert [m["id"] for m in detail_res["thread_emails"]] == [e1, e2, e3]
+
+
+def test_completing_task_permanently_suppresses_resurrection_across_sync_sla_and_reanalyze(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(onboarding_completed=True, my_emails=["sales@firm.vn"], internal_domains=["firm.vn"]),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    acc_id = db.upsert_account("File", "file_import", "sales@firm.vn", {}, "")
+    c_cust = db.upsert_customer("PIONEER", primary_domain="pioneer.example.com")
+
+    e1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="done-lock-1",
+            connector_type="file_import",
+            store_id="",
+            folder_id="",
+            entry_id="",
+            internet_msg_id="<done1@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="Urgent quotation PO-555",
+            subject="Urgent quotation PO-555",
+            sender_name="Buyer",
+            sender_email="buyer@pioneer.example.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-12-23T02:00:00Z",
+            preview_text="Please send quotation for PO-555 asap.",
+        ),
+        c_cust,
+        "inbound",
+        True,
+        normalize_thread_key("Urgent quotation PO-555", c_cust),
+    )
+    with db._lock:
+        db._conn.execute(
+            "UPDATE emails SET body_text = 'Please send quotation for PO-555 asap.', body_status = 'hydrated' WHERE id = ?",
+            (e1,),
+        )
+        db._conn.commit()
+
+    # Run initial analysis + SLA tracker -> creates both offline todo task and reply_sla task, plus active reminder
+    client.post("/api/emails/analyze", json={"email_ids": [e1]})
+    recompute_thread_states_and_sla_tasks(
+        db,
+        AppSettings(my_emails=["sales@firm.vn"]),
+        now_dt=datetime(2026, 12, 25, 15, 0, tzinfo=TZ_VN),
+    )
+    app.state.scheduler.check_once(now_dt=datetime(2026, 12, 25, 15, 5, tzinfo=TZ_VN))
+
+    open_before = client.get("/api/tasks?status=open").json()["tasks"]
+    assert len(open_before) >= 1
+    assert len(client.get("/api/emails?view=unreplied").json()["emails"]) == 1
+    assert len(client.get("/api/reminders/active").json()["items"]) >= 1
+
+    # User clicks "Đã xong" on ONE task of that email -> whole email's pending work & SLA alarm are permanently done!
+    first_tid = open_before[0]["id"]
+    r_done = client.post(f"/api/tasks/{first_tid}/complete")
+    assert r_done.status_code == 200
+
+    assert client.get("/api/tasks?status=open").json()["tasks"] == []
+    assert client.get("/api/emails?view=unreplied").json()["emails"] == []
+    assert client.get("/api/reminders/active").json()["items"] == []
+
+    # Re-running SLA tracker, re-analyzing the email, and ticking ReminderScheduler MUST NOT resurrect any task!
+    recompute_thread_states_and_sla_tasks(
+        db,
+        AppSettings(my_emails=["sales@firm.vn"]),
+        now_dt=datetime(2026, 12, 26, 10, 0, tzinfo=TZ_VN),
+    )
+    client.post("/api/emails/analyze", json={"email_ids": [e1]})
+    app.state.scheduler.check_once(now_dt=datetime(2026, 12, 26, 10, 5, tzinfo=TZ_VN))
+
+    assert client.get("/api/tasks?status=open").json()["tasks"] == []
+    assert client.get("/api/emails?view=unreplied").json()["emails"] == []
+    assert client.get("/api/reminders/active").json()["items"] == []
+
+    # However, if a BRAND NEW email arrives later in the same thread, the new email still creates a fresh task!
+    e2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="done-lock-2",
+            connector_type="file_import",
+            store_id="",
+            folder_id="",
+            entry_id="",
+            internet_msg_id="<done2@pioneer.example.com>",
+            in_reply_to="<done1@pioneer.example.com>",
+            conversation_topic="Urgent quotation PO-555",
+            subject="RE: Urgent quotation PO-555",
+            sender_name="Buyer",
+            sender_email="buyer@pioneer.example.com",
+            to_recipients=[{"name": "Sales", "email": "sales@firm.vn"}],
+            received_at_iso="2026-12-26T03:00:00Z",
+            preview_text="Could you also revise quantity to 1,000 pcs?",
+        ),
+        c_cust,
+        "inbound",
+        True,
+        normalize_thread_key("RE: Urgent quotation PO-555", c_cust),
+    )
+    client.post("/api/emails/analyze", json={"email_ids": [e2]})
+    open_new = client.get("/api/tasks?status=open").json()["tasks"]
+    assert len(open_new) == 1
+    assert open_new[0]["email_id"] == e2
+
+
+def test_inline_cid_images_render_as_safe_base64_and_object_replacement_char_not_in_summary(tmp_path: Path) -> None:
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    from outlook_assistant.connectors.file_importer import parse_eml_bytes
+
+    # Tiny valid 1x1 PNG bytes
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    msg = MIMEMultipart("related")
+    msg["Subject"] = "RE: New shipment in Haiphong // 26ASNA1920 //SGN3660344"
+    msg["From"] = "sales2@firm.vn"
+    msg["To"] = "sophia@ring.com.vn"
+    msg["Message-ID"] = "<cid-test-1@firm.vn>"
+
+    alt = MIMEMultipart("alternative")
+    # Simulate Outlook's U+FFFD / U+FFFC placeholder when email body is pasted screenshots only
+    alt.attach(MIMEText("\ufffd\n\ufffc", "plain", "utf-8"))
+    alt.attach(
+        MIMEText(
+            '<html><body><p>Screenshot:</p><img src="cid:image005.png@01DC77AA.BBCC"></body></html>',
+            "html",
+            "utf-8",
+        )
+    )
+    msg.attach(alt)
+
+    img_part = MIMEImage(png_1x1, _subtype="png", name="image005.png")
+    img_part.add_header("Content-ID", "<image005.png@01DC77AA.BBCC>")
+    img_part.add_header("Content-Disposition", "inline", filename="image005.png")
+    msg.attach(img_part)
+
+    raw_eml = msg.as_bytes()
+    parsed = parse_eml_bytes(raw_eml, message_uid="cid-msg-1")
+    assert "data:image/png;base64," in parsed.body_html
+    assert "cid:image005.png" not in parsed.body_html
+    assert "\ufffd" not in parsed.body_text
+
+    # Also verify "SOPHIA" (from sophia@ring.com.vn) is NOT falsely extracted as a PO/SO reference
+    off = analyze_email_offline(
+        subject=parsed.header.subject,
+        body_text=parsed.body_text,
+        attachment_texts="sophia@ring.com.vn",
+        direction="inbound",
+        received_at=datetime(2026, 12, 26, 9, 58, tzinfo=TZ_VN),
+        sender_email="sophia@ring.com.vn",
+    )
+    assert "SOPHIA" not in off.extracted_po_or_refs
+    assert "\ufffd" not in off.summary
+
+    # Also verify ALREADY-SYNCED emails in SQLite that still have src="cid:..." heal automatically on GET /api/emails/{id}
+    eml_file = tmp_path / "legacy_cid.eml"
+    eml_file.write_bytes(raw_eml)
+
+    save_settings(tmp_path, AppSettings(onboarding_completed=True, my_emails=["sales@firm.vn"]))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+    acc_id = db.upsert_account("File", "file_import", "", {}, "")
+    eid = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="legacy-cid-row",
+            connector_type="file_import",
+            store_id="local",
+            folder_id="imported",
+            entry_id=str(eml_file),
+            internet_msg_id="<cid-test-1@firm.vn>",
+            in_reply_to="",
+            conversation_topic=parsed.header.subject,
+            subject=parsed.header.subject,
+            sender_name="Sales2",
+            sender_email="sales2@firm.vn",
+            to_recipients=[{"name": "Sophia", "email": "sophia@ring.com.vn"}],
+            received_at_iso="2026-12-26T02:58:00Z",
+            has_attachments=True,
+            raw_meta={"source_path": str(eml_file)},
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:new shipment",
+    )
+    # Simulate legacy DB state before the CID fix where body_html literally stored src="cid:..."
+    legacy_detail = RawMailDetail(
+        header=parsed.header,
+        body_text="",
+        body_html='<p>Legacy:</p><img src="cid:image005.png@01DC77AA.BBCC">',
+        body_status="hydrated",
+        attachments=parsed.attachments,
+    )
+    db.save_email_detail(eid, legacy_detail)
+    assert "cid:image005.png" in db.get_email(eid)["body_html"]
+
+    healed = client.get(f"/api/emails/{eid}").json()["email"]
+    assert "data:image/png;base64," in healed["body_html"]
+    assert "cid:image005.png" not in healed["body_html"]
+
+
 
 
 

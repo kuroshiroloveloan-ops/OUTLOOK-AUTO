@@ -8,7 +8,7 @@ from outlook_assistant.config import AppSettings
 from outlook_assistant.db import Database
 
 _SUBJECT_PREFIX_RE = re.compile(
-    r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*|\s*\[(?:external|ext|spam)\]\s*)+",
+    r"^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*|\s*(?:\[(?:external|ext|spam)\]|\*{2,}\s*spam\s*\*{2,})\s*)+",
     re.IGNORECASE,
 )
 
@@ -16,6 +16,10 @@ _SUBJECT_PREFIX_RE = re.compile(
 def strip_subject_prefixes(subject: str) -> str:
     cleaned = _SUBJECT_PREFIX_RE.sub("", (subject or "").strip())
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def normalize_subject_base(subject: str) -> str:
+    return strip_subject_prefixes(subject).lower()
 
 
 def normalize_thread_key(subject: str, customer_id: int | None) -> str:
@@ -54,7 +58,8 @@ def recompute_thread_states_and_sla_tasks(
         rows = db._conn.execute(
             """
             SELECT id, thread_key, customer_id, direction, is_direct_to_me, subject,
-                   received_at, ai_status, ai_category, needs_user_reply, expects_their_reply, reply_state
+                   received_at, ai_status, ai_category, needs_user_reply, expects_their_reply,
+                   reply_state, user_handled
             FROM emails
             WHERE direction != 'internal' AND thread_key != ''
             ORDER BY thread_key ASC, received_at ASC, id ASC
@@ -91,6 +96,15 @@ def recompute_thread_states_and_sla_tasks(
 
         # Pass 2: evaluate the latest message on the thread
         latest = msgs[-1]
+        if bool(latest.get("user_handled")):
+            if latest["reply_state"] == "unreplied":
+                _set_email_reply_state(db, latest["id"], "replied")
+            elif latest["reply_state"] == "waiting_reply":
+                _set_email_reply_state(db, latest["id"], "followed_up")
+            _complete_auto_tasks_for_email(db, latest["id"], "reply_sla", now.isoformat(timespec="seconds"))
+            _complete_auto_tasks_for_email(db, latest["id"], "followup", now.isoformat(timespec="seconds"))
+            continue
+
         rec_dt = _parse_iso_dt(latest["received_at"], now)
         cust_id = latest["customer_id"]
         cust_sla, is_vip, ignore_sla = cust_sla_map.get(cust_id, (0.0, False, False)) if cust_id else (0.0, False, False)
@@ -243,7 +257,22 @@ def _sweep_stale_auto_tasks(db: Database, completed_iso: str) -> None:
             """,
             (ts,),
         )
-        # 3. Auto-extracted todo tasks on already-replied threads, newsletters, or muted-SLA customers
+        # 3. Auto-extracted tasks on already-replied threads, user-handled mails, newsletters, or muted-SLA customers
+        db._conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'completed', completed_at = ?
+            WHERE source IN ('offline_rule', 'ai')
+              AND status IN ('pending', 'snoozed')
+              AND email_id IN (
+                  SELECT e.id FROM emails e
+                  LEFT JOIN customers c ON c.id = e.customer_id
+                  WHERE COALESCE(e.user_handled, 0) = 1
+                     OR (t_type_check.task_type = 'todo' AND e.reply_state IN ('replied', 'teammate_replied'))
+              )
+            """.replace("t_type_check.", "tasks."),
+            (ts,),
+        )
         db._conn.execute(
             """
             UPDATE tasks
@@ -257,6 +286,7 @@ def _sweep_stale_auto_tasks(db: Database, completed_iso: str) -> None:
                   WHERE e.reply_state IN ('replied', 'teammate_replied')
                      OR e.ai_category = 'fyi_newsletter'
                      OR COALESCE(c.ignore_sla, 0) = 1
+                     OR COALESCE(e.user_handled, 0) = 1
               )
             """,
             (ts,),

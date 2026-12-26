@@ -132,12 +132,8 @@
     }
 
     const evt = new EventSource('/api/events');
-    evt.addEventListener('reminder_due', (e) => {
-      try { renderReminders(JSON.parse(e.data).items || []); } catch (_) { loadActiveReminders(); }
-    });
-    evt.addEventListener('reminder_updated', (e) => {
-      try { renderReminders(JSON.parse(e.data).items || []); } catch (_) { loadActiveReminders(); }
-    });
+    evt.addEventListener('reminder_due', () => loadActiveReminders());
+    evt.addEventListener('reminder_updated', () => loadActiveReminders());
     loadActiveReminders();
   </script>
 </body>
