@@ -1,7 +1,7 @@
 {
   "name": "outlook-work-assistant",
   "productName": "Outlook Work Assistant",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Trợ Lý Outlook AI — Quản lý Mail, Phân loại Khách hàng & Chống Sót Việc",
   "main": "main.js",
   "author": "Outlook Work Assistant",
@@ -62,7 +62,7 @@
       "shortcutName": "Trợ Lý Outlook AI",
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
-      "artifactName": "OutlookWorkAssistant-Setup-${version}.exe"
+      "artifactName": "OutlookWorkAssistant-Setup.exe"
     }
   }
 }

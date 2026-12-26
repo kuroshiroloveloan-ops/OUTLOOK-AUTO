@@ -22,7 +22,7 @@ if (Test-Path "release") {
 & npm.cmd run dist
 if ($LASTEXITCODE -ne 0) { throw "electron-builder dist failed with exit code $LASTEXITCODE" }
 
-$exeOut = Get-Item "release\OutlookWorkAssistant-Setup-*.exe" | Select-Object -First 1
+$exeOut = Get-Item "release\OutlookWorkAssistant-Setup*.exe" | Select-Object -First 1
 if (-not $exeOut) { throw "Single-file Setup .exe not found in electron\release!" }
 $mb = [math]::Round($exeOut.Length / 1MB, 2)
 Write-Host "SUCCESS: Built single-file installer $($exeOut.FullName) ($mb MB)"

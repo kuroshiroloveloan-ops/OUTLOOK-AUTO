@@ -67,6 +67,9 @@
     threadStepPopoverOpen: false,
     aiSummaryOpen: false,
     readerFocusMode: false,
+    appVersion: '1.1.0',
+    latestReleaseInfo: null,
+    updatePollTimer: null,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -5139,6 +5142,12 @@
       document.getElementById('connectionStatusText').textContent = 'Chưa thiết lập hộp thư';
     }
 
+    if (healthRes.app_version) {
+      state.appVersion = String(healthRes.app_version);
+      const verBadge = document.getElementById('appVersionBadge');
+      if (verBadge) verBadge.textContent = `v${state.appVersion}`;
+    }
+
     if (healthRes.oom_guarded && !state.dismissedOomBanner) {
       document.getElementById('oomGuardBanner').classList.remove('hidden');
     } else if (!healthRes.oom_guarded) {
@@ -5185,10 +5194,179 @@
       const cnt = (d.items || []).length;
       if (cnt > 0) showToast(`⏰ Có ${cnt} nhắc hẹn / công việc đã tới giờ!`);
     });
+    es.addEventListener('update_progress', (e) => {
+      const st = JSON.parse(e.data || '{}');
+      applyUpdateProgressToUi(st);
+    });
   }
 
-  refreshAll().then(connectSse).catch((err) => {
-    console.error(err);
-    showToast(`Lỗi khởi tạo giao diện: ${err.message}`);
+  // ---------------- In-App 1-Click Self-Updater (GitHub Releases) ----------------
+  function applyReleaseCheckToUi(info) {
+    state.latestReleaseInfo = info;
+    const curLbl = document.getElementById('updCurrentVersionLabel');
+    const latLbl = document.getElementById('updLatestVersionLabel');
+    const banner = document.getElementById('updStatusBanner');
+    const notesWrap = document.getElementById('updNotesWrap');
+    const notesBox = document.getElementById('updReleaseNotesBox');
+    const btnStart = document.getElementById('btnStartSelfUpdate');
+    const topBtn = document.getElementById('btnCheckAppUpdate');
+    const topTxt = document.getElementById('btnCheckAppUpdateText');
+    const topDot = document.getElementById('updateAvailableDot');
+
+    if (curLbl) curLbl.textContent = `v${info.current_version || state.appVersion}`;
+    const sizeText = info.asset_size_bytes > 0 ? ` (${fmtBytes(info.asset_size_bytes)})` : '';
+    if (latLbl) latLbl.textContent = `v${info.latest_version || info.current_version}${sizeText}`;
+
+    const hasNew = Boolean(info.update_available);
+    if (topBtn) topBtn.classList.toggle('has-update', hasNew);
+    if (topDot) topDot.classList.toggle('hidden', !hasNew);
+    if (topTxt) topTxt.textContent = hasNew ? `Có bản mới v${info.latest_version}!` : 'Cập nhật';
+
+    if (banner) {
+      banner.classList.toggle('has-new', hasNew);
+      banner.classList.toggle('is-uptodate', !hasNew);
+      banner.textContent = hasNew
+        ? `Đã có phiên bản mới v${info.latest_version} trên GitHub! Bấm nút bên dưới để tự tải về, nâng cấp và khởi động lại ngay.`
+        : `Bạn đang sử dụng phiên bản mới nhất (v${info.current_version}). Bạn vẫn có thể bấm cài đặt lại bản mới nhất nếu cần.`;
+    }
+
+    if (btnStart) {
+      btnStart.disabled = false;
+      btnStart.dataset.forceReinstall = hasNew ? '0' : '1';
+      btnStart.textContent = hasNew
+        ? `Tải bản v${info.latest_version} & Khởi động lại ngay`
+        : 'Tải & Cài đặt lại bản mới nhất';
+    }
+
+    const cleanNotes = String(info.release_notes || '').trim();
+    if (notesWrap && notesBox) {
+      notesWrap.classList.toggle('hidden', !cleanNotes);
+      notesBox.textContent = cleanNotes;
+    }
+  }
+
+  function applyUpdateProgressToUi(st) {
+    if (!st || !st.phase) return;
+    const progWrap = document.getElementById('updProgressWrap');
+    const progText = document.getElementById('updProgressText');
+    const progPct = document.getElementById('updProgressPct');
+    const progFill = document.getElementById('updProgressFill');
+    const btnStart = document.getElementById('btnStartSelfUpdate');
+    const btnRecheck = document.getElementById('btnRecheckUpdate');
+    const banner = document.getElementById('updStatusBanner');
+
+    const activePhases = ['checking', 'downloading', 'verifying', 'launching_installer', 'done'];
+    const isBusy = activePhases.includes(st.phase);
+    if (progWrap) progWrap.classList.toggle('hidden', st.phase === 'idle');
+    if (progText) progText.textContent = st.message || 'Đang xử lý...';
+    const pct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+    if (progPct) progPct.textContent = `${pct}%`;
+    if (progFill) progFill.style.width = `${pct}%`;
+
+    if (btnStart) btnStart.disabled = isBusy;
+    if (btnRecheck) btnRecheck.disabled = isBusy;
+
+    if (st.phase === 'error') {
+      if (banner) {
+        banner.classList.remove('has-new', 'is-uptodate');
+        banner.textContent = st.message || `Lỗi cập nhật: ${st.error || 'Không xác định'}`;
+      }
+      if (btnStart) btnStart.disabled = false;
+      if (btnRecheck) btnRecheck.disabled = false;
+      stopUpdatePolling();
+    } else if (st.phase === 'launching_installer' || st.phase === 'done') {
+      if (banner) {
+        banner.classList.remove('has-new');
+        banner.classList.add('is-uptodate');
+        banner.textContent = st.message || 'Đã tải xong! Ứng dụng đang tự nâng cấp và mở lại trong vài giây...';
+      }
+      stopUpdatePolling();
+    }
+  }
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  async function checkLatestUpdateInteractive(openModal = true) {
+    const dlg = document.getElementById('updateDialog');
+    const settingsDlg = document.getElementById('settingsDialog');
+    if (openModal && settingsDlg && settingsDlg.open) {
+      settingsDlg.close();
+    }
+    if (openModal && dlg && !dlg.open) {
+      document.getElementById('updCurrentVersionLabel').textContent = `v${state.appVersion}`;
+      document.getElementById('updLatestVersionLabel').textContent = 'Đang kiểm tra...';
+      const banner = document.getElementById('updStatusBanner');
+      banner.classList.remove('has-new', 'is-uptodate');
+      banner.textContent = 'Đang kiểm tra bản mới nhất trên GitHub Releases...';
+      document.getElementById('updProgressWrap').classList.add('hidden');
+      document.getElementById('btnStartSelfUpdate').disabled = true;
+      dlg.showModal();
+    }
+    try {
+      const info = await api('/api/update/check');
+      applyReleaseCheckToUi(info);
+    } catch (err) {
+      if (openModal) {
+        const banner = document.getElementById('updStatusBanner');
+        banner.classList.remove('has-new', 'is-uptodate');
+        banner.textContent = `Không thể kiểm tra bản mới: ${err.message}`;
+      }
+    }
+  }
+
+  document.getElementById('btnCheckAppUpdate').addEventListener('click', () => {
+    checkLatestUpdateInteractive(true);
   });
+
+  document.getElementById('btnOpenUpdateFromSettings').addEventListener('click', () => {
+    checkLatestUpdateInteractive(true);
+  });
+
+  document.getElementById('btnRecheckUpdate').addEventListener('click', () => {
+    checkLatestUpdateInteractive(true);
+  });
+
+  document.getElementById('btnStartSelfUpdate').addEventListener('click', async () => {
+    const btn = document.getElementById('btnStartSelfUpdate');
+    const force = btn.dataset.forceReinstall === '1';
+    btn.disabled = true;
+    document.getElementById('updProgressWrap').classList.remove('hidden');
+    try {
+      const st = await api('/api/update/install', {
+        method: 'POST',
+        json: { force },
+      });
+      applyUpdateProgressToUi(st);
+      stopUpdatePolling();
+      state.updatePollTimer = setInterval(async () => {
+        try {
+          const cur = await api('/api/update/status');
+          applyUpdateProgressToUi(cur);
+        } catch {
+          // Expected once backend closes to run the installer trampoline
+          stopUpdatePolling();
+        }
+      }, 350);
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`Không thể bắt đầu cập nhật: ${err.message}`);
+    }
+  });
+
+  refreshAll()
+    .then(() => {
+      connectSse();
+      setTimeout(() => {
+        checkLatestUpdateInteractive(false).catch(() => {});
+      }, 3500);
+    })
+    .catch((err) => {
+      console.error(err);
+      showToast(`Lỗi khởi tạo giao diện: ${err.message}`);
+    });
 })();

@@ -6,11 +6,11 @@ Thiết kế **tổng quát 100% cho nhiều người dùng và nhiều phiên b
 
 ## Tải về & Chạy ngay (1 File `.EXE` Duy Nhất — Không Cần Cài Thư Viện)
 
-- **Tải bản cài đặt một chạm mới nhất tại GitHub Releases:**
-  - Trang Releases: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases
-  - Link tải trực tiếp `.EXE`: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest/download/OutlookWorkAssistant-Setup-1.0.0.exe
+- **Tải bản cài đặt một chạm mới nhất tại GitHub Releases (tự động cập nhật mỗi lần Push lên `main`):**
+  - Trang Releases mới nhất: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest
+  - Link tải trực tiếp cố định: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest/download/OutlookWorkAssistant-Setup.exe
 - **Đã đóng gói trọn gói 100% bên trong 1 file `.exe` duy nhất:** Gồm sẵn **Node + Electron (Chromium) + Giao diện + Bộ xử lý Python 3.12 / Outlook COM / IMAP / SMTP / Đọc Excel-PDF-Word**.
-- **Cách dùng trên bất kỳ máy Windows 10 / 11 nào:** Tải file `OutlookWorkAssistant-Setup-1.0.0.exe` về và bấm đúp mở — phần mềm tự cài không cần quyền Admin, tự tạo biểu tượng **`Trợ Lý Outlook AI`** ngoài màn hình Desktop và tự bật giao diện chạy ngay lập tức!
+- **Cập nhật 1 chạm ngay trong phần mềm:** Đồng nghiệp đã cài từ trước chỉ cần bấm nút **`Cập nhật`** trên thanh công cụ — ứng dụng tự tải bản `.exe` mới nhất từ GitHub Releases, nâng cấp và tự khởi động lại ngay (giữ nguyên 100% cấu hình & lịch sử mail).
 
 ---
 

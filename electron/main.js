@@ -235,6 +235,12 @@ function startLocalElectronBridge() {
             openOrFocusReminderPopup();
           } else if (req.url === '/focus-main') {
             showAndFocusMainWindow();
+          } else if (req.url === '/quit-for-update') {
+            isQuitting = true;
+            setTimeout(() => {
+              stopBackendAndBridge();
+              app.quit();
+            }, 250);
           }
         } catch (err) {
           out = { ok: false, error: String(err && err.message ? err.message : err) };
@@ -324,6 +330,17 @@ function setupSystemTray() {
         click: () => {
           if (backendPort > 0) {
             httpJsonRequest('POST', `http://127.0.0.1:${backendPort}/api/reminders/test-popup`, {}).catch(() => {});
+          }
+        },
+      },
+      {
+        label: 'Kiểm tra & Cập nhật bản mới...',
+        click: () => {
+          showAndFocusMainWindow();
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.executeJavaScript(
+              "document.getElementById('btnCheckAppUpdate') && document.getElementById('btnCheckAppUpdate').click();"
+            ).catch(() => {});
           }
         },
       },

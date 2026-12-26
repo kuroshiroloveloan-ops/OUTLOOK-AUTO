@@ -14,7 +14,10 @@
       <div class="brand">
         <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32">
         <div class="brand-text">
-          <div class="brand-title">Trợ Lý Outlook AI</div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <div class="brand-title">Trợ Lý Outlook AI</div>
+            <span class="version-pill" id="appVersionBadge" title="Phiên bản phần mềm đang chạy">v1.1.0</span>
+          </div>
           <div class="status-pill" id="connectionStatusPill">
             <span class="status-dot"></span>
             <span id="connectionStatusText">Đang khởi tạo...</span>
@@ -63,6 +66,12 @@
         <button type="button" class="btn" id="btnDailyBriefing" title="Xem tổng hợp công việc hôm nay">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
           <span>Tổng hợp</span>
+        </button>
+
+        <button type="button" class="btn update-topbar-btn" id="btnCheckAppUpdate" title="Kiểm tra &amp; Cập nhật bản mới nhất từ GitHub (giữ nguyên toàn bộ cấu hình &amp; lịch sử mail)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span id="btnCheckAppUpdateText">Cập nhật</span>
+          <span class="update-dot hidden" id="updateAvailableDot" aria-hidden="true"></span>
         </button>
 
         <button type="button" class="btn btn-icon" id="btnThemeToggle" aria-label="Đổi giao diện Sáng / Tối" title="Đổi giao diện Sáng / Tối">
@@ -1003,7 +1012,10 @@
         </div>
 
         <div style="border-top:1px solid var(--color-border);padding-top:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-sm" id="btnCreateDesktopShortcut">Tạo Icon ngoài màn hình Desktop</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="btnCreateDesktopShortcut">Tạo Icon ngoài màn hình Desktop</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnOpenUpdateFromSettings">Kiểm tra &amp; Cập nhật bản mới</button>
+          </div>
           <button type="button" class="btn btn-sm btn-danger" id="btnResetProfile">Đặt lại Hồ sơ mới</button>
         </div>
       </div>
@@ -1374,6 +1386,56 @@
     </div>
     <div id="attPreviewSheetTabs" class="att-sheet-tabs hidden" role="tablist" aria-label="Danh sách Sheet bảng tính"></div>
     <div id="attPreviewBody" class="att-preview-body"></div>
+  </dialog>
+
+  <!-- 13. In-App 1-Click Self-Update Dialog (GitHub Releases Auto-Download & Restart) -->
+  <dialog id="updateDialog" closedby="any" aria-labelledby="updateDialogTitle">
+    <div class="dialog-header">
+      <h1 id="updateDialogTitle">Kiểm Tra &amp; Cập Nhật Phiên Bản Mới</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="updateDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="update-version-grid">
+          <div class="update-ver-card">
+            <div class="helper-text">Phiên bản đang chạy trên máy</div>
+            <div class="update-ver-num" id="updCurrentVersionLabel">v1.1.0</div>
+          </div>
+          <div class="update-ver-card is-latest">
+            <div class="helper-text">Phiên bản mới nhất trên GitHub</div>
+            <div class="update-ver-num" id="updLatestVersionLabel">Đang kiểm tra...</div>
+          </div>
+        </div>
+
+        <div class="update-status-banner" id="updStatusBanner">
+          Đang kết nối tới GitHub Releases để kiểm tra bản dựng mới nhất...
+        </div>
+
+        <div class="update-safe-note">
+          <strong>✓ An toàn dữ liệu 100%:</strong> Quá trình nâng cấp giữ nguyên toàn bộ tài khoản hộp thư, quy tắc phân loại Khách hàng / Bộ phận, Mail Quan Trọng, nhắc hẹn và lịch sử email đã đồng bộ trên máy.
+        </div>
+
+        <div id="updNotesWrap" class="card hidden" style="padding:9px 12px;">
+          <div style="font-size:12px;font-weight:700;margin-bottom:4px;color:var(--color-fg-secondary);">Thông tin bản phát hành mới nhất:</div>
+          <pre id="updReleaseNotesBox" class="update-notes-pre"></pre>
+        </div>
+
+        <div id="updProgressWrap" class="update-progress-wrap hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;font-size:12px;font-weight:600;">
+            <span id="updProgressText">Đang tải gói cài đặt...</span>
+            <span id="updProgressPct">0%</span>
+          </div>
+          <div class="update-progress-track">
+            <div class="update-progress-fill" id="updProgressFill" style="width:0%;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" id="btnRecheckUpdate">Kiểm tra lại</button>
+      <button type="button" class="btn" data-close-dialog="updateDialog">Đóng</button>
+      <button type="button" class="btn btn-primary" id="btnStartSelfUpdate">Tải bản mới &amp; Khởi động lại ngay</button>
+    </div>
   </dialog>
 
   <script src="/static/app.js"></script>

@@ -305,11 +305,15 @@ def build_electron_bridge_callbacks(
     def _focus_main(email_id: int | None = None) -> None:
         _call_bridge("/focus-main", {"email_id": email_id}, timeout=5.0)
 
+    def _quit_for_update() -> None:
+        _call_bridge("/quit-for-update", {}, timeout=3.0)
+
     return {
         "pick_folder_fn": _pick_folder,
         "pick_pst_fn": _pick_pst,
         "show_popup_fn": _show_popup,
         "focus_main_fn": _focus_main,
+        "quit_app_fn": _quit_for_update,
     }
 
 
@@ -345,6 +349,8 @@ def _run_headless_backend_for_electron(
 ) -> int:
     import signal
 
+    stop_event = threading.Event()
+
     cbs = (
         build_electron_bridge_callbacks(bridge_port, bridge_token)
         if bridge_port > 0
@@ -353,8 +359,19 @@ def _run_headless_backend_for_electron(
             "pick_pst_fn": None,
             "show_popup_fn": None,
             "focus_main_fn": None,
+            "quit_app_fn": None,
         }
     )
+
+    def _quit_both_for_update() -> None:
+        qfn = cbs.get("quit_app_fn")
+        if qfn is not None:
+            try:
+                qfn()
+            except Exception:
+                pass
+        stop_event.set()
+
     app = create_app(
         data_dir=data_dir,
         static_dir=resolve_static_dir(),
@@ -362,6 +379,8 @@ def _run_headless_backend_for_electron(
         pick_pst_fn=cbs["pick_pst_fn"],
         show_popup_fn=cbs["show_popup_fn"],
         focus_main_fn=cbs["focus_main_fn"],
+        quit_app_fn=_quit_both_for_update,
+        host_pid=parent_pid,
         start_background_scheduler=not smoke_mode,
     )
     port = pick_server_port(preferred_port)
@@ -382,8 +401,6 @@ def _run_headless_backend_for_electron(
             ),
             encoding="utf-8",
         )
-
-    stop_event = threading.Event()
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop_event.set()
@@ -532,6 +549,21 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         return ""
 
+    def _quit_webview_for_update() -> None:
+        state_holder["is_quitting"] = True
+        pop = state_holder.get("popup_window")
+        if pop is not None:
+            try:
+                pop.destroy()
+            except Exception:
+                pass
+        win = state_holder.get("main_window")
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
     app = create_app(
         data_dir=data_dir,
         static_dir=resolve_static_dir(),
@@ -539,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         pick_pst_fn=pick_pst_dialog,
         show_popup_fn=show_reminder_popup,
         focus_main_fn=show_main_window,
+        quit_app_fn=_quit_webview_for_update,
         start_background_scheduler=not args.smoke_test,
     )
     port = pick_server_port(0 if args.smoke_test else 8788)

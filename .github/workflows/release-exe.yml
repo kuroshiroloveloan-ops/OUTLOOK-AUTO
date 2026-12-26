@@ -1,0 +1,77 @@
+name: Auto Build & Publish Latest Setup EXE
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-main-exe
+  cancel-in-progress: true
+
+jobs:
+  build-and-release-windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "electron/package-lock.json"
+
+      - name: Auto-increment build version from GitHub run number
+        shell: pwsh
+        run: |
+          $ver = "1.1.${{ github.run_number }}"
+          python scripts/stamp_version.py $ver
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=v$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Python dependencies & run automated test suite
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest pyinstaller
+          pytest -v
+
+      - name: Build self-contained Python/Outlook backend via PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm outlook_work_assistant.spec
+          & "dist\OutlookWorkAssistant\OutlookWorkAssistant.exe" --backend-server --smoke-test --port 0 --parent-pid 999999999
+          if ($LASTEXITCODE -ne 0) { throw "Backend smoke check failed with code $LASTEXITCODE" }
+
+      - name: Build single-file Electron NSIS Setup EXE (OutlookWorkAssistant-Setup.exe)
+        shell: pwsh
+        working-directory: electron
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npm ci
+          npm run dist
+          if (-not (Test-Path "release\OutlookWorkAssistant-Setup.exe")) {
+            throw "OutlookWorkAssistant-Setup.exe was not generated!"
+          }
+
+      - name: Publish OutlookWorkAssistant-Setup.exe to GitHub releases/latest
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/ci_publish_release.py

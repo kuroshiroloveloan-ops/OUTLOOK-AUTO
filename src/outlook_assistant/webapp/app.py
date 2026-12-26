@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import asdict, fields
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -37,6 +38,8 @@ from outlook_assistant.mail_sender import (
 )
 from outlook_assistant.scheduler import ReminderScheduler, compute_snooze_until
 from outlook_assistant.sync_service import SyncService
+from outlook_assistant.updater import AppUpdater
+from outlook_assistant.version import APP_VERSION, GITHUB_REPO
 
 
 class EventBus:
@@ -75,6 +78,8 @@ def create_app(
     pick_pst_fn: Callable[[str], str] | None = None,
     show_popup_fn: Callable[[list[dict[str, Any]]], None] | None = None,
     focus_main_fn: Callable[[int | None], None] | None = None,
+    quit_app_fn: Callable[[], None] | None = None,
+    host_pid: int = 0,
     start_background_scheduler: bool = False,
 ) -> FastAPI:
     data_dir = Path(data_dir)
@@ -112,10 +117,19 @@ def create_app(
         on_periodic_sync=lambda: threading.Thread(target=sync_service.run_sync_cycle, daemon=True).start(),
     )
 
-    app = FastAPI(title="Outlook Work Assistant API", version="1.0.0")
+    app = FastAPI(title="Outlook Work Assistant API", version=APP_VERSION)
+    updater = AppUpdater(
+        current_version=APP_VERSION,
+        repo=os.environ.get("OWA_UPDATE_REPO", GITHUB_REPO),
+        electron_pid=host_pid,
+        backend_pid=os.getpid(),
+        quit_app_fn=quit_app_fn,
+        event_emitter=bus.publish,
+    )
     app.state.db = db
     app.state.sync_service = sync_service
     app.state.scheduler = scheduler
+    app.state.updater = updater
     app.state.event_bus = bus
     app.state.data_dir = data_dir
 
@@ -164,11 +178,15 @@ def create_app(
         has_active_classic = any(a.get("connector_type") == "classic_com" for a in enabled_accs)
         return {
             "ok": True,
+            "app_version": APP_VERSION,
             "onboarding_completed": settings.onboarding_completed,
             "is_syncing": sync_service.is_syncing,
             "last_sync_at": sync_service.last_sync_at,
             "oom_guarded": bool(has_active_classic and (sync_service.oom_guarded or settings.classic_com_no_popup_mode)),
             "classic_com_no_popup_mode": settings.classic_com_no_popup_mode,
+            "settings": {
+                "minimize_to_tray_on_close": settings.minimize_to_tray_on_close,
+            },
             "active_connectors": [a.get("connector_type") for a in enabled_accs],
             "counts": db.get_dashboard_counts(),
         }
@@ -1494,5 +1512,22 @@ def create_app(
             "unreplied_emails": unreplied_emails,
             "top_customers": top_customers,
         }
+
+    # ---------------- In-App Self-Update (GitHub Releases) ----------------
+    @app.get("/api/update/check")
+    def api_update_check() -> dict[str, Any]:
+        try:
+            return updater.check_latest_release()
+        except Exception as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.get("/api/update/status")
+    def api_update_status() -> dict[str, Any]:
+        return updater.get_status()
+
+    @app.post("/api/update/install")
+    def api_update_install(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        force = bool((payload or {}).get("force", False))
+        return updater.start_download_and_install(force_reinstall=force)
 
     return app

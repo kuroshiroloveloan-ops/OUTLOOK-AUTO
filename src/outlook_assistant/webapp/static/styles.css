@@ -2430,3 +2430,136 @@ mark.owa-hl {
   font-weight: 600;
   max-width: 380px;
 }
+
+/* In-App Version Pill & 1-Click Self-Updater UI */
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--color-surface-alt);
+  color: var(--color-muted);
+  border: 1px solid var(--color-border);
+}
+
+.update-topbar-btn {
+  position: relative;
+}
+
+.update-topbar-btn.has-update {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 700;
+}
+
+.update-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-accent);
+  display: inline-block;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px var(--color-surface);
+}
+
+.update-version-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.update-ver-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-alt);
+}
+
+.update-ver-card.is-latest {
+  border-color: var(--color-primary-border);
+  background: var(--color-primary-soft);
+}
+
+.update-ver-num {
+  margin-top: 3px;
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--color-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-ver-card.is-latest .update-ver-num {
+  color: var(--color-primary);
+}
+
+.update-status-banner {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-alt);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-fg);
+}
+
+.update-status-banner.has-new {
+  border-color: rgba(234, 88, 12, 0.45);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.update-status-banner.is-uptodate {
+  border-color: rgba(21, 128, 61, 0.35);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.update-safe-note {
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-primary-border);
+  background: var(--color-primary-soft);
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--color-fg-secondary);
+}
+
+.update-notes-pre {
+  margin: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-fg);
+}
+
+.update-progress-wrap {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-primary);
+  background: var(--color-surface);
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--color-surface-alt);
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: var(--color-primary);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
