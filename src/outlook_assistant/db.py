@@ -2753,27 +2753,50 @@ class Database:
         completed_iso: str | None = None,
         include_manual: bool = False,
     ) -> list[int]:
+        res = self.mark_emails_work_handled_batch(
+            email_ids=[email_id],
+            completed_iso=completed_iso,
+            include_thread=True,
+            only_up_to_selected_time=True,
+            include_manual=include_manual,
+        )
+        return res["completed_task_ids"]
+
+    def mark_emails_work_handled_batch(
+        self,
+        email_ids: list[int],
+        completed_iso: str | None = None,
+        include_thread: bool = True,
+        only_up_to_selected_time: bool = False,
+        include_manual: bool = True,
+    ) -> dict[str, Any]:
+        clean_ids = [int(x) for x in email_ids if int(x) > 0]
+        if not clean_ids:
+            return {"updated_emails": 0, "completed_task_ids": []}
         ts = normalize_iso_utc(completed_iso) if completed_iso else _now_iso()
+        target_eids: set[int] = set()
+
+        for eid in clean_ids:
+            with self._lock:
+                em = self._conn.execute(
+                    "SELECT id, thread_key, received_at FROM emails WHERE id = ?",
+                    (eid,),
+                ).fetchone()
+            if not em:
+                continue
+            target_eids.add(int(em["id"]))
+            t_rec = str(em["received_at"] or "")
+            if include_thread:
+                for tm in self.list_thread_emails(int(em["id"])):
+                    tm_rec = str(tm.get("received_at") or "")
+                    if not only_up_to_selected_time or not t_rec or not tm_rec or tm_rec <= t_rec:
+                        target_eids.add(int(tm["id"]))
+
+        if not target_eids:
+            return {"updated_emails": 0, "completed_task_ids": []}
+
         completed_ids: list[int] = []
         with self._lock:
-            em = self._conn.execute(
-                "SELECT id, thread_key, subject_base, customer_id, received_at FROM emails WHERE id = ?",
-                (email_id,),
-            ).fetchone()
-            if not em:
-                return []
-
-            target_eids = {int(em["id"])}
-            t_key = str(em["thread_key"] or "").strip()
-            t_rec = str(em["received_at"] or "")
-            if t_key and not t_key.endswith(":no-subject") and t_rec:
-                earlier = self._conn.execute(
-                    "SELECT id FROM emails WHERE thread_key = ? AND received_at <= ?",
-                    (t_key, t_rec),
-                ).fetchall()
-                for r in earlier:
-                    target_eids.add(int(r["id"]))
-
             ph = ",".join("?" for _ in target_eids)
             eid_list = list(target_eids)
             self._conn.execute(
@@ -2783,6 +2806,7 @@ class Database:
                     reply_state = CASE
                         WHEN reply_state = 'unreplied' THEN 'replied'
                         WHEN reply_state = 'waiting_reply' THEN 'followed_up'
+                        WHEN direction = 'inbound' AND reply_state = 'none' THEN 'replied'
                         ELSE reply_state
                     END
                 WHERE id IN ({ph})
@@ -2808,7 +2832,7 @@ class Database:
                     [ts, *completed_ids],
                 )
             self._conn.commit()
-        return completed_ids
+        return {"updated_emails": len(target_eids), "completed_task_ids": completed_ids}
 
     def complete_task(self, task_id: int, completed_iso: str | None = None) -> list[int]:
         ts = normalize_iso_utc(completed_iso) if completed_iso else _now_iso()

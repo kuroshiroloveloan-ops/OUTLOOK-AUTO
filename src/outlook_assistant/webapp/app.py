@@ -601,6 +601,28 @@ def create_app(
         bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
         return {"ok": True, "completed_task_ids": closed_ids, "counts": counts}
 
+    @app.post("/api/emails/batch-mark-handled")
+    def api_batch_mark_emails_handled(payload: dict[str, Any]) -> dict[str, Any]:
+        ids = [int(x) for x in (payload.get("email_ids") or []) if int(x) > 0]
+        if not ids:
+            raise HTTPException(400, "Chưa chọn email nào.")
+        include_thread = bool(payload.get("include_thread", True))
+        res = db.mark_emails_work_handled_batch(
+            email_ids=ids,
+            include_thread=include_thread,
+            include_manual=True,
+        )
+        scheduler.remove_active_alerts(res["completed_task_ids"])
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
+        return {
+            "ok": True,
+            "updated_emails": res["updated_emails"],
+            "completed_task_ids": res["completed_task_ids"],
+            "counts": counts,
+        }
+
     @app.post("/api/emails/{email_id}/star")
     def api_toggle_or_set_star(email_id: int, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         em = db.get_email(email_id)

@@ -2738,6 +2738,105 @@ def test_progressive_archive_hydration_for_non_com_accounts(tmp_path: Path) -> N
     db.close()
 
 
+def test_batch_mark_selected_unreplied_emails_as_replied_clears_threads_and_tasks(tmp_path: Path) -> None:
+    from outlook_assistant.config import load_settings
+
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+            default_sla_reply_hours=2.0,
+            use_business_hours=False,
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    html_txt = client.get("/").text
+    assert 'id="btnBatchMarkReplied"' in html_txt
+    assert 'id="unrepliedQuickActionBar"' in html_txt
+
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_tpv = db.upsert_customer("INTL PIONEER", primary_domain="intl.pioneer.co.jp")
+    c_est = db.upsert_customer("ESTECVINA", primary_domain="estecvina.com")
+
+    def _ins(uid: str, cid: int, sender: str, subj: str, rec_iso: str, tkey: str) -> int:
+        hdr = RawMailHeader(
+            message_uid=uid,
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id=uid,
+            internet_msg_id=f"<{uid}@cust>",
+            in_reply_to="",
+            conversation_topic=subj,
+            subject=subj,
+            sender_name="Buyer",
+            sender_email=sender,
+            to_recipients=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+            cc_recipients=[],
+            received_at_iso=rec_iso,
+            has_attachments=False,
+            preview_text="Please confirm PO schedule",
+        )
+        eid = db.upsert_email_header(acc_id, hdr, cid, "inbound", True, tkey)
+        db.save_email_analysis(eid, "analyzed", "Confirm PO", "customer_request", "high", [], "", needs_user_reply=True)
+        with db._lock:
+            db._conn.execute("UPDATE emails SET reply_state = 'unreplied' WHERE id = ?", (eid,))
+            db._conn.commit()
+        db.upsert_auto_task(
+            email_id=eid,
+            customer_id=cid,
+            title=f"Chưa phản hồi khách: {subj}",
+            task_type="reply_sla",
+            priority="high",
+            due_at="2026-12-25T06:00:00Z",
+            remind_at="2026-12-25T06:00:00Z",
+            source="sla_tracker",
+        )
+        return eid
+
+    # Thread 1 has two messages sharing subject_base (even with distinct legacy thread_keys)
+    e1_old = _ins("unrep-1a", c_tpv, "mai@intl.pioneer.co.jp", "PIONEER TPV: NEW PO+DO+FC VONMAX 2026.12.21", "2026-12-21T09:18:00Z", "cust:0:legacy-po")
+    e1_new = _ins("unrep-1b", c_tpv, "mai@intl.pioneer.co.jp", "RE: PIONEER TPV: NEW PO+DO+FC VONMAX 2026.12.21", "2026-12-21T11:20:00Z", f"cust:{c_tpv}:pioneer-po")
+    e2 = _ins("unrep-2", c_est, "thao@estecvina.com", "RE: YOKEWIN CR 2027 Requests", "2026-12-21T10:46:00Z", f"cust:{c_est}:yokewin")
+    e3_unselected = _ins("unrep-3", c_est, "thao@estecvina.com", "Urgent Delivery 25.Dec", "2026-12-25T02:00:00Z", f"cust:{c_est}:urgent25")
+
+    # Select only e1_new (representing grouped Thread 1) and e2, leaving e3_unselected unchecked
+    res = client.post(
+        "/api/emails/batch-mark-handled",
+        json={"email_ids": [e1_new, e2], "include_thread": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["updated_emails"] == 3  # e1_old + e1_new + e2!
+    assert body["counts"]["unreplied"] == 1
+
+    for resolved_id in (e1_old, e1_new, e2):
+        em_row = db.get_email(resolved_id)
+        assert em_row["user_handled"] == 1
+        assert em_row["reply_state"] == "replied"
+
+    assert db.get_email(e3_unselected)["reply_state"] == "unreplied"
+    remaining = client.get("/api/emails", params={"view": "unreplied", "group_threads": "true"}).json()["emails"]
+    assert [m["id"] for m in remaining] == [e3_unselected]
+    assert len(client.get("/api/tasks", params={"status": "open"}).json()["tasks"]) == 1
+
+    # Recomputing SLA states keeps batch-replied threads permanently resolved
+    recompute_thread_states_and_sla_tasks(
+        db,
+        load_settings(tmp_path),
+        now_dt=datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc),
+    )
+    remaining_after = client.get("/api/emails", params={"view": "unreplied", "group_threads": "true"}).json()["emails"]
+    assert [m["id"] for m in remaining_after] == [e3_unselected]
+
+
+
 
 
 

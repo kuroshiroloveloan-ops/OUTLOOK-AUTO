@@ -1114,6 +1114,42 @@ mark.owa-hl {
   background: rgba(255, 255, 255, 0.28);
 }
 
+.batch-bar .btn.batch-btn-highlight {
+  background: #ffffff;
+  color: var(--color-primary);
+  border-color: #ffffff;
+  font-weight: 700;
+}
+
+.batch-bar .btn.batch-btn-highlight:hover {
+  background: #f0fdfa;
+}
+
+.unreplied-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-primary-soft);
+  border: 1px solid var(--color-primary-border);
+}
+
+.chip-action-done {
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: rgba(21, 128, 61, 0.35);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.chip-action-done:hover {
+  background: var(--color-success);
+  border-color: var(--color-success);
+  color: #ffffff;
+}
+
 .list-scroll {
   flex: 1;
   overflow-y: auto;

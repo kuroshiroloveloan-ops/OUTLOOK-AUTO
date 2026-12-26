@@ -490,13 +490,16 @@
     const isAttGallery = state.view === 'attachments_gallery';
     const isTaskBoard = state.view === 'tasks_board' || state.view === 'appointments';
     const isStarredView = state.view === 'starred';
+    const isReplyQueueView = state.view === 'unreplied' || state.view === 'waiting_reply';
     document.getElementById('selectAllWrap').classList.toggle('hidden', isTaskBoard);
+    document.getElementById('unrepliedQuickActionBar').classList.toggle('hidden', !isReplyQueueView);
     document.getElementById('starredFilterBar').classList.toggle('hidden', !isStarredView);
     document.getElementById('emailFilterBar').classList.toggle('hidden', isAttGallery || isTaskBoard);
     document.getElementById('taskFilterBar').classList.toggle('hidden', !isTaskBoard);
     document.getElementById('attachmentFilterBar').classList.toggle('hidden', !isAttGallery);
     populateStarredCustomerDropdown();
     renderCustomerContextBar();
+    updateUnrepliedQuickBarLabels();
 
     const titles = {
       all: 'Tất cả Email',
@@ -557,6 +560,7 @@
     state.emails = data.emails || [];
     updateCounts(data.counts);
     renderEmailList();
+    updateUnrepliedQuickBarLabels();
   }
 
   function buildEmailRowElement(em) {
@@ -616,9 +620,31 @@
     if (em.department) {
       chips.appendChild(mkEl('span', 'chip chip-dept', em.department));
     }
-    if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
-    else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
-    else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
+    if (em.reply_state === 'unreplied') {
+      chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
+      if (state.view === 'unreplied') {
+        const quickDoneBtn = mkEl('button', 'chip chip-action-done', '✓ Đã trả lời');
+        quickDoneBtn.type = 'button';
+        quickDoneBtn.title = 'Đánh dấu mail / luồng mail này đã trả lời xong';
+        quickDoneBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          markEmailsRepliedBatch([em.id]);
+        });
+        chips.appendChild(quickDoneBtn);
+      }
+    } else if (em.reply_state === 'waiting_reply') {
+      chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
+      if (state.view === 'waiting_reply') {
+        const quickDoneBtn = mkEl('button', 'chip chip-action-done', '✓ Đã xong');
+        quickDoneBtn.type = 'button';
+        quickDoneBtn.title = 'Đánh dấu luồng chờ phản hồi này đã hoàn tất';
+        quickDoneBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          markEmailsRepliedBatch([em.id]);
+        });
+        chips.appendChild(quickDoneBtn);
+      }
+    } else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
     else if (em.reply_state === 'teammate_replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đồng nghiệp đã rep'));
 
     if (em.ai_priority === 'urgent') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
@@ -885,11 +911,68 @@
     }
   }
 
+  function updateUnrepliedQuickBarLabels() {
+    const bar = document.getElementById('unrepliedQuickActionBar');
+    if (!bar || bar.classList.contains('hidden')) return;
+    const selCnt = state.checkedEmailIds.size;
+    const visCnt = state.emails.length;
+    const isWaiting = state.view === 'waiting_reply';
+    const verb = isWaiting ? 'Đã xử lý xong' : 'Đã trả lời xong';
+
+    const btnSel = document.getElementById('btnMarkSelectedUnrepliedDone');
+    if (btnSel) {
+      btnSel.textContent = selCnt > 0
+        ? `✓ ${verb} (${selCnt} mục đã chọn)`
+        : `✓ ${verb} các mail đã chọn`;
+    }
+    const btnAll = document.getElementById('btnMarkAllVisibleUnrepliedDone');
+    if (btnAll) {
+      btnAll.textContent = visCnt > 0
+        ? `✓ ${verb} tất cả (${visCnt})`
+        : `✓ ${verb} tất cả`;
+      btnAll.disabled = visCnt === 0;
+    }
+  }
+
   function updateBatchBar() {
     const bar = document.getElementById('batchActionBar');
     const n = state.checkedEmailIds.size;
     bar.classList.toggle('hidden', n === 0);
     document.getElementById('batchCountLabel').textContent = `Đã chọn ${n} mail`;
+    const btnBatchRep = document.getElementById('btnBatchMarkReplied');
+    if (btnBatchRep) {
+      btnBatchRep.textContent = state.view === 'waiting_reply'
+        ? `✓ Đã xử lý xong (${n})`
+        : `✓ Đã trả lời xong (${n})`;
+    }
+    updateUnrepliedQuickBarLabels();
+  }
+
+  async function markEmailsRepliedBatch(emailIds) {
+    const cleanIds = (emailIds || []).map((x) => Number(x)).filter(Boolean);
+    if (!cleanIds.length) {
+      showToast('Hãy tích chọn các mail cần đánh dấu (hoặc tích "Chọn hết") rồi bấm nút này.');
+      return;
+    }
+    const res = await api('/api/emails/batch-mark-handled', {
+      method: 'POST',
+      json: {
+        email_ids: cleanIds,
+        include_thread: Boolean(state.groupThreads),
+      },
+    });
+    for (const cid of cleanIds) {
+      state.checkedEmailIds.delete(cid);
+    }
+    document.getElementById('chkSelectAll').checked = false;
+    updateBatchBar();
+    updateCounts(res.counts);
+    await loadCustomers();
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) {
+      await selectEmail(state.selectedEmailId, state.detailTab);
+    }
+    showToast(`Đã đánh dấu trả lời & xử lý xong ${res.updated_emails || cleanIds.length} email!`);
   }
 
   // ---------------- Right Detail Inspector ----------------
@@ -2221,6 +2304,30 @@
         : `Đã bỏ gắn sao ${res.updated_count} email.`
     );
   }
+
+  document.getElementById('btnBatchMarkReplied').addEventListener('click', () => {
+    markEmailsRepliedBatch(Array.from(state.checkedEmailIds));
+  });
+
+  document.getElementById('btnBatchClearSelection').addEventListener('click', () => {
+    state.checkedEmailIds.clear();
+    document.getElementById('chkSelectAll').checked = false;
+    renderEmailList();
+    updateBatchBar();
+  });
+
+  document.getElementById('btnMarkSelectedUnrepliedDone').addEventListener('click', () => {
+    markEmailsRepliedBatch(Array.from(state.checkedEmailIds));
+  });
+
+  document.getElementById('btnMarkAllVisibleUnrepliedDone').addEventListener('click', () => {
+    const allIds = state.emails.map((m) => m.id).filter(Boolean);
+    if (!allIds.length) return;
+    if (allIds.length > 1 && !confirm(`Đánh dấu toàn bộ ${allIds.length} mục đang hiển thị là Đã trả lời / Xử lý xong?`)) {
+      return;
+    }
+    markEmailsRepliedBatch(allIds);
+  });
 
   document.getElementById('btnBatchStarMails').addEventListener('click', () => runBatchStar(true));
   document.getElementById('btnBatchUnstarMails').addEventListener('click', () => runBatchStar(false));
