@@ -2084,6 +2084,193 @@ def test_rename_delete_customer_and_assign_emails_threads_domains(tmp_path: Path
     assert db.get_email(e_junk)["department"] == "BP Chứng từ / XNK"
 
 
+def test_starred_important_emails_by_customer_subject_thread_and_date(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+        ),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    assert 'data-view="starred"' in html_txt
+    assert 'id="cntStarred"' in html_txt
+    assert 'id="starredFilterBar"' in html_txt
+    assert 'id="starredGroupBySelect"' in html_txt
+    assert 'id="btnToggleStarSingle"' in html_txt
+    assert 'id="btnStarEntireThread"' in html_txt
+    assert 'id="btnBatchStarMails"' in html_txt
+
+    db: Database = app.state.db
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+    c_foster = db.upsert_customer("FOSTER", primary_domain="foster.co.jp")
+    c_tpv = db.upsert_customer("PIONEER TPV", primary_domain="pioneer.example.com")
+
+    e1 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="st-1",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="401",
+            internet_msg_id="<st1@foster.co.jp>",
+            in_reply_to="",
+            conversation_topic="Contract Price 2027 Foster",
+            subject="Contract Price 2027 Foster",
+            sender_name="Foster Buyer",
+            sender_email="buyer@foster.co.jp",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-11-15T03:00:00Z",
+            preview_text="Official 2027 price table",
+        ),
+        c_foster,
+        "inbound",
+        True,
+        normalize_thread_key("Contract Price 2027 Foster", c_foster),
+    )
+    e2 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="st-2",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="Sent",
+            entry_id="402",
+            internet_msg_id="<st2@firm.vn>",
+            in_reply_to="<st1@foster.co.jp>",
+            conversation_topic="Contract Price 2027 Foster",
+            subject="RE: Contract Price 2027 Foster",
+            sender_name="Sales3",
+            sender_email="sales3@firm.vn",
+            to_recipients=[{"name": "Foster Buyer", "email": "buyer@foster.co.jp"}],
+            received_at_iso="2026-12-25T05:00:00Z",
+            preview_text="Confirmed price table",
+        ),
+        c_foster,
+        "outbound",
+        False,
+        normalize_thread_key("RE: Contract Price 2027 Foster", c_foster),
+    )
+    e3 = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="st-3",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="403",
+            internet_msg_id="<st3@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="TPV Master PO 2026-12",
+            subject="TPV Master PO 2026-12",
+            sender_name="Ken TPV",
+            sender_email="ken@pioneer.example.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-26T02:00:00Z",
+            preview_text="Important Master PO",
+        ),
+        c_tpv,
+        "inbound",
+        True,
+        normalize_thread_key("TPV Master PO 2026-12", c_tpv),
+    )
+    e4_unstarred = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="st-4",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="404",
+            internet_msg_id="<st4@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="Routine daily ping",
+            subject="Routine daily ping",
+            sender_name="Ken TPV",
+            sender_email="ken@pioneer.example.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-26T03:00:00Z",
+        ),
+        c_tpv,
+        "inbound",
+        True,
+        normalize_thread_key("Routine daily ping", c_tpv),
+    )
+
+    # 1. Star single email e3
+    r_s1 = client.post(f"/api/emails/{e3}/star", json={"starred": True})
+    assert r_s1.status_code == 200
+    assert r_s1.json()["is_starred"] is True
+    assert r_s1.json()["counts"]["starred"] == 1
+
+    # 2. Star entire thread from e1 -> both e1 (Nov 2026) and e2 (Dec 2026) become starred!
+    r_th = client.post(f"/api/emails/{e1}/star", json={"starred": True, "apply_to_thread": True})
+    assert r_th.status_code == 200
+    assert r_th.json()["updated_count"] == 2
+    assert r_th.json()["counts"]["starred"] == 3
+
+    # 3. Filter starred emails by: all, customer, subject/search query, thread grouping, and date range!
+    all_starred = client.get("/api/emails?view=starred&group_threads=false").json()["emails"]
+    assert {m["id"] for m in all_starred} == {e1, e2, e3}
+    assert all(m["id"] != e4_unstarred for m in all_starred)
+
+    # Filter starred by customer (FOSTER -> e1, e2)
+    foster_starred = client.get(f"/api/emails?view=starred&customer_id={c_foster}&group_threads=false").json()["emails"]
+    assert {m["id"] for m in foster_starred} == {e1, e2}
+
+    # Filter starred by conversation thread grouping (e1+e2 collapsed to 1 thread + e3 = 2 threads)
+    grouped_starred = client.get("/api/emails?view=starred&group_threads=true").json()["emails"]
+    assert len(grouped_starred) == 2
+
+    # Filter starred by subject keyword ("Master PO" -> only e3; "Routine" -> empty because e4 is not starred!)
+    subj_hit = client.get("/api/emails?view=starred&q=Master").json()["emails"]
+    assert [m["id"] for m in subj_hit] == [e3]
+    subj_miss = client.get("/api/emails?view=starred&q=Routine").json()["emails"]
+    assert subj_miss == []
+
+    # Filter starred by date/month (Nov 2026 -> only e1)
+    nov_starred = client.get(
+        "/api/emails?view=starred&group_threads=false&date_from=2026-11-01&date_to=2026-11-30T23:59:59"
+    ).json()["emails"]
+    assert [m["id"] for m in nov_starred] == [e1]
+
+    # 4. Header re-sync preserves starred flag 100%
+    db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="st-3",
+            connector_type="imap_direct",
+            store_id="s1",
+            folder_id="INBOX",
+            entry_id="403",
+            internet_msg_id="<st3@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="TPV Master PO 2026-12",
+            subject="TPV Master PO 2026-12",
+            sender_name="Ken TPV",
+            sender_email="ken@pioneer.example.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-26T02:00:00Z",
+        ),
+        c_tpv,
+        "inbound",
+        True,
+        normalize_thread_key("TPV Master PO 2026-12", c_tpv),
+    )
+    assert db.get_email(e3)["is_starred"] == 1
+
+    # 5. Batch unstar works cleanly
+    r_batch = client.post("/api/emails/batch-star", json={"email_ids": [e1, e2], "starred": False})
+    assert r_batch.status_code == 200
+    assert r_batch.json()["counts"]["starred"] == 1
+
+
+
 
 
 

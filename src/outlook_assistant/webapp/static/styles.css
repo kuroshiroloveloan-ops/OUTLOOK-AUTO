@@ -880,11 +880,107 @@ dialog::backdrop {
 }
 
 .mail-row input[type="checkbox"] {
-  margin-top: 4px;
+  margin: 2px 0 0 0;
   width: 15px;
   height: 15px;
   accent-color: var(--color-primary);
   cursor: pointer;
+}
+
+.mail-row-left-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+
+.star-toggle-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color var(--transition-fast), transform var(--transition-fast), background var(--transition-fast);
+}
+
+.star-toggle-btn:hover {
+  color: #eab308;
+  background: rgba(234, 179, 8, 0.12);
+}
+
+.star-toggle-btn svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+}
+
+.star-toggle-btn.is-starred {
+  color: #eab308;
+}
+
+.star-toggle-btn.is-starred svg {
+  fill: #facc15;
+  stroke: #d97706;
+}
+
+.btn.is-starred-btn {
+  background: rgba(250, 204, 21, 0.18);
+  border-color: #eab308;
+  color: #b45309;
+}
+
+[data-theme="dark"] .btn.is-starred-btn {
+  background: rgba(250, 204, 21, 0.16);
+  border-color: #eab308;
+  color: #fde047;
+}
+
+.btn.is-starred-btn .star-icon-svg {
+  fill: #facc15;
+  stroke: #d97706;
+}
+
+.badge-star {
+  background: rgba(250, 204, 21, 0.22);
+  color: #b45309;
+}
+
+[data-theme="dark"] .badge-star {
+  background: rgba(250, 204, 21, 0.2);
+  color: #fde047;
+}
+
+.starred-group-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--color-surface-alt);
+  border-bottom: 1px solid var(--color-border);
+  border-left: 3px solid #eab308;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-fg);
+}
+
+.starred-group-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .mail-row-body {

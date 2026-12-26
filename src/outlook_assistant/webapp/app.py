@@ -585,6 +585,34 @@ def create_app(
         bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
         return {"ok": True, "completed_task_ids": closed_ids, "counts": counts}
 
+    @app.post("/api/emails/{email_id}/star")
+    def api_toggle_or_set_star(email_id: int, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        em = db.get_email(email_id)
+        if not em:
+            raise HTTPException(404, "Không tìm thấy email.")
+        body = payload or {}
+        if "starred" in body and body["starred"] is not None:
+            next_starred = bool(body["starred"])
+        else:
+            next_starred = not bool(em.get("is_starred"))
+        apply_thread = bool(body.get("apply_to_thread", False))
+        updated = db.set_emails_starred([email_id], next_starred, apply_to_thread=apply_thread)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "is_starred": next_starred, "updated_count": updated, "counts": counts}
+
+    @app.post("/api/emails/batch-star")
+    def api_batch_star_emails(payload: dict[str, Any]) -> dict[str, Any]:
+        ids = [int(x) for x in (payload.get("email_ids") or []) if int(x) > 0]
+        if not ids:
+            raise HTTPException(400, "Chưa chọn email nào.")
+        starred = bool(payload.get("starred", True))
+        apply_thread = bool(payload.get("apply_to_thread", False))
+        updated = db.set_emails_starred(ids, starred, apply_to_thread=apply_thread)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "is_starred": starred, "updated_count": updated, "counts": counts}
+
     @app.post("/api/emails/analyze")
     def api_analyze_selected_emails(payload: dict[str, Any]) -> dict[str, Any]:
         ids = [int(x) for x in (payload.get("email_ids") or [])]

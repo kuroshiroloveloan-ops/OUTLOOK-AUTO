@@ -46,6 +46,8 @@
     selectedCustDetail: null,
     ruleSuggestAllScope: false,
     assignTargetEmailIds: [],
+    starredGroupBy: 'customer',
+    starredSubjectFilter: '',
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -216,6 +218,7 @@
   function updateCounts(counts) {
     if (!counts) return;
     setBadgeCount('cntAll', counts.total_emails);
+    setBadgeCount('cntStarred', counts.starred);
     setBadgeCount('cntTasks', counts.open_tasks);
     setBadgeCount('cntUnreplied', counts.unreplied);
     setBadgeCount('cntWaiting', counts.waiting_reply);
@@ -224,11 +227,82 @@
     document.getElementById('cntCustomers').textContent = counts.customers ?? 0;
   }
 
+  function createStarIconSvg() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const poly = document.createElementNS(ns, 'polygon');
+    poly.setAttribute('points', '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2');
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function cleanSubjectBaseText(subj) {
+    return String(subj || '')
+      .replace(/^(?:\s*(?:re|fw|fwd|tr|tl|aw|sv|vs|回复|答复|转发|轉發|回覆)\s*(?:\[\d+\])?\s*[:：]\s*)+/i, '')
+      .trim();
+  }
+
+  async function toggleEmailStar(emailId, explicitStarred = null, applyToThread = false) {
+    const payload = { apply_to_thread: Boolean(applyToThread) };
+    if (explicitStarred !== null) payload.starred = Boolean(explicitStarred);
+    const res = await api(`/api/emails/${emailId}/star`, {
+      method: 'POST',
+      json: payload,
+    });
+    updateCounts(res.counts);
+    await loadCustomers();
+    populateStarredCustomerDropdown();
+    if (state.view === 'starred') {
+      await loadAndRenderEmails();
+    } else {
+      for (const m of state.emails) {
+        if (m.id === emailId) m.is_starred = res.is_starred ? 1 : 0;
+      }
+      if (applyToThread) await loadAndRenderEmails();
+      else renderEmailList();
+    }
+    if (state.selectedEmailId === emailId || (applyToThread && state.selectedEmailId)) {
+      await selectEmail(state.selectedEmailId, state.detailTab);
+    }
+    if (res.is_starred) {
+      showToast(
+        applyToThread && res.updated_count > 1
+          ? `Đã gắn sao quan trọng cho toàn bộ ${res.updated_count} email trong luồng!`
+          : 'Đã gắn sao lưu vào mục Mail Quan Trọng!'
+      );
+    } else {
+      showToast('Đã bỏ gắn sao.');
+    }
+  }
+
+  function populateStarredCustomerDropdown() {
+    const sel = document.getElementById('starredCustomerSelect');
+    if (!sel) return;
+    const prevVal = state.customerId ? String(state.customerId) : '';
+    const defOpt = mkEl('option', '', 'Tất cả Khách / Đơn vị');
+    defOpt.value = '';
+    sel.replaceChildren(defOpt);
+    const sorted = [...state.customers].sort(
+      (a, b) => Number(b.starred_count || 0) - Number(a.starred_count || 0)
+    );
+    for (const c of sorted) {
+      const sc = Number(c.starred_count || 0);
+      if (sc === 0 && state.customerId !== c.id) continue;
+      const opt = mkEl('option', '', `${c.display_name} (${sc} sao)`);
+      opt.value = String(c.id);
+      sel.appendChild(opt);
+    }
+    sel.value = prevVal;
+  }
+
   async function loadCustomers() {
     const data = await api('/api/customers');
     state.customers = data.customers || [];
     renderCustomerSidebar();
     renderCustomerContextBar();
+    populateStarredCustomerDropdown();
   }
 
   function renderCustomerSidebar() {
@@ -406,14 +480,18 @@
 
     const isAttGallery = state.view === 'attachments_gallery';
     const isTaskBoard = state.view === 'tasks_board' || state.view === 'appointments';
+    const isStarredView = state.view === 'starred';
     document.getElementById('selectAllWrap').classList.toggle('hidden', isTaskBoard);
+    document.getElementById('starredFilterBar').classList.toggle('hidden', !isStarredView);
     document.getElementById('emailFilterBar').classList.toggle('hidden', isAttGallery || isTaskBoard);
     document.getElementById('taskFilterBar').classList.toggle('hidden', !isTaskBoard);
     document.getElementById('attachmentFilterBar').classList.toggle('hidden', !isAttGallery);
+    populateStarredCustomerDropdown();
     renderCustomerContextBar();
 
     const titles = {
       all: 'Tất cả Email',
+      starred: 'Mail Quan Trọng (Đã Gắn Sao)',
       tasks_board: 'Bảng Việc & Nhắc Hẹn',
       unreplied: 'Khách Gửi Chưa Trả Lời',
       waiting_reply: 'Chờ Khách Phản Hồi',
@@ -441,10 +519,16 @@
   }
 
   async function loadAndRenderEmails() {
+    const useGroupedThreads = state.view === 'starred'
+      ? (state.starredGroupBy === 'thread' && state.groupThreads)
+      : state.groupThreads;
     const params = new URLSearchParams({
       view: state.view,
-      group_threads: state.groupThreads ? 'true' : 'false',
+      group_threads: useGroupedThreads ? 'true' : 'false',
     });
+    if (state.view === 'starred') {
+      params.set('limit', '300');
+    }
     if (state.customerId) params.set('customer_id', String(state.customerId));
     else if (state.entityTypeFilter && state.entityTypeFilter !== 'all') {
       params.set('entity_type', state.entityTypeFilter);
@@ -460,72 +544,161 @@
     renderEmailList();
   }
 
+  function buildEmailRowElement(em) {
+    const row = mkEl('div', 'mail-row' + (state.selectedEmailId === em.id ? ' selected' : ''));
+
+    const leftControls = mkEl('div', 'mail-row-left-controls');
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = state.checkedEmailIds.has(em.id);
+    chk.setAttribute('aria-label', `Chọn email ${em.subject}`);
+    chk.addEventListener('click', (ev) => ev.stopPropagation());
+    chk.addEventListener('change', () => {
+      if (chk.checked) state.checkedEmailIds.add(em.id);
+      else state.checkedEmailIds.delete(em.id);
+      updateBatchBar();
+    });
+
+    const isStarred = Boolean(em.is_starred || em.thread_has_starred);
+    const starBtn = mkEl('button', 'star-toggle-btn' + (isStarred ? ' is-starred' : ''));
+    starBtn.type = 'button';
+    starBtn.title = isStarred ? 'Bỏ gắn sao quan trọng' : 'Gắn sao lưu vào Mail Quan Trọng';
+    starBtn.setAttribute('aria-label', starBtn.title);
+    starBtn.appendChild(createStarIconSvg());
+    starBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      toggleEmailStar(em.id, !Boolean(em.is_starred), false);
+    });
+    leftControls.append(chk, starBtn);
+
+    const body = mkEl('div', 'mail-row-body');
+    const top = mkEl('div', 'mail-row-top');
+    const senderLabel = em.direction === 'outbound'
+      ? `Bạn → ${em.customer_name || 'Khách hàng'}`
+      : (em.sender_name || em.sender_email || 'Không rõ người gửi');
+    top.append(mkEl('div', 'mail-sender', senderLabel), mkEl('div', 'mail-time', fmtDate(em.received_at)));
+
+    const subj = mkEl('div', 'mail-subject', em.subject || '(Không tiêu đề)');
+    const sum = mkEl('div', 'mail-summary', em.ai_summary || em.preview_text || '');
+
+    const chips = mkEl('div', 'chip-row');
+    if ((em.thread_count || 1) > 1) {
+      chips.appendChild(mkEl('span', 'chip chip-teal', `${em.thread_count} mail trong luồng`));
+    }
+    if (em.customer_name) {
+      chips.appendChild(
+        mkEl(
+          'span',
+          formatEntityBadgeClass(em.customer_entity_type),
+          formatEntityBadgeText(em.customer_name, em.customer_entity_type)
+        )
+      );
+    } else if (em.direction === 'internal') {
+      chips.appendChild(mkEl('span', 'chip', 'Nội bộ'));
+    }
+    if (em.department) {
+      chips.appendChild(mkEl('span', 'chip chip-dept', em.department));
+    }
+    if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
+    else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
+    else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
+    else if (em.reply_state === 'teammate_replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đồng nghiệp đã rep'));
+
+    if (em.ai_priority === 'urgent') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
+    if (em.real_attachment_count > 0 || em.has_attachments) {
+      const attLbl = em.real_attachment_count > 0 ? `${em.real_attachment_count} file` : 'Đính kèm';
+      chips.appendChild(mkEl('span', 'chip', attLbl));
+    }
+
+    body.append(top, subj, sum, chips);
+    row.append(leftControls, body);
+    row.addEventListener('click', () => selectEmail(em.id));
+    return row;
+  }
+
   function renderEmailList() {
     const box = document.getElementById('centerListContainer');
     box.replaceChildren();
 
-    if (!state.emails.length) {
-      const emp = mkEl('div', 'empty-state', 'Không có email nào khớp bộ lọc hiện tại.');
-      box.appendChild(emp);
+    let visibleEmails = state.emails;
+    if (state.view === 'starred' && state.starredSubjectFilter) {
+      const sq = state.starredSubjectFilter.toLowerCase();
+      visibleEmails = visibleEmails.filter(
+        (m) =>
+          String(m.subject || '').toLowerCase().includes(sq) ||
+          String(m.customer_name || '').toLowerCase().includes(sq) ||
+          String(m.sender_email || '').toLowerCase().includes(sq) ||
+          String(m.sender_name || '').toLowerCase().includes(sq)
+      );
+    }
+
+    if (!visibleEmails.length) {
+      const emptyTxt = state.view === 'starred'
+        ? 'Chưa có email quan trọng nào khớp bộ lọc. Hãy bấm biểu tượng ngôi sao trên bất kỳ email hoặc luồng mail nào để lưu vào đây.'
+        : 'Không có email nào khớp bộ lọc hiện tại.';
+      box.appendChild(mkEl('div', 'empty-state', emptyTxt));
       return;
     }
 
-    for (const em of state.emails) {
-      const row = mkEl('div', 'mail-row' + (state.selectedEmailId === em.id ? ' selected' : ''));
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.checked = state.checkedEmailIds.has(em.id);
-      chk.setAttribute('aria-label', `Chọn email ${em.subject}`);
-      chk.addEventListener('click', (ev) => ev.stopPropagation());
-      chk.addEventListener('change', () => {
-        if (chk.checked) state.checkedEmailIds.add(em.id);
-        else state.checkedEmailIds.delete(em.id);
-        updateBatchBar();
-      });
+    if (state.view === 'starred' && state.starredGroupBy !== 'none') {
+      const groups = new Map();
+      const mode = state.starredGroupBy;
 
-      const body = mkEl('div', 'mail-row-body');
-      const top = mkEl('div', 'mail-row-top');
-      const senderLabel = em.direction === 'outbound'
-        ? `Bạn → ${em.customer_name || 'Khách hàng'}`
-        : (em.sender_name || em.sender_email || 'Không rõ người gửi');
-      top.append(mkEl('div', 'mail-sender', senderLabel), mkEl('div', 'mail-time', fmtDate(em.received_at)));
-
-      const subj = mkEl('div', 'mail-subject', em.subject || '(Không tiêu đề)');
-      const sum = mkEl('div', 'mail-summary', em.ai_summary || em.preview_text || '');
-
-      const chips = mkEl('div', 'chip-row');
-      if ((em.thread_count || 1) > 1) {
-        chips.appendChild(mkEl('span', 'chip chip-teal', `${em.thread_count} mail trong luồng`));
-      }
-      if (em.customer_name) {
-        chips.appendChild(
-          mkEl(
-            'span',
-            formatEntityBadgeClass(em.customer_entity_type),
-            formatEntityBadgeText(em.customer_name, em.customer_entity_type)
-          )
+      const sortedInput = [...visibleEmails];
+      if (mode === 'subject') {
+        sortedInput.sort((a, b) =>
+          cleanSubjectBaseText(a.subject).localeCompare(cleanSubjectBaseText(b.subject), 'vi')
         );
-      } else if (em.direction === 'internal') {
-        chips.appendChild(mkEl('span', 'chip', 'Nội bộ'));
-      }
-      if (em.department) {
-        chips.appendChild(mkEl('span', 'chip chip-dept', em.department));
-      }
-      if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
-      else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
-      else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
-      else if (em.reply_state === 'teammate_replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đồng nghiệp đã rep'));
-
-      if (em.ai_priority === 'urgent') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
-      if (em.real_attachment_count > 0 || em.has_attachments) {
-        const attLbl = em.real_attachment_count > 0 ? `${em.real_attachment_count} file` : 'Đính kèm';
-        chips.appendChild(mkEl('span', 'chip', attLbl));
       }
 
-      body.append(top, subj, sum, chips);
-      row.append(chk, body);
-      row.addEventListener('click', () => selectEmail(em.id));
-      box.appendChild(row);
+      for (const em of sortedInput) {
+        let gKey = '';
+        let gLabel = '';
+        if (mode === 'customer') {
+          gLabel = em.customer_name
+            ? `${formatEntityBadgeText(em.customer_name, em.customer_entity_type)}`
+            : (em.direction === 'internal' ? 'Nội bộ công ty' : 'Chưa gắn đơn vị');
+          gKey = gLabel.toLowerCase();
+        } else if (mode === 'thread') {
+          const base = cleanSubjectBaseText(em.subject) || '(Không tiêu đề)';
+          gKey = base.toLowerCase();
+          gLabel = `Luồng: ${base}`;
+        } else if (mode === 'subject') {
+          const base = cleanSubjectBaseText(em.subject) || '(Không tiêu đề)';
+          gKey = base.toLowerCase();
+          gLabel = `Tiêu đề: ${base}`;
+        } else if (mode === 'date') {
+          const d = em.received_at ? new Date(em.received_at) : null;
+          if (d && !Number.isNaN(d.getTime())) {
+            const pad = (n) => String(n).padStart(2, '0');
+            const ym = `${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+            const dmy = `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+            gKey = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+            gLabel = `Ngày ${dmy} (Tháng ${ym})`;
+          } else {
+            gKey = 'unknown-date';
+            gLabel = 'Không rõ ngày';
+          }
+        }
+        if (!groups.has(gKey)) groups.set(gKey, { label: gLabel, items: [] });
+        groups.get(gKey).items.push(em);
+      }
+
+      for (const grp of groups.values()) {
+        const hdr = mkEl('div', 'starred-group-header');
+        const titleSpan = mkEl('span', 'starred-group-title', grp.label);
+        titleSpan.title = grp.label;
+        hdr.append(titleSpan, mkEl('span', 'badge badge-star', `${grp.items.length} mail`));
+        box.appendChild(hdr);
+        for (const em of grp.items) {
+          box.appendChild(buildEmailRowElement(em));
+        }
+      }
+      return;
+    }
+
+    for (const em of visibleEmails) {
+      box.appendChild(buildEmailRowElement(em));
     }
   }
 
@@ -755,6 +928,12 @@
       if (isCurrent) left.appendChild(mkEl('span', 'chip chip-ok', 'Đang mở'));
 
       const right = mkEl('div', 'chip-row');
+      const mStarBtn = mkEl('button', 'star-toggle-btn' + (m.is_starred ? ' is-starred' : ''));
+      mStarBtn.type = 'button';
+      mStarBtn.title = m.is_starred ? 'Bỏ gắn sao email này' : 'Gắn sao quan trọng email này';
+      mStarBtn.appendChild(createStarIconSvg());
+      mStarBtn.addEventListener('click', () => toggleEmailStar(m.id, !Boolean(m.is_starred), false));
+      right.appendChild(mStarBtn);
       right.appendChild(mkEl('span', 'mail-time', fmtDate(m.received_at)));
       if (!isCurrent) {
         const btnOpenMsg = mkEl('button', 'btn btn-xs btn-primary', 'Xem chi tiết & Ảnh / File');
@@ -798,9 +977,24 @@
     subjEl.textContent = em.subject || '(Không tiêu đề)';
     subjEl.title = em.subject || '';
 
+    const isEmStarred = Boolean(em.is_starred);
+    const btnStarSingle = document.getElementById('btnToggleStarSingle');
+    btnStarSingle.classList.toggle('is-starred-btn', isEmStarred);
+    document.getElementById('btnToggleStarSingleText').textContent = isEmStarred ? 'Đã gắn sao' : 'Gắn sao';
+
+    const threadArr = em.thread_emails || [];
+    const allThreadStarred = threadArr.length > 0 && threadArr.every((m) => Boolean(m.is_starred));
+    const btnStarThread = document.getElementById('btnStarEntireThread');
+    btnStarThread.classList.toggle('hidden', threadArr.length <= 1);
+    btnStarThread.classList.toggle('is-starred-btn', allThreadStarred);
+    btnStarThread.textContent = allThreadStarred
+      ? `★ Đã sao luồng (${threadArr.length})`
+      : `★ Sao cả luồng (${threadArr.length})`;
+
     // Badges
     const badges = document.getElementById('detailBadges');
     badges.replaceChildren();
+    if (isEmStarred) badges.appendChild(mkEl('span', 'chip badge-star', '★ Quan trọng'));
     if (em.customer_name) {
       badges.appendChild(
         mkEl(
@@ -1364,10 +1558,72 @@
   document.getElementById('btnClearDates').addEventListener('click', () => {
     state.dateFrom = '';
     state.dateTo = '';
+    state.starredSubjectFilter = '';
     document.getElementById('filterDateFrom').value = '';
     document.getElementById('filterDateTo').value = '';
+    const subjInp = document.getElementById('starredSubjectFilterInput');
+    if (subjInp) subjInp.value = '';
     refreshCenterPane();
   });
+
+  document.getElementById('starredGroupBySelect').addEventListener('change', (e) => {
+    state.starredGroupBy = e.target.value || 'customer';
+    loadAndRenderEmails();
+  });
+
+  document.getElementById('starredCustomerSelect').addEventListener('change', (e) => {
+    const val = e.target.value;
+    if (!val) {
+      state.customerId = null;
+      state.customerName = '';
+      state.departmentFilter = '';
+    } else {
+      const cust = state.customers.find((c) => c.id === Number(val));
+      state.customerId = Number(val);
+      state.customerName = cust ? cust.display_name : '';
+      state.departmentFilter = '';
+    }
+    refreshNavigationHighlight();
+    refreshCenterPane();
+  });
+
+  document.getElementById('starredSubjectFilterInput').addEventListener('input', (e) => {
+    state.starredSubjectFilter = e.target.value.trim();
+    renderEmailList();
+  });
+
+  document.getElementById('btnToggleStarSingle').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    toggleEmailStar(state.currentEmail.id, !Boolean(state.currentEmail.is_starred), false);
+  });
+
+  document.getElementById('btnStarEntireThread').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    const threadArr = state.currentEmail.thread_emails || [];
+    const allStarred = threadArr.length > 0 && threadArr.every((m) => Boolean(m.is_starred));
+    toggleEmailStar(state.currentEmail.id, !allStarred, true);
+  });
+
+  async function runBatchStar(starred) {
+    const ids = Array.from(state.checkedEmailIds);
+    if (!ids.length) return;
+    const res = await api('/api/emails/batch-star', {
+      method: 'POST',
+      json: { email_ids: ids, starred, apply_to_thread: false },
+    });
+    updateCounts(res.counts);
+    await loadCustomers();
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    showToast(
+      starred
+        ? `Đã gắn sao lưu ${res.updated_count} email vào mục Mail Quan Trọng!`
+        : `Đã bỏ gắn sao ${res.updated_count} email.`
+    );
+  }
+
+  document.getElementById('btnBatchStarMails').addEventListener('click', () => runBatchStar(true));
+  document.getElementById('btnBatchUnstarMails').addEventListener('click', () => runBatchStar(false));
 
   document.getElementById('attTypeSelect').addEventListener('change', loadAndRenderAttachmentsGallery);
   document.getElementById('chkHideNoise').addEventListener('change', loadAndRenderAttachmentsGallery);

@@ -323,6 +323,11 @@ class Database:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_department ON emails(department)")
         if "manual_customer_lock" not in email_cols:
             self._conn.execute("ALTER TABLE emails ADD COLUMN manual_customer_lock INTEGER NOT NULL DEFAULT 0")
+        if "is_starred" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0")
+        if "starred_at" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN starred_at TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_starred ON emails(is_starred, received_at DESC)")
         self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -1283,6 +1288,7 @@ class Database:
                     COUNT(DISTINCT e.id) AS email_count,
                     SUM(CASE WHEN e.reply_state = 'unreplied' THEN 1 ELSE 0 END) AS unreplied_count,
                     SUM(CASE WHEN e.reply_state = 'waiting_reply' THEN 1 ELSE 0 END) AS waiting_count,
+                    SUM(CASE WHEN COALESCE(e.is_starred, 0) = 1 THEN 1 ELSE 0 END) AS starred_count,
                     MAX(e.received_at) AS last_email_at,
                     (
                         SELECT COUNT(*) FROM tasks t
@@ -1703,13 +1709,42 @@ class Database:
             d["customer_entity_type"] = "internal" if d.get("direction") == "internal" else "customer"
         return d
 
+    def set_emails_starred(
+        self,
+        email_ids: list[int],
+        starred: bool,
+        apply_to_thread: bool = False,
+    ) -> int:
+        target_ids = {int(x) for x in email_ids if int(x) > 0}
+        if not target_ids:
+            return 0
+        if apply_to_thread:
+            for eid in list(target_ids):
+                for m in self.list_thread_emails(eid):
+                    target_ids.add(int(m["id"]))
+        id_list = list(target_ids)
+        ph = ",".join("?" for _ in id_list)
+        star_int = 1 if starred else 0
+        ts = _now_iso() if starred else ""
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE emails SET is_starred = ?, starred_at = ? WHERE id IN ({ph})",
+                [star_int, ts, *id_list],
+            )
+            self._conn.commit()
+        return len(id_list)
+
     def search_emails_fts(
-        self, query: str, customer_id: int | None = None, limit: int = 100
+        self,
+        query: str,
+        customer_id: int | None = None,
+        limit: int = 100,
+        starred_only: bool = False,
     ) -> list[dict[str, Any]]:
         tokens = [re.sub(r'[^\w\-]', '', tok).strip("-") for tok in query.strip().split()]
         tokens = [t for t in tokens if t]
         if not tokens:
-            return self.list_emails(customer_id=customer_id, limit=limit)
+            return self.list_emails(view="starred" if starred_only else "all", customer_id=customer_id, limit=limit)
         fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
         sql = """
             SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
@@ -1724,6 +1759,8 @@ class Database:
         if customer_id is not None:
             sql += " AND e.customer_id = ?"
             params.append(customer_id)
+        if starred_only:
+            sql += " AND COALESCE(e.is_starred, 0) = 1"
         sql += " ORDER BY e.received_at DESC LIMIT ?"
         params.append(limit)
         with self._lock:
@@ -1862,6 +1899,8 @@ class Database:
                     rep["reply_state"] = "unreplied"
                 if (it.get("real_attachment_count") or 0) > 0 and not rep.get("has_attachments"):
                     rep["has_attachments"] = 1
+                if it.get("is_starred") and not rep.get("is_starred"):
+                    rep["thread_has_starred"] = 1
         return grouped_out[:limit]
 
     def list_emails(
@@ -1879,7 +1918,12 @@ class Database:
     ) -> list[dict[str, Any]]:
         fetch_limit = limit * 3 if group_threads else limit
         if search_query.strip():
-            results = self.search_emails_fts(search_query, customer_id=customer_id, limit=fetch_limit)
+            results = self.search_emails_fts(
+                search_query,
+                customer_id=customer_id,
+                limit=fetch_limit,
+                starred_only=(view == "starred"),
+            )
             filtered = self._filter_emails_in_memory(
                 results, view=view, date_from=date_from, date_to=date_to, entity_type=entity_type, department=department
             )
@@ -1902,6 +1946,8 @@ class Database:
             params.extend([department.strip(), department.strip()])
         if view == "unreplied":
             clauses.append("e.reply_state = 'unreplied'")
+        elif view == "starred":
+            clauses.append("COALESCE(e.is_starred, 0) = 1")
         elif view == "waiting_reply":
             clauses.append("e.reply_state = 'waiting_reply'")
         elif view == "internal":
@@ -1965,6 +2011,8 @@ class Database:
             if dept_low and str(it.get("department") or "").strip().lower() != dept_low:
                 continue
             if view == "unreplied" and it.get("reply_state") != "unreplied":
+                continue
+            if view == "starred" and not it.get("is_starred"):
                 continue
             if view == "waiting_reply" and it.get("reply_state") != "waiting_reply":
                 continue
@@ -2872,10 +2920,14 @@ class Database:
             attachments_cnt = self._conn.execute(
                 "SELECT COUNT(*) FROM attachments WHERE is_inline_noise = 0"
             ).fetchone()[0]
+            starred_cnt = self._conn.execute(
+                "SELECT COUNT(*) FROM emails WHERE COALESCE(is_starred, 0) = 1"
+            ).fetchone()[0]
             customers_cnt = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
             return {
                 "total_emails": int(total_emails),
                 "today_emails": int(today_emails),
+                "starred": int(starred_cnt),
                 "unreplied": int(unreplied),
                 "waiting_reply": int(waiting_reply),
                 "open_tasks": int(open_tasks),

@@ -95,6 +95,14 @@
               <span class="badge" id="cntAll">0</span>
             </button>
 
+            <button type="button" class="nav-item" data-view="starred">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                <span>Mail Quan Trọng</span>
+              </span>
+              <span class="badge badge-star" id="cntStarred">0</span>
+            </button>
+
             <button type="button" class="nav-item" data-view="tasks_board">
               <span class="nav-item-left">
                 <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
@@ -192,6 +200,20 @@
             <div class="dept-pills-row hidden" id="ctxDepartmentPills"></div>
           </div>
 
+          <div class="filter-bar hidden" id="starredFilterBar" aria-label="Bộ gom nhóm và lọc Mail Quan Trọng">
+            <select id="starredGroupBySelect" aria-label="Nhóm Mail Quan Trọng theo" style="flex:1;min-width:140px;">
+              <option value="customer">Nhóm theo: Khách hàng / Đơn vị</option>
+              <option value="thread">Nhóm theo: Luồng mail</option>
+              <option value="subject">Nhóm theo: Tiêu đề (A → Z)</option>
+              <option value="date">Nhóm theo: Ngày / Tháng</option>
+              <option value="none">Danh sách phẳng (Mới nhất)</option>
+            </select>
+            <select id="starredCustomerSelect" aria-label="Lọc Mail Quan Trọng theo Khách hàng" style="flex:1;min-width:130px;">
+              <option value="">Tất cả Khách / Đơn vị</option>
+            </select>
+            <input type="search" id="starredSubjectFilterInput" placeholder="Lọc nhanh tiêu đề / luồng..." aria-label="Lọc nhanh theo tiêu đề hoặc luồng mail" style="width:100%;height:28px;padding:0 8px;border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-surface-alt);font-size:12px;">
+          </div>
+
           <div class="filter-bar" id="emailFilterBar">
             <button type="button" class="seg-pill active" id="btnToggleGroupThreads" title="Gom các email chung tiêu đề &amp; luồng trao đổi vào cùng một dòng">Gộp luồng</button>
             <input type="date" id="filterDateFrom" title="Từ ngày" aria-label="Từ ngày">
@@ -227,6 +249,8 @@
         <div class="batch-bar hidden" id="batchActionBar">
           <span id="batchCountLabel">Đã chọn 0 mail</span>
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btnBatchStarMails" title="Gắn sao quan trọng cho các mail đã tích chọn">★ Gắn sao</button>
+            <button type="button" class="btn" id="btnBatchUnstarMails" title="Bỏ gắn sao khỏi các mail đã tích chọn">Bỏ sao</button>
             <button type="button" class="btn" id="btnBatchAssignCustomer" title="Gán các mail / luồng mail hoặc đuôi mail đã tích vào Khách hàng / NCC / Nội bộ &amp; Bộ phận">Gán vào Đơn vị / BP</button>
             <button type="button" class="btn" id="btnBatchDownloadFiles" title="Chọn thư mục và tải toàn bộ file đính kèm của các mail đã tích">Tải File</button>
             <button type="button" class="btn" id="btnBatchExportMails" title="Xuất lưu các mail đã tích ra .EML, .MSG, .HTML hoặc bảng Excel">Tải Mail / Excel</button>
@@ -251,6 +275,11 @@
             <div class="detail-header-top">
               <div class="chip-row" id="detailBadges"></div>
               <div class="detail-header-actions">
+                <button type="button" class="btn btn-xs" id="btnToggleStarSingle" title="Gắn sao lưu email này vào mục Mail Quan Trọng">
+                  <svg class="icon icon-sm star-icon-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                  <span id="btnToggleStarSingleText">Gắn sao</span>
+                </button>
+                <button type="button" class="btn btn-xs" id="btnStarEntireThread" title="Gắn sao lưu toàn bộ các email trong cùng luồng hội thoại này vào Mail Quan Trọng">Sao cả luồng</button>
                 <button type="button" class="btn btn-xs btn-primary" id="btnComposeReply" title="Trả lời trực tiếp email này ngay trên App">
                   <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
                   <span>Trả lời</span>
