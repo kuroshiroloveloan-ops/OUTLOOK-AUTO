@@ -8,9 +8,10 @@ Thiết kế **tổng quát 100% cho nhiều người dùng và nhiều phiên b
 
 - **Tải bản cài đặt một chạm mới nhất tại GitHub Releases (tự động cập nhật mỗi lần Push lên `main`):**
   - Trang Releases mới nhất: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest
-  - Link tải trực tiếp cố định: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest/download/OutlookWorkAssistant-Setup.exe
-- **Đã đóng gói trọn gói 100% bên trong 1 file `.exe` duy nhất:** Gồm sẵn **Node + Electron (Chromium) + Giao diện + Bộ xử lý Python 3.12 / Outlook COM / IMAP / SMTP / Đọc Excel-PDF-Word**.
-- **Cập nhật 1 chạm ngay trong phần mềm:** Đồng nghiệp đã cài từ trước chỉ cần bấm nút **`Cập nhật`** trên thanh công cụ — ứng dụng tự tải bản `.exe` mới nhất từ GitHub Releases, nâng cấp và tự khởi động lại ngay (giữ nguyên 100% cấu hình & lịch sử mail).
+  - **`OutlookWorkAssistant-Setup.exe` *(Khuyên dùng)***: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest/download/OutlookWorkAssistant-Setup.exe — Bấm mở 1 lần tự cài đặt, tự tạo biểu tượng **`Trợ Lý Outlook AI`** ngoài màn hình Desktop & Start Menu và tự bật ứng dụng chạy ngay (không cần quyền Admin).
+  - **`OutlookWorkAssistant-Portable.exe` *(Bản chạy trực tiếp không cài đặt)***: https://github.com/kuroshiroloveloan-ops/OUTLOOK-AUTO/releases/latest/download/OutlookWorkAssistant-Portable.exe — 1 file `.exe` độc lập duy nhất để ở đâu bấm mở chạy ngay ở đó.
+- **Đã đóng gói trọn gói 100% bên trong 1 file `.exe` duy nhất:** Gồm sẵn **Node + Electron (Chromium) + Giao diện + Bộ xử lý Python 3.12 / Outlook COM / IMAP / SMTP / Đọc Excel-PDF-Word + Quy tắc phân loại Khách hàng & Bộ phận chung đã mã hóa bảo mật (`rules/default_org_rules.json`)**.
+- **Cập nhật 1 chạm ngay trong phần mềm:** Đồng nghiệp đã cài từ trước chỉ cần bấm nút **`Cập nhật`** trên thanh công cụ — ứng dụng tự tải bản `.exe` mới nhất từ GitHub Releases, nâng cấp và tự khởi động lại ngay (giữ nguyên 100% cấu hình & lịch sử mail, đồng thời tự gộp bổ sung các quy tắc Khách hàng / Bộ phận mới).
 
 ---
 

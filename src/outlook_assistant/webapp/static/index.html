@@ -14,11 +14,9 @@
       <div class="brand">
         <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32">
         <div class="brand-text">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <div class="brand-title">Trợ Lý Outlook AI</div>
-            <span class="version-pill" id="appVersionBadge" title="Phiên bản phần mềm đang chạy">v1.1.0</span>
-          </div>
+          <div class="brand-title">Trợ Lý Outlook AI</div>
           <div class="status-pill" id="connectionStatusPill">
+            <span class="version-pill" id="appVersionBadge" title="Phiên bản phần mềm đang chạy">v1.1.0</span>
             <span class="status-dot"></span>
             <span id="connectionStatusText">Đang khởi tạo...</span>
           </div>
@@ -47,14 +45,14 @@
           <span>Quét ngay</span>
         </button>
 
-        <button type="button" class="btn" id="btnOpenContactsQuickSteps" title="Đồng bộ & sử dụng Danh bạ, Nhóm Contact (Group) và Quick Steps từ Outlook">
+        <button type="button" class="btn" id="btnOpenContactsQuickSteps" title="Đồng bộ &amp; sử dụng Danh bạ, Nhóm Contact (Group) và Quick Steps từ Outlook">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span>Nhóm &amp; Quick Step</span>
+          <span>Nhóm / Mẫu</span>
         </button>
 
         <button type="button" class="btn" id="btnLocalArchive" title="Đồng bộ mail cũ đã xóa trên Outlook nhưng lưu trên ổ cứng (.PST, thư mục .MSG / .EML)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>Kho Mail Máy</span>
+          <span>Kho Mail</span>
         </button>
         <input type="file" id="fileImportInput" accept=".eml,.msg" multiple class="hidden">
 

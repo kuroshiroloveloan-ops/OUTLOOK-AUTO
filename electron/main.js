@@ -458,13 +458,16 @@ app.whenReady().then(async () => {
       backendArgs.push('--smoke-test');
     }
 
+    const outerHostExe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+    const isPortableRun = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
     backendProcess = spawn(backendExe, backendArgs, {
       cwd: path.dirname(backendExe),
       windowsHide: true,
       stdio: 'ignore',
       env: {
         ...process.env,
-        OWA_HOST_EXE: process.execPath,
+        OWA_HOST_EXE: outerHostExe,
+        OWA_IS_PORTABLE: isPortableRun ? '1' : '0',
       },
     });
 
@@ -473,15 +476,25 @@ app.whenReady().then(async () => {
     await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
 
     if (isSmokeTest) {
+      mainWindow.setContentSize(1366, 740);
       await new Promise((r) => setTimeout(r, 900));
-      const domVerify = await mainWindow.webContents.executeJavaScript(`({
-        title: document.title,
-        hasSyncBtn: Boolean(document.getElementById('btnSyncNow')),
-        hasMoreActionsBtn: Boolean(document.getElementById('btnToggleDetailMoreActions')),
-        hasCompactReaderBtn: Boolean(document.getElementById('btnToggleCompactReader')),
-        isElectronFlag: Boolean(window.electronDesktop && window.electronDesktop.isElectron),
-        electronVersion: (window.electronDesktop && window.electronDesktop.versions && window.electronDesktop.versions.electron) || ''
-      })`);
+      const domVerify = await mainWindow.webContents.executeJavaScript(`(() => {
+        const tb = document.querySelector('.topbar');
+        const sb = document.querySelector('.search-box');
+        return {
+          title: document.title,
+          hasSyncBtn: Boolean(document.getElementById('btnSyncNow')),
+          hasMoreActionsBtn: Boolean(document.getElementById('btnToggleDetailMoreActions')),
+          hasCompactReaderBtn: Boolean(document.getElementById('btnToggleCompactReader')),
+          hasUpdateBtn: Boolean(document.getElementById('btnCheckAppUpdate')),
+          topbarClientW: tb ? tb.clientWidth : 0,
+          topbarScrollW: tb ? tb.scrollWidth : 0,
+          topbarFits1366: tb ? tb.scrollWidth <= tb.clientWidth + 1 : false,
+          searchBoxW: sb ? Math.round(sb.getBoundingClientRect().width) : 0,
+          isElectronFlag: Boolean(window.electronDesktop && window.electronDesktop.isElectron),
+          electronVersion: (window.electronDesktop && window.electronDesktop.versions && window.electronDesktop.versions.electron) || ''
+        };
+      })()`);
       const outDir = customDataDir || app.getPath('temp');
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(

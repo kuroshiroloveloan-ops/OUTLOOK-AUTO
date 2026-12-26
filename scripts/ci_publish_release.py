@@ -16,12 +16,17 @@ def main() -> None:
     commit_sha = os.environ.get("GITHUB_SHA") or "main"
 
     repo_root = Path(__file__).resolve().parents[1]
-    exe_path = (repo_root / "electron" / "release" / "OutlookWorkAssistant-Setup.exe").resolve()
-    if not exe_path.is_file():
-        raise FileNotFoundError(f"Expected built Setup EXE not found at {exe_path}")
+    rel_dir = (repo_root / "electron" / "release").resolve()
+    setup_exe = rel_dir / "OutlookWorkAssistant-Setup.exe"
+    portable_exe = rel_dir / "OutlookWorkAssistant-Portable.exe"
+    for p in (setup_exe, portable_exe):
+        if not p.is_file():
+            raise FileNotFoundError(f"Expected built EXE not found at {p}")
 
-    size_bytes = exe_path.stat().st_size
-    sha256 = hashlib.sha256(exe_path.read_bytes()).hexdigest().upper()
+    setup_size = setup_exe.stat().st_size
+    setup_sha = hashlib.sha256(setup_exe.read_bytes()).hexdigest().upper()
+    port_size = portable_exe.stat().st_size
+    port_sha = hashlib.sha256(portable_exe.read_bytes()).hexdigest().upper()
 
     headers = {
         "Authorization": f"Bearer {tok}",
@@ -31,16 +36,15 @@ def main() -> None:
     }
 
     notes = (
-        f"## Trợ Lý Outlook AI — Bản Cài Đặt Tự Động Mới Nhất (`{tag}`)\n\n"
-        "Bản cài đặt độc lập **1 file `.exe` duy nhất** (đã tích hợp sẵn **Node + Electron + Giao diện + Nhân xử lý Outlook / Python / SQLite / Đọc PDF-Excel-Word**).\n\n"
-        "### Cách cài mới hoặc nâng cấp\n"
-        "- **Người cài mới:** Tải **`OutlookWorkAssistant-Setup.exe`** bên dưới và nhấp đúp mở — chạy ngay không cần cài thư viện hay quyền Admin.\n"
-        "- **Đồng nghiệp đã cài từ trước:** Bấm nút **`Cập nhật`** ngay trên thanh trên cùng của phần mềm để tự động tải bản mới, nâng cấp và khởi động lại (giữ nguyên 100% cấu hình & lịch sử mail).\n\n"
-        "### Thông tin kiểm tra gói cài đặt\n"
-        "- **Tên tệp cố định:** `OutlookWorkAssistant-Setup.exe`\n"
-        f"- **Phiên bản bản dựng:** `{ver}`\n"
-        f"- **Dung lượng:** `{size_bytes / (1024 * 1024):.2f} MB` (`{size_bytes:,}` bytes)\n"
-        f"- **SHA-256:** `{sha256}`\n"
+        f"## Trợ Lý Outlook AI ({tag}) — Bản tự động xuất bản mới nhất từ nhánh `main`\n\n"
+        "### Tải về & Sử dụng ngay (Chọn 1 trong 2 file `.exe` bên dưới):\n"
+        "1. **`OutlookWorkAssistant-Setup.exe` *(Khuyên dùng)***: Tải 1 file duy nhất này về và **nhấp đúp mở là tự cài đặt, tự tạo biểu tượng ngoài màn hình Desktop & Start Menu và tự bật ứng dụng chạy luôn ngay lập tức** (không cần quyền Admin, không cần tải thêm bất kỳ thư viện nào).\n"
+        "2. **`OutlookWorkAssistant-Portable.exe` *(Bản chạy trực tiếp không cài đặt)***: 1 file `.exe` độc lập duy nhất đã nhúng sẵn toàn bộ Node + Electron + Giao diện + Bộ xử lý Outlook/Python và quy tắc Khách hàng/Bộ phận chung — để ở đâu bấm mở chạy luôn ở đó.\n\n"
+        "### Cập nhật tự động cho máy đã cài từ trước:\n"
+        f"- Trên các máy đã mở sẵn phần mềm, chỉ cần bấm nút **`Cập nhật`** trên thanh công cụ là phần mềm tự tải bản `{tag}` này về nâng cấp và khởi động lại ngay (giữ nguyên 100% cấu hình & lịch sử mail, đồng thời tự động gộp bổ sung các quy tắc Khách hàng / Bộ phận mới).\n\n"
+        "### Thông tin kiểm tra tệp:\n"
+        f"- **`OutlookWorkAssistant-Setup.exe`**: `{setup_size / (1024 * 1024):.2f} MB` — SHA-256: `{setup_sha}`\n"
+        f"- **`OutlookWorkAssistant-Portable.exe`**: `{port_size / (1024 * 1024):.2f} MB` — SHA-256-PORTABLE: `{port_sha}`\n"
     )
 
     with httpx.Client(timeout=httpx.Timeout(600.0, connect=30.0), follow_redirects=True) as client:
@@ -52,7 +56,7 @@ def main() -> None:
                 f"https://api.github.com/repos/{owner_repo}/releases/{rel_id}",
                 headers=headers,
                 json={
-                    "name": f"Trợ Lý Outlook AI {tag} — Bản Cài Đặt 1 File .EXE Mới Nhất",
+                    "name": f"Trợ Lý Outlook AI {tag} (Single-File Setup & Portable .EXE)",
                     "body": notes,
                     "draft": False,
                     "prerelease": False,
@@ -68,7 +72,7 @@ def main() -> None:
                 json={
                     "tag_name": tag,
                     "target_commitish": commit_sha,
-                    "name": f"Trợ Lý Outlook AI {tag} — Bản Cài Đặt 1 File .EXE Mới Nhất",
+                    "name": f"Trợ Lý Outlook AI {tag} (Single-File Setup & Portable .EXE)",
                     "body": notes,
                     "draft": False,
                     "prerelease": False,
@@ -79,34 +83,37 @@ def main() -> None:
             rel = r_create.json()
 
         rel_id = rel["id"]
+        target_names = {setup_exe.name, portable_exe.name}
         for existing_asset in rel.get("assets", []):
-            if existing_asset.get("name") == exe_path.name:
+            if existing_asset.get("name") in target_names:
                 aid = existing_asset["id"]
                 client.delete(f"https://api.github.com/repos/{owner_repo}/releases/assets/{aid}", headers=headers)
 
-        upload_url = f"https://uploads.github.com/repos/{owner_repo}/releases/{rel_id}/assets?name={exe_path.name}"
-        up_headers = {
-            **headers,
-            "Content-Type": "application/vnd.microsoft.portable-executable",
-            "Content-Length": str(size_bytes),
-        }
+        for exe_file in (setup_exe, portable_exe):
+            fsize = exe_file.stat().st_size
+            upload_url = f"https://uploads.github.com/repos/{owner_repo}/releases/{rel_id}/assets?name={exe_file.name}"
+            up_headers = {
+                **headers,
+                "Content-Type": "application/vnd.microsoft.portable-executable",
+                "Content-Length": str(fsize),
+            }
 
-        def _stream_file():
-            with exe_path.open("rb") as fh:
-                while True:
-                    chunk = fh.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
+            def _stream_file(p: Path = exe_file):
+                with p.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
 
-        t0 = time.perf_counter()
-        r_up = client.post(upload_url, headers=up_headers, content=_stream_file())
-        r_up.raise_for_status()
-        asset = r_up.json()
-        dt = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            r_up = client.post(upload_url, headers=up_headers, content=_stream_file())
+            r_up.raise_for_status()
+            asset = r_up.json()
+            dt = time.perf_counter() - t0
+            print(f"Uploaded Asset: {asset['name']} ({asset['size']} bytes) in {dt:.1f}s")
+
         print(f"Published Release: {rel['html_url']}")
-        print(f"Uploaded Asset: {asset['name']} ({asset['size']} bytes) in {dt:.1f}s")
-        print(f"Permanent Latest URL: https://github.com/{owner_repo}/releases/latest/download/{exe_path.name}")
 
 
 if __name__ == "__main__":

@@ -205,6 +205,13 @@ class SyncService:
                 except Exception as exc:
                     errors.append(f"{f.get('folder_path')}: {exc}")
 
+            if headers_synced > 0:
+                from outlook_assistant.customer_resolver import reapply_all_classification_rules
+                from outlook_assistant.shared_rules import sync_shared_org_rules_with_db
+
+                if sync_shared_org_rules_with_db(self.db) > 0:
+                    reapply_all_classification_rules(self.db, settings.my_emails, settings.internal_domains)
+
             # Tier 2a: Non-AI Detail Hydration (default 90 days; plus progressive archive hydration on idle cycles for IMAP/Graph)
             hydration_cutoff = (now - timedelta(days=max(1, int(settings.detail_hydration_days)))).isoformat(
                 timespec="seconds"

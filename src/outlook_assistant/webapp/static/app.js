@@ -5218,9 +5218,14 @@
     if (latLbl) latLbl.textContent = `v${info.latest_version || info.current_version}${sizeText}`;
 
     const hasNew = Boolean(info.update_available);
-    if (topBtn) topBtn.classList.toggle('has-update', hasNew);
+    if (topBtn) {
+      topBtn.classList.toggle('has-update', hasNew);
+      topBtn.title = hasNew
+        ? `Đã có bản mới v${info.latest_version} trên GitHub — Bấm để tải về & tự khởi động lại!`
+        : `Đang ở phiên bản mới nhất (v${info.current_version}) — Bấm để kiểm tra cập nhật`;
+    }
     if (topDot) topDot.classList.toggle('hidden', !hasNew);
-    if (topTxt) topTxt.textContent = hasNew ? `Có bản mới v${info.latest_version}!` : 'Cập nhật';
+    if (topTxt) topTxt.textContent = 'Cập nhật';
 
     if (banner) {
       banner.classList.toggle('has-new', hasNew);

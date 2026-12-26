@@ -1,4 +1,4 @@
-name: Auto Build & Publish Latest Setup EXE
+name: Auto Build & Publish Latest Setup & Portable EXE
 
 on:
   push:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build-and-release-windows-exe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -57,7 +57,7 @@ jobs:
           & "dist\OutlookWorkAssistant\OutlookWorkAssistant.exe" --backend-server --smoke-test --port 0 --parent-pid 999999999
           if ($LASTEXITCODE -ne 0) { throw "Backend smoke check failed with code $LASTEXITCODE" }
 
-      - name: Build single-file Electron NSIS Setup EXE (OutlookWorkAssistant-Setup.exe)
+      - name: Build single-file Setup & Portable EXEs (OutlookWorkAssistant-Setup.exe & OutlookWorkAssistant-Portable.exe)
         shell: pwsh
         working-directory: electron
         env:
@@ -68,8 +68,11 @@ jobs:
           if (-not (Test-Path "release\OutlookWorkAssistant-Setup.exe")) {
             throw "OutlookWorkAssistant-Setup.exe was not generated!"
           }
+          if (-not (Test-Path "release\OutlookWorkAssistant-Portable.exe")) {
+            throw "OutlookWorkAssistant-Portable.exe was not generated!"
+          }
 
-      - name: Publish OutlookWorkAssistant-Setup.exe to GitHub releases/latest
+      - name: Publish Setup & Portable EXEs to GitHub releases/latest
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

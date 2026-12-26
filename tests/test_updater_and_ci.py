@@ -255,3 +255,150 @@ def test_ui_update_controls_and_github_actions_auto_release_workflow_exist(tmp_p
     assert "branches:" in wf_txt and "main" in wf_txt
     assert "contents: write" in wf_txt
     assert "OutlookWorkAssistant-Setup.exe" in wf_txt
+    assert "OutlookWorkAssistant-Portable.exe" in wf_txt
+
+
+def test_shared_org_rules_zero_plaintext_leak_and_automatic_colleague_classification(tmp_path: Path) -> None:
+    from outlook_assistant.customer_resolver import reapply_all_classification_rules
+    from outlook_assistant.db import Database
+    from outlook_assistant.shared_rules import load_default_org_rules_path, sync_shared_org_rules_with_db
+
+    rules_file = load_default_org_rules_path()
+    assert rules_file is not None and rules_file.is_file()
+    raw_txt = rules_file.read_text(encoding="utf-8")
+
+    # 1. Privacy guarantee for public GitHub repo: ZERO '@' emails or plain-text company domains in default_org_rules.json!
+    assert "@" not in raw_txt
+    for sensitive in ("estecvina", "pioneer", "vonmax.com", "foster.co", "tranthao", "dhslogistics", "gmail.com"):
+        assert sensitive not in raw_txt.lower()
+
+    # 2. Brand-new colleague machine receiving VONMAX customer/internal emails automatically unlocks & applies org + department rules!
+    db = Database(tmp_path / "colleague.db")
+    acc_id = db.upsert_account("Colleague IMAP", "imap_direct", "sales2@vonmax.com.vn", {"host": "mail.vonmax.com.vn"}, "pw")
+    samples = [
+        ("m1", "tranthao@estecvina.com", "sales2@vonmax.com.vn", "PO YOKEWIN"),
+        ("m2", "ha_bui@intl.pioneer.co.jp", "sales2@vonmax.com.vn", "TPV New PO"),
+        ("m3", "ops@dhslogistics.vn", "sales2@vonmax.com.vn", "Arrival Notice"),
+        ("m4", "pmc@vonmax.com.vn", "sales2@vonmax.com.vn", "Lịch giao hàng"),
+    ]
+    eids: dict[str, int] = {}
+    for uid, sender, recip, subj in samples:
+        eids[uid] = db.upsert_email_header(
+            acc_id,
+            RawMailHeader(
+                message_uid=uid,
+                connector_type="imap_direct",
+                store_id="s1",
+                folder_id="INBOX",
+                entry_id=uid,
+                internet_msg_id=f"<{uid}@test>",
+                in_reply_to="",
+                conversation_topic=subj,
+                subject=subj,
+                sender_name="",
+                sender_email=sender,
+                to_recipients=[{"name": "", "email": recip}],
+                received_at_iso="2026-12-26T03:00:00Z",
+                preview_text=subj,
+            ),
+            None,
+            "inbound",
+            True,
+            f"tk:{uid}",
+        )
+
+    unlocked = sync_shared_org_rules_with_db(db, rules_file)
+    assert unlocked >= 4
+    reapply_all_classification_rules(db, ["sales2@vonmax.com.vn"], ["vonmax.com.vn"])
+
+    em_evs = db.get_email(eids["m1"])
+    assert em_evs["customer_name"] == "ESTEC EVS"
+    assert em_evs["customer_entity_type"] == "customer"
+    assert em_evs["department"] == "BP Mua hàng"
+
+    em_tpv = db.get_email(eids["m2"])
+    assert em_tpv["customer_name"] == "PIONEER TPV"
+    assert em_tpv["customer_entity_type"] == "customer"
+
+    em_dhs = db.get_email(eids["m3"])
+    assert em_dhs["customer_name"] == "DHS LOGISTICS"
+    assert em_dhs["customer_entity_type"] == "supplier"
+
+    em_vm = db.get_email(eids["m4"])
+    assert em_vm["customer_name"] == "VONMAX"
+    assert em_vm["customer_entity_type"] == "internal"
+    assert em_vm["department"] == "BP Sản xuất"
+
+    # 3. Non-destructive guarantee: if colleague customizes tranthao@estecvina.com department, re-sync preserves their override!
+    db.add_customer_rule(em_evs["customer_id"], "email", "tranthao@estecvina.com", "BP Mua hàng Riêng")
+    sync_shared_org_rules_with_db(db, rules_file)
+    reapply_all_classification_rules(db, ["sales2@vonmax.com.vn"], ["vonmax.com.vn"])
+    assert db.get_email(eids["m1"])["department"] == "BP Mua hàng Riêng"
+    db.close()
+
+
+def test_dual_portable_and_setup_exe_targets_and_1366_topbar_no_overflow(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    pkg = json.loads((repo_root / "electron" / "package.json").read_text(encoding="utf-8"))
+    win_targets = [t["target"] if isinstance(t, dict) else t for t in pkg["build"]["win"]["target"]]
+    assert "nsis" in win_targets
+    assert "portable" in win_targets
+    assert pkg["build"]["portable"]["artifactName"] == "OutlookWorkAssistant-Portable.exe"
+
+    # Portable self-updater prefers OutlookWorkAssistant-Portable.exe when running in portable mode
+    fake_portable_pe = b"MZ" + (b"\x90" * 2048) + b"PORTABLE-PAYLOAD"
+    portable_target = tmp_path / "OutlookWorkAssistant-Portable.exe"
+    portable_target.write_bytes(b"MZ-OLD-PORTABLE")
+    swapped: list[tuple[Path, Path]] = []
+
+    def _mock_dual_rel(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/releases/latest"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v99.1.0",
+                    "body": "Dual release",
+                    "assets": [
+                        {
+                            "name": "OutlookWorkAssistant-Setup.exe",
+                            "size": 1000,
+                            "browser_download_url": "https://objects.githubusercontent.com/OutlookWorkAssistant-Setup.exe",
+                        },
+                        {
+                            "name": "OutlookWorkAssistant-Portable.exe",
+                            "size": len(fake_portable_pe),
+                            "browser_download_url": "https://objects.githubusercontent.com/OutlookWorkAssistant-Portable.exe",
+                        },
+                    ],
+                },
+            )
+        if "OutlookWorkAssistant-Portable.exe" in url:
+            return httpx.Response(200, content=fake_portable_pe)
+        return httpx.Response(404)
+
+    up_port = AppUpdater(
+        current_version="1.1.0",
+        download_dir=tmp_path / "port_dl",
+        is_portable=True,
+        portable_exe_path=portable_target,
+        transport=httpx.MockTransport(_mock_dual_rel),
+        portable_swap_launcher=lambda src, dst, _e, _b: swapped.append((Path(src), Path(dst))),
+    )
+    rel_info = up_port.check_latest_release()
+    assert rel_info["asset_name"] == "OutlookWorkAssistant-Portable.exe"
+    up_port.start_download_and_install()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if up_port.get_status()["phase"] in ("launching_installer", "done", "error"):
+            break
+        time.sleep(0.05)
+    assert len(swapped) == 1
+    assert swapped[0][1] == portable_target
+
+    # Verify topbar update button never expands to a long overflow label on 1366x768 screens
+    save_settings(tmp_path / "web", AppSettings(onboarding_completed=True))
+    client = TestClient(create_app(data_dir=tmp_path / "web"))
+    js_txt = client.get("/static/app.js").text
+    assert "Có bản mới v${info.latest_version}!" not in js_txt
+

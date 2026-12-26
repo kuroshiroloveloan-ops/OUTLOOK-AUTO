@@ -37,6 +37,7 @@ from outlook_assistant.mail_sender import (
     sync_outlook_contacts_and_quicksteps,
 )
 from outlook_assistant.scheduler import ReminderScheduler, compute_snooze_until
+from outlook_assistant.shared_rules import sync_shared_org_rules_with_db, try_auto_export_repo_shared_rules
 from outlook_assistant.sync_service import SyncService
 from outlook_assistant.updater import AppUpdater
 from outlook_assistant.version import APP_VERSION, GITHUB_REPO
@@ -88,8 +89,9 @@ def create_app(
     resolved_static.mkdir(parents=True, exist_ok=True)
 
     db = Database(data_dir / "assistant.db")
-    if db.get_meta("reapplied_ext_priority_v2") != "1":
-        s_boot = load_settings(data_dir)
+    s_boot = load_settings(data_dir)
+    unlocked_shared = sync_shared_org_rules_with_db(db)
+    if db.get_meta("reapplied_ext_priority_v2") != "1" or unlocked_shared > 0:
         reapply_all_classification_rules(db, s_boot.my_emails, s_boot.internal_domains)
         recompute_thread_states_and_sla_tasks(db, s_boot)
         db.set_meta("reapplied_ext_priority_v2", "1")
@@ -118,11 +120,16 @@ def create_app(
     )
 
     app = FastAPI(title="Outlook Work Assistant API", version=APP_VERSION)
+    is_portable_env = os.environ.get("OWA_IS_PORTABLE") == "1"
+    host_exe_env = os.environ.get("OWA_HOST_EXE", "").strip()
+    portable_exe_p = Path(host_exe_env) if (is_portable_env and host_exe_env) else None
     updater = AppUpdater(
         current_version=APP_VERSION,
         repo=os.environ.get("OWA_UPDATE_REPO", GITHUB_REPO),
         electron_pid=host_pid,
         backend_pid=os.getpid(),
+        is_portable=is_portable_env,
+        portable_exe_path=portable_exe_p,
         quit_app_fn=quit_app_fn,
         event_emitter=bus.publish,
     )
@@ -1041,6 +1048,7 @@ def create_app(
             s = load_settings(data_dir)
             reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
             recompute_thread_states_and_sla_tasks(db, s)
+        try_auto_export_repo_shared_rules(db, data_dir)
         return {"ok": True, "customer_id": cid}
 
     @app.put("/api/customers/{customer_id}")
@@ -1072,6 +1080,7 @@ def create_app(
         if merged_into_id is not None or payload.get("reapply") or "entity_type" in payload or "default_department" in payload:
             reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
         recompute_thread_states_and_sla_tasks(db, s)
+        try_auto_export_repo_shared_rules(db, data_dir)
         counts = db.get_dashboard_counts()
         bus.publish("counts_updated", counts)
         return {
@@ -1192,6 +1201,7 @@ def create_app(
             reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
             recompute_thread_states_and_sla_tasks(db, s)
             bus.publish("counts_updated", db.get_dashboard_counts())
+        try_auto_export_repo_shared_rules(db, data_dir)
         return {"ok": True, "rule_id": rule_ids[0], "rule_ids": rule_ids, "added_count": len(rule_ids)}
 
     @app.delete("/api/customer-rules/{rule_id}")
@@ -1200,6 +1210,7 @@ def create_app(
         s = load_settings(data_dir)
         reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
         recompute_thread_states_and_sla_tasks(db, s)
+        try_auto_export_repo_shared_rules(db, data_dir)
         return {"ok": True}
 
     @app.post("/api/classification/reapply")

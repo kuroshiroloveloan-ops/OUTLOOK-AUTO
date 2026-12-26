@@ -10,6 +10,9 @@ icon_file = project_root / "assets" / "outlook-ai-logo.ico"
 datas = [
     (str(static_src), "outlook_assistant/webapp/static"),
 ]
+rules_src = project_root / "rules"
+if rules_src.is_dir():
+    datas.append((str(rules_src), "rules"))
 if icon_file.is_file():
     datas.append((str(icon_file), "assets"))
 datas += collect_data_files("webview")

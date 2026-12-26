@@ -1,14 +1,14 @@
 {
   "name": "outlook-work-assistant",
   "productName": "Outlook Work Assistant",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "description": "Trợ Lý Outlook AI — Quản lý Mail, Phân loại Khách hàng & Chống Sót Việc",
   "main": "main.js",
   "author": "Outlook Work Assistant",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win nsis --x64"
+    "dist": "electron-builder --win nsis portable --x64"
   },
   "devDependencies": {
     "electron": "^35.2.0",
@@ -47,6 +47,12 @@
           "arch": [
             "x64"
           ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "../assets/outlook-ai-logo.ico",
@@ -63,6 +69,9 @@
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
       "artifactName": "OutlookWorkAssistant-Setup.exe"
+    },
+    "portable": {
+      "artifactName": "OutlookWorkAssistant-Portable.exe"
     }
   }
 }

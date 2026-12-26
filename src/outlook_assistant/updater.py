@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import httpx
 
-from outlook_assistant.version import APP_VERSION, GITHUB_REPO, SETUP_ASSET_NAME
+from outlook_assistant.version import APP_VERSION, GITHUB_REPO, PORTABLE_ASSET_NAME, SETUP_ASSET_NAME
 
 _SHA256_RE = re.compile(r"SHA-256\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{64})`?", re.IGNORECASE)
 _TAG_IN_URL_RE = re.compile(r"/releases/tag/([^/?#]+)")
@@ -111,6 +111,86 @@ if (Test-Path -LiteralPath $InstallerPath) {
     )
 
 
+def spawn_windows_portable_swap_trampoline(
+    downloaded_exe: Path,
+    target_portable_exe: Path,
+    electron_pid: int = 0,
+    backend_pid: int = 0,
+) -> None:
+    """Wait for running Portable EXE & backend to exit, replace target_portable_exe in place, and relaunch."""
+    work_dir = downloaded_exe.parent
+    work_dir.mkdir(parents=True, exist_ok=True)
+    script_path = work_dir / "run_owa_portable_swap.ps1"
+
+    ps_script = """param(
+    [int]$ElectronPid,
+    [int]$BackendPid,
+    [string]$SourceExe,
+    [string]$TargetExe
+)
+$ErrorActionPreference = "SilentlyContinue"
+$pids = @($ElectronPid, $BackendPid) | Where-Object { $_ -gt 0 }
+$deadline = (Get-Date).AddSeconds(14)
+while ((Get-Date) -lt $deadline) {
+    $alive = $false
+    foreach ($pidVal in $pids) {
+        if (Get-Process -Id $pidVal -ErrorAction SilentlyContinue) {
+            $alive = $true
+        }
+    }
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 250
+}
+Stop-Process -Name "OutlookWorkAssistant" -Force -ErrorAction SilentlyContinue
+Stop-Process -Name "Outlook Work Assistant" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 700
+for ($k = 0; $k -lt 20; $k++) {
+    Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+    if ($?) { break }
+    Start-Sleep -Milliseconds 300
+}
+Remove-Item -LiteralPath $SourceExe -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $TargetExe) {
+    Start-Process -FilePath $TargetExe -WorkingDirectory (Split-Path -Parent $TargetExe)
+}
+"""
+    script_path.write_text(ps_script, encoding="utf-8")
+
+    creationflags = 0
+    if sys.platform == "win32":
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        CREATE_NO_WINDOW = 0x08000000
+        creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+            "-ElectronPid",
+            str(int(electron_pid or 0)),
+            "-BackendPid",
+            str(int(backend_pid or 0)),
+            "-SourceExe",
+            str(downloaded_exe),
+            "-TargetExe",
+            str(target_portable_exe),
+        ],
+        cwd=str(work_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creationflags,
+    )
+
+
 class AppUpdater:
     def __init__(
         self,
@@ -119,8 +199,11 @@ class AppUpdater:
         download_dir: Path | None = None,
         electron_pid: int = 0,
         backend_pid: int = 0,
+        is_portable: bool = False,
+        portable_exe_path: Path | None = None,
         quit_app_fn: Callable[[], None] | None = None,
         trampoline_launcher: Callable[[Path, int, int], None] | None = None,
+        portable_swap_launcher: Callable[[Path, Path, int, int], None] | None = None,
         event_emitter: Callable[[str, dict[str, Any]], None] | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -129,8 +212,11 @@ class AppUpdater:
         self._download_dir = Path(download_dir) if download_dir else (Path(tempfile.gettempdir()) / "owa_update")
         self.electron_pid = int(electron_pid or 0)
         self.backend_pid = int(backend_pid or os.getpid())
+        self.is_portable = bool(is_portable)
+        self.portable_exe_path = Path(portable_exe_path) if portable_exe_path else None
         self._quit_app_fn = quit_app_fn
         self._trampoline_launcher = trampoline_launcher or spawn_windows_upgrade_trampoline
+        self._portable_swap_launcher = portable_swap_launcher or spawn_windows_portable_swap_trampoline
         self._emit = event_emitter
         self._transport = transport
         self._quit_delay_sec = 0.45
@@ -184,11 +270,16 @@ class AppUpdater:
                 sha_m = _SHA256_RE.search(body_md)
                 expected_sha = sha_m.group(1).upper() if sha_m else ""
 
+                preferred_name = PORTABLE_ASSET_NAME if self.is_portable else SETUP_ASSET_NAME
+                fallback_name = SETUP_ASSET_NAME if self.is_portable else PORTABLE_ASSET_NAME
                 assets = data.get("assets") or []
                 chosen_asset: dict[str, Any] | None = None
-                for a in assets:
-                    if str(a.get("name") or "").lower() == SETUP_ASSET_NAME.lower():
-                        chosen_asset = a
+                for target_name in (preferred_name, fallback_name):
+                    for a in assets:
+                        if str(a.get("name") or "").lower() == target_name.lower():
+                            chosen_asset = a
+                            break
+                    if chosen_asset is not None:
                         break
                 if chosen_asset is None:
                     for a in assets:
@@ -199,9 +290,9 @@ class AppUpdater:
                 dl_url = (
                     str(chosen_asset.get("browser_download_url") or "")
                     if chosen_asset
-                    else f"https://github.com/{self.repo}/releases/latest/download/{SETUP_ASSET_NAME}"
+                    else f"https://github.com/{self.repo}/releases/latest/download/{preferred_name}"
                 )
-                asset_name = str(chosen_asset.get("name") or SETUP_ASSET_NAME) if chosen_asset else SETUP_ASSET_NAME
+                asset_name = str(chosen_asset.get("name") or preferred_name) if chosen_asset else preferred_name
                 asset_size = int(chosen_asset.get("size") or 0) if chosen_asset else 0
 
                 return {
@@ -228,14 +319,15 @@ class AppUpdater:
                     if m_tag:
                         tag_name = m_tag.group(1)
                         latest_ver = tag_name.lstrip("vV")
+                        pref_name = PORTABLE_ASSET_NAME if self.is_portable else SETUP_ASSET_NAME
                         return {
                             "ok": True,
                             "current_version": self.current_version,
                             "latest_version": latest_ver,
                             "tag_name": tag_name,
                             "update_available": is_newer_version(latest_ver, self.current_version),
-                            "download_url": f"https://github.com/{self.repo}/releases/download/{tag_name}/{SETUP_ASSET_NAME}",
-                            "asset_name": SETUP_ASSET_NAME,
+                            "download_url": f"https://github.com/{self.repo}/releases/download/{tag_name}/{pref_name}",
+                            "asset_name": pref_name,
                             "asset_size_bytes": 0,
                             "published_at": "",
                             "release_url": f"https://github.com/{self.repo}/releases/tag/{tag_name}",
@@ -352,7 +444,15 @@ class AppUpdater:
             part_path.replace(final_exe)
             part_path = None
 
-            self._trampoline_launcher(final_exe, self.electron_pid, self.backend_pid)
+            chosen_asset_name = str(rel.get("asset_name") or "").lower()
+            if (
+                self.is_portable
+                and self.portable_exe_path is not None
+                and "portable" in chosen_asset_name
+            ):
+                self._portable_swap_launcher(final_exe, self.portable_exe_path, self.electron_pid, self.backend_pid)
+            else:
+                self._trampoline_launcher(final_exe, self.electron_pid, self.backend_pid)
             self._set_status(
                 phase="launching_installer",
                 progress_pct=100,
