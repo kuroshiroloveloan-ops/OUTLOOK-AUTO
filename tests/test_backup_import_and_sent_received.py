@@ -1,0 +1,468 @@
+from __future__ import annotations
+
+from email.message import EmailMessage
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from outlook_assistant.config import AppSettings, load_settings, save_settings
+from outlook_assistant.connectors import file_importer
+from outlook_assistant.customer_resolver import classify_participants_and_resolve_customer
+from outlook_assistant.db import Database
+from outlook_assistant.models import RawMailHeader
+from outlook_assistant.sync_service import SyncService
+from outlook_assistant.webapp.app import create_app
+
+
+def test_parse_msg_semicolon_recipients_and_sent_vs_received_folder_detection(tmp_path: Path, monkeypatch) -> None:
+    # 1. Outlook semicolon + tab separated headers (including quoted display name with comma)
+    parsed = file_importer._parse_addr_header(
+        ['<dt.anhb@estecphutho.com>;\t<dtt.phuong@estecphutho.com>;\t"Nguyen, Van A" <vana@client.co.jp>']
+    )
+    assert [p["email"] for p in parsed] == [
+        "dt.anhb@estecphutho.com",
+        "dtt.phuong@estecphutho.com",
+        "vana@client.co.jp",
+    ]
+    assert parsed[2]["name"] == "Nguyen, Van A"
+
+    # 2. Folder role detection from SENT / RECEIVED backup directory trees
+    sent_dir = tmp_path / "OUTLOOK BACKUP" / "SENT" / "2026" / "08" / "11"
+    recv_dir = tmp_path / "OUTLOOK BACKUP" / "RECEIVED" / "2026" / "12" / "26"
+    sent_dir.mkdir(parents=True)
+    recv_dir.mkdir(parents=True)
+    sent_msg_path = sent_dir / "2026-08-11_08-48-15_SENT_Chung_tu_ESTEC.msg"
+    recv_msg_path = recv_dir / "2026-12-26_08-12-58_RECEIVED_New_PO.msg"
+    sent_msg_path.write_bytes(b"FAKE_MSG_BYTES_SENT")
+    recv_msg_path.write_bytes(b"FAKE_MSG_BYTES_RECV")
+
+    assert file_importer.detect_local_mail_folder_role(sent_msg_path) == ("sent", "local_sent")
+    assert file_importer.detect_local_mail_folder_role(recv_msg_path) == ("inbox", "local_inbox")
+    assert (
+        file_importer.recover_unicode_subject_from_backup_filename(
+            "PIONEER TPV - Trung Qu?c xác nh?n l?ch h? tr? BTP",
+            "2026-08-11_16-13-22_SENT_PIONEER TPV - Trung Quốc xác nhận lịch hỗ trợ BTP.msg",
+        )
+        == "PIONEER TPV - Trung Quốc xác nhận lịch hỗ trợ BTP"
+    )
+
+    # 3. parse_msg_file extracts MAPI recipients (TO=1, CC=2) + semicolon fallback & sets folder_id='local_sent'
+    class FakeMsg:
+        subject = "Chứng từ + Tờ khai hàng xuất ESTEC EVP ngày 11.Aug"
+        sender = "<anyuser@company-a.vn>"
+        senderEmail = None
+        to = "<dt.anhb@estecphutho.com>;\t<dtt.phuong@estecphutho.com>"
+        cc = "<cc.person@estecphutho.com>"
+        date = None
+        body = "Em gửi bộ chứng từ xuất hàng ngày 11.Aug"
+        htmlBody = b"<p>Em g\xe1\xbb\xadi b\xe1\xbb\x99 ch\xe1\xbb\xa9ng t\xe1\xbb\xab</p>"
+        attachments = []
+        messageId = "<msg-sent-0811@company-a.vn>"
+        inReplyTo = ""
+        recipients = [
+            SimpleNamespace(name="'dt.anhb@estecphutho.com'", email="dt.anhb@estecphutho.com", type=1),
+            SimpleNamespace(name="Phuong DTT", email="dtt.phuong@estecphutho.com", type=1),
+            SimpleNamespace(name="CC Person", email="cc.person@estecphutho.com", type=2),
+        ]
+
+        def close(self) -> None:
+            pass
+
+    import sys
+
+    fake_extract_msg = SimpleNamespace(openMsg=lambda _p: FakeMsg())
+    monkeypatch.setitem(sys.modules, "extract_msg", fake_extract_msg)
+
+    detail = file_importer.parse_msg_file(sent_msg_path, message_uid="localfile:test1")
+    assert detail.header.folder_id == "local_sent"
+    assert detail.header.raw_meta.get("folder_role") == "sent"
+    assert detail.header.sender_email == "anyuser@company-a.vn"
+    assert [r["email"] for r in detail.header.to_recipients] == [
+        "dt.anhb@estecphutho.com",
+        "dtt.phuong@estecphutho.com",
+    ]
+    assert [r["email"] for r in detail.header.cc_recipients] == ["cc.person@estecphutho.com"]
+
+    db = Database(tmp_path / "assistant.db")
+    ident = classify_participants_and_resolve_customer(
+        db=db,
+        sender_email=detail.header.sender_email,
+        sender_name=detail.header.sender_name,
+        to_list=detail.header.to_recipients,
+        cc_list=detail.header.cc_recipients,
+        subject=detail.header.subject,
+        my_emails=["anyuser@company-a.vn"],
+        internal_domains=["company-a.vn"],
+        folder_role=str(detail.header.raw_meta.get("folder_role") or ""),
+    )
+    assert ident.direction == "outbound"
+    assert ident.customer_id is not None
+    cust = db.get_customer(ident.customer_id)
+    assert cust is not None
+    assert "estecphutho.com" in (cust.get("primary_domain") or "")
+
+
+def test_bulk_directory_import_unlimited_deduplicates_internet_msg_id_and_watches_folder(tmp_path: Path) -> None:
+    # Default max_files MUST be 0 (unlimited) so 8,973+ .msg archives are never truncated at 3,000
+    sig = inspect.signature(SyncService.import_local_directory)
+    assert sig.parameters["max_files"].default == 0
+
+    app_data = tmp_path / "app_data"
+    save_settings(
+        app_data,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["owner@mycorp.vn"],
+            internal_domains=["mycorp.vn"],
+            ai_provider="offline",
+        ),
+    )
+    app = create_app(data_dir=app_data)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    # Pre-insert an unhydrated IMAP email sharing Message-ID <dup-imap-1@client.com>
+    imap_acc = db.upsert_account("IMAP", "imap_direct", "owner@mycorp.vn", {"host": "imap.example.com"}, "")
+    existing_eid = db.upsert_email_header(
+        account_id=imap_acc,
+        header=RawMailHeader(
+            message_uid="imap:INBOX:99",
+            connector_type="imap_direct",
+            store_id="owner@mycorp.vn",
+            folder_id="INBOX",
+            entry_id="99",
+            internet_msg_id="<dup-imap-1@client.com>",
+            in_reply_to="",
+            conversation_topic="PO-9991 Delivery",
+            subject="PO-9991 Delivery",
+            sender_name="Buyer",
+            sender_email="buyer@client-x.com",
+            to_recipients=[{"name": "Owner", "email": "owner@mycorp.vn"}],
+            received_at_iso="2026-12-20T09:00:00+07:00",
+            preview_text="Short preview",
+        ),
+        customer_id=None,
+        direction="inbound",
+        is_direct_to_me=True,
+        thread_key="po-9991 delivery",
+    )
+    assert db.get_email(existing_eid)["body_status"] == "preview_only"
+
+    backup_root = tmp_path / "OUTLOOK_BACKUP"
+    recv_sub = backup_root / "RECEIVED" / "2026" / "12"
+    sent_sub = backup_root / "SENT" / "2026" / "12"
+    recv_sub.mkdir(parents=True)
+    sent_sub.mkdir(parents=True)
+
+    # File 1: Same internet_msg_id as existing_eid -> MUST hydrate existing_eid without duplicating!
+    m_dup = EmailMessage()
+    m_dup["Subject"] = "PO-9991 Delivery"
+    m_dup["From"] = "Buyer <buyer@client-x.com>"
+    m_dup["To"] = "owner@mycorp.vn"
+    m_dup["Message-ID"] = "<dup-imap-1@client.com>"
+    m_dup["Date"] = "Sun, 20 Dec 2026 09:00:00 +0700"
+    m_dup.set_content("Full hydrated body from local backup file PO-9991!")
+    m_dup.add_attachment(b"PDF_BYTES_9991", maintype="application", subtype="pdf", filename="PO_9991.pdf")
+    (recv_sub / "2026-12-20_RECEIVED_PO-9991.eml").write_bytes(m_dup.as_bytes())
+
+    # Files 2..5: Brand new RECEIVED and SENT archive files
+    for i in range(3):
+        mr = EmailMessage()
+        mr["Subject"] = f"Inbound Archive #{i}"
+        mr["From"] = f"vendor{i}@supplier-y.com"
+        mr["To"] = "owner@mycorp.vn"
+        mr["Message-ID"] = f"<arch-recv-{i}@supplier-y.com>"
+        mr["Date"] = "Mon, 15 Jun 2026 10:00:00 +0700"
+        mr.set_content(f"Received archive content {i}")
+        (recv_sub / f"recv_{i}.eml").write_bytes(mr.as_bytes())
+
+    for j in range(2):
+        ms = EmailMessage()
+        ms["Subject"] = f"Sent Archive #{j}"
+        ms["From"] = "owner@mycorp.vn"
+        ms["To"] = "buyer@client-x.com"
+        ms["Message-ID"] = f"<arch-sent-{j}@mycorp.vn>"
+        ms["Date"] = "Tue, 16 Jun 2026 14:00:00 +0700"
+        ms.set_content(f"Sent archive content {j}")
+        (sent_sub / f"sent_{j}.eml").write_bytes(ms.as_bytes())
+
+    r1 = client.post("/api/import/local-folder", json={"folder_path": str(backup_root)})
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["ok"] is True
+    assert b1["scanned_files"] == 6
+    # 5 brand-new emails inserted; 1 existing IMAP email hydrated/deduplicated (total in DB == 6, NOT 7!)
+    counts = client.get("/api/health").json()["counts"]
+    assert counts["total_emails"] == 6
+
+    hydrated = db.get_email(existing_eid)
+    assert hydrated["body_status"] == "hydrated"
+    assert "Full hydrated body from local backup file PO-9991!" in hydrated["body_text"]
+    assert any(a["filename"] == "PO_9991.pdf" for a in hydrated["attachments"])
+
+    # Import status endpoint reports completed state
+    st = client.get("/api/import/status").json()
+    assert st["ok"] is True
+    assert st["status"]["scanned_files"] == 6
+
+    # Watched backup directory was saved in settings so incremental sync picks up new files automatically!
+    loaded_set = load_settings(app_data)
+    assert any(Path(p).resolve() == backup_root.resolve() for p in loaded_set.watched_backup_dirs)
+
+    # Re-scan skips all 6 files immediately
+    r2 = client.post("/api/import/local-folder", json={"folder_path": str(backup_root)})
+    assert r2.json()["imported_count"] == 0
+    assert r2.json()["skipped_existing"] == 6
+
+    # Drop 1 brand-new file into SENT and run normal sync cycle -> picked up automatically!
+    ms_new = EmailMessage()
+    ms_new["Subject"] = "Incremental Sent Backup Mail"
+    ms_new["From"] = "owner@mycorp.vn"
+    ms_new["To"] = "buyer@client-x.com"
+    ms_new["Message-ID"] = "<arch-sent-inc-99@mycorp.vn>"
+    ms_new["Date"] = "Wed, 24 Dec 2026 16:00:00 +0700"
+    ms_new.set_content("Newly backed up sent email!")
+    (sent_sub / "sent_incremental.eml").write_bytes(ms_new.as_bytes())
+
+    r_cycle = client.post("/api/sync/run", json={})
+    assert r_cycle.status_code == 200
+    assert client.get("/api/health").json()["counts"]["total_emails"] == 7
+
+
+def _seed_four_directional_mails_via_folder_import(
+    client: TestClient,
+    backup_dir: Path,
+    active_user_email: str,
+    colleague_email: str,
+    customer_email: str,
+) -> None:
+    recv_d = backup_dir / "RECEIVED"
+    sent_d = backup_dir / "SENT"
+    recv_d.mkdir(parents=True, exist_ok=True)
+    sent_d.mkdir(parents=True, exist_ok=True)
+
+    # 1. Customer -> Active User (Received)
+    m1 = EmailMessage()
+    m1["Subject"] = "1-Customer-Inbound-RFQ"
+    m1["From"] = customer_email
+    m1["To"] = active_user_email
+    m1["Message-ID"] = f"<m1-{active_user_email}>"
+    m1["Date"] = "Mon, 21 Dec 2026 09:00:00 +0700"
+    m1.set_content("Customer asking for quote")
+    (recv_d / "m1.eml").write_bytes(m1.as_bytes())
+
+    # 2. Colleague -> Customer + CC Active User (Received by Active User)
+    m2 = EmailMessage()
+    m2["Subject"] = "2-Colleague-To-Customer"
+    m2["From"] = colleague_email
+    m2["To"] = customer_email
+    m2["Cc"] = active_user_email
+    m2["Message-ID"] = f"<m2-{active_user_email}>"
+    m2["Date"] = "Mon, 21 Dec 2026 10:00:00 +0700"
+    m2.set_content("Colleague updating customer")
+    (recv_d / "m2.eml").write_bytes(m2.as_bytes())
+
+    # 3. Active User -> Customer (Sent by Active User to external customer)
+    m3 = EmailMessage()
+    m3["Subject"] = "3-User-Sent-To-Customer"
+    m3["From"] = active_user_email
+    m3["To"] = customer_email
+    m3["Message-ID"] = f"<m3-{active_user_email}>"
+    m3["Date"] = "Mon, 21 Dec 2026 11:00:00 +0700"
+    m3.set_content("Active user sending quotation to customer")
+    (sent_d / "m3.eml").write_bytes(m3.as_bytes())
+
+    # 4. Active User -> Internal Colleague (Sent by Active User internally!)
+    m4 = EmailMessage()
+    m4["Subject"] = "4-User-Sent-To-Colleague"
+    m4["From"] = active_user_email
+    m4["To"] = colleague_email
+    m4["Message-ID"] = f"<m4-{active_user_email}>"
+    m4["Date"] = "Mon, 21 Dec 2026 12:00:00 +0700"
+    m4.set_content("Active user asking internal production team")
+    (sent_d / "m4.eml").write_bytes(m4.as_bytes())
+
+    res = client.post("/api/import/local-folder", json={"folder_path": str(backup_dir)})
+    assert res.status_code == 200
+
+
+def test_universal_multi_user_sent_and_received_views_and_org_split(tmp_path: Path) -> None:
+    # Scenario A: User Alice explicitly configured in settings.my_emails
+    dir_a = tmp_path / "user_alice"
+    save_settings(
+        dir_a,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["alice@alpha-corp.vn"],
+            internal_domains=["alpha-corp.vn"],
+            ai_provider="offline",
+        ),
+    )
+    client_a = TestClient(create_app(data_dir=dir_a))
+    _seed_four_directional_mails_via_folder_import(
+        client_a,
+        tmp_path / "backup_alice",
+        active_user_email="alice@alpha-corp.vn",
+        colleague_email="teammate@alpha-corp.vn",
+        customer_email="buyer@pioneer-client.com",
+    )
+
+    # Scenario B: User Bob on another machine with empty settings.my_emails (only imported SENT/RECEIVED backup!)
+    dir_b = tmp_path / "user_bob"
+    save_settings(
+        dir_b,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=[],
+            internal_domains=[],
+            ai_provider="offline",
+        ),
+    )
+    client_b = TestClient(create_app(data_dir=dir_b))
+    _seed_four_directional_mails_via_folder_import(
+        client_b,
+        tmp_path / "backup_bob",
+        active_user_email="bob@beta-trading.co.jp",
+        colleague_email="staff2@beta-trading.co.jp",
+        customer_email="purchasing@foster-partner.com",
+    )
+
+    for label, client in [("alice", client_a), ("bob", client_b)]:
+        counts = client.get("/api/health").json()["counts"]
+        assert counts["total_emails"] == 4, label
+        assert counts["sent_emails"] == 2, label
+        assert counts["received_emails"] == 2, label
+
+        sent_items = client.get("/api/emails?view=sent&group_threads=false").json()["emails"]
+        assert {m["subject"] for m in sent_items} == {
+            "3-User-Sent-To-Customer",
+            "4-User-Sent-To-Colleague",
+        }, label
+        assert all(m.get("is_user_sent") for m in sent_items), label
+
+        recv_items = client.get("/api/emails?view=received&group_threads=false").json()["emails"]
+        assert {m["subject"] for m in recv_items} == {
+            "1-Customer-Inbound-RFQ",
+            "2-Colleague-To-Customer",
+        }, label
+        assert all(not m.get("is_user_sent") for m in recv_items), label
+
+        # Organization-scoped Sent vs Received quick split
+        custs = client.get("/api/customers").json()["customers"]
+        ext_cust = next(c for c in custs if c.get("entity_type") != "internal")
+        cid = ext_cust["id"]
+
+        org_sent = client.get(
+            f"/api/emails?view=all&customer_id={cid}&direction_filter=user_sent&group_threads=false"
+        ).json()["emails"]
+        assert [m["subject"] for m in org_sent] == ["3-User-Sent-To-Customer"], label
+
+        org_recv = client.get(
+            f"/api/emails?view=all&customer_id={cid}&direction_filter=user_received&group_threads=false"
+        ).json()["emails"]
+        assert {m["subject"] for m in org_recv} == {
+            "1-Customer-Inbound-RFQ",
+            "2-Colleague-To-Customer",
+        }, label
+
+    # Verify UI markup exposes dedicated Mail Nhận & Mail Đã Gửi views + center split pills
+    html = client_a.get("/").text
+    assert 'data-view="received"' in html
+    assert 'data-view="sent"' in html
+    assert 'id="cntReceived"' in html
+    assert 'id="cntSent"' in html
+    assert "data-mailbox-split" in html
+
+
+def test_lazy_msg_rtf_html_loads_and_caches_on_first_viewer_request(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    msg_file = tmp_path / "SENT" / "2026-08-11_SENT_Lazy_Rich_Table.msg"
+    msg_file.parent.mkdir(parents=True)
+    msg_file.write_bytes(b"FAKE_LAZY_MSG_CONTENT")
+
+    html_calls = {"n": 0}
+
+    class FakeRtfMsg:
+        subject = "Lazy Rich Table MSG"
+        sender = "<sales@mycorp.vn>"
+        senderEmail = None
+        to = "<buyer@client-z.com>"
+        cc = ""
+        date = None
+        body = "Plain text fallback for immediate FTS search"
+        attachments = []
+        messageId = "<lazy-rtf-msg-1@mycorp.vn>"
+        inReplyTo = ""
+        recipients = [SimpleNamespace(name="Buyer", email="buyer@client-z.com", type=1)]
+
+        def exists(self, stream_name: str) -> bool:
+            return stream_name == "__substg1.0_10090102"
+
+        @property
+        def htmlBody(self) -> bytes:
+            html_calls["n"] += 1
+            return b"<table><tr><td>Rich Decompressed RTF Table Cell</td></tr></table>"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "extract_msg", SimpleNamespace(openMsg=lambda _p: FakeRtfMsg()))
+
+    # Bulk index pass with defer_rtf_html=True MUST NOT invoke slow RTF decompression upfront
+    fast_detail = file_importer.parse_msg_file(msg_file, message_uid="localfile:lazy1", pre_sanitize_html=True, defer_rtf_html=True)
+    assert html_calls["n"] == 0
+    assert fast_detail.body_text == "Plain text fallback for immediate FTS search"
+    assert fast_detail.body_html == ""
+
+    app_data = tmp_path / "app_data"
+    save_settings(app_data, AppSettings(onboarding_completed=True, my_emails=["sales@mycorp.vn"], ai_provider="offline"))
+    app = create_app(data_dir=app_data)
+    client = TestClient(app)
+    db: Database = app.state.db
+    acc_id = db.upsert_account("Kho Mail", "file_import", "", {}, "")
+    ident = classify_participants_and_resolve_customer(
+        db=db,
+        sender_email=fast_detail.header.sender_email,
+        sender_name=fast_detail.header.sender_name,
+        to_list=fast_detail.header.to_recipients,
+        cc_list=fast_detail.header.cc_recipients,
+        subject=fast_detail.header.subject,
+        my_emails=["sales@mycorp.vn"],
+        internal_domains=["mycorp.vn"],
+        folder_role="sent",
+    )
+    from outlook_assistant.analyzer import analyze_email
+
+    analysis = analyze_email(
+        AppSettings(ai_provider="offline", ai_enabled=False),
+        {"subject": fast_detail.header.subject, "body_text": fast_detail.body_text, "direction": "outbound"},
+    )
+    res = db.bulk_persist_local_import_batch(
+        acc_id,
+        [
+            {
+                "kind": "insert_new",
+                "detail": fast_detail,
+                "clean_html": "",
+                "ident": ident,
+                "thread_key": "lazy rich table msg",
+                "analysis": analysis,
+            }
+        ],
+    )
+    eid = res["inserted_ids"][0]
+
+    # First click on viewer endpoint lazily decompresses rich HTML and caches it in email_bodies
+    r_view1 = client.get(f"/api/emails/{eid}/body-html")
+    assert r_view1.status_code == 200
+    assert "Rich Decompressed RTF Table Cell" in r_view1.text
+    assert html_calls["n"] == 1
+
+    # Second click serves directly from SQLite email_bodies cache without re-opening .msg!
+    r_view2 = client.get(f"/api/emails/{eid}/body-html")
+    assert "Rich Decompressed RTF Table Cell" in r_view2.text
+    assert html_calls["n"] == 1
+

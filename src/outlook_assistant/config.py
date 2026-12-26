@@ -68,6 +68,7 @@ class AppSettings:
     hide_inline_noise_attachments: bool = True
     last_download_dir: str = ""
     organize_downloads_by_customer: bool = True
+    watched_backup_dirs: list[str] = field(default_factory=list)
     theme: str = "light"
 
     def effective_ai_api_key(self) -> str:
@@ -111,6 +112,10 @@ def load_settings(data_dir: Path) -> AppSettings:
         filtered["internal_domains"] = [
             str(d).strip().lower().lstrip("@") for d in filtered["internal_domains"] if str(d).strip()
         ]
+    if "watched_backup_dirs" in filtered and isinstance(filtered["watched_backup_dirs"], list):
+        filtered["watched_backup_dirs"] = list(
+            dict.fromkeys(str(p).strip() for p in filtered["watched_backup_dirs"] if str(p).strip())
+        )
     return AppSettings(**filtered)
 
 
@@ -123,6 +128,9 @@ def save_settings(data_dir: Path, settings: AppSettings) -> None:
     payload["internal_domains"] = [
         str(d).strip().lower().lstrip("@") for d in settings.internal_domains if str(d).strip()
     ]
+    payload["watched_backup_dirs"] = list(
+        dict.fromkeys(str(p).strip() for p in settings.watched_backup_dirs if str(p).strip())
+    )
     (data_dir / "settings.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",

@@ -102,10 +102,26 @@
           <div class="nav-list" id="smartNavList">
             <button type="button" class="nav-item active" data-view="all">
               <span class="nav-item-left">
-                <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
                 <span>Tất cả Email</span>
               </span>
               <span class="badge" id="cntAll">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="received" title="Toàn bộ mail nhận đến (từ Khách hàng, Nhà cung cấp và Đồng nghiệp)">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 13h-6l-2 3h-4l-2-3H2"/><path d="M5.45 6.11L2 13v5a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5l-3.45-6.89A2 2 0 0 0 16.76 5H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="12" y1="2" x2="12" y2="10"/><polyline points="9 7 12 10 15 7"/></svg>
+                <span>Mail Nhận (Đến)</span>
+              </span>
+              <span class="badge" id="cntReceived">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-view="sent" title="Toàn bộ mail gửi đi từ hộp thư của bạn (gửi Khách hàng, NCC và Nội bộ)">
+              <span class="nav-item-left">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                <span>Mail Đã Gửi</span>
+              </span>
+              <span class="badge badge-sent" id="cntSent">0</span>
             </button>
 
             <button type="button" class="nav-item" data-view="starred">
@@ -247,6 +263,11 @@
           <div class="filter-bar email-filter-stack" id="emailFilterBar">
             <div class="filter-toolbar-row">
               <div class="filter-toolbar-left">
+                <div class="mailbox-split-group" id="mailboxSplitBar" role="group" aria-label="Chia nhanh Mail nhận và Mail đã gửi">
+                  <button type="button" class="mailbox-split-btn active" data-mailbox-split="" title="Xem cả Mail nhận và Mail đã gửi">Tất cả</button>
+                  <button type="button" class="mailbox-split-btn" data-mailbox-split="user_received" title="Chỉ hiện Mail nhận đến">Nhận</button>
+                  <button type="button" class="mailbox-split-btn" data-mailbox-split="user_sent" title="Chỉ hiện Mail gửi đi từ hộp thư của bạn">Đã gửi</button>
+                </div>
                 <button type="button" class="seg-pill active" id="btnToggleGroupThreads" title="Gom các email chung tiêu đề &amp; luồng trao đổi vào cùng một dòng">Gộp luồng</button>
                 <button type="button" class="btn btn-xs" id="btnToggleAdvFilters" title="Mở / Đóng bảng lọc Người gửi, Người nhận, Chiều mail, Đính kèm &amp; Ngày tháng" aria-expanded="false">Bộ lọc ▾</button>
                 <div id="activeFilterBadgesRow" class="active-filter-badges-row"></div>
@@ -266,10 +287,11 @@
                 </div>
                 <select id="filterDirectionSelect" aria-label="Lọc theo chiều mail và vai trò nhận">
                   <option value="">Chiều mail: Tất cả</option>
+                  <option value="user_received">Mail nhận (Hộp thư đến)</option>
+                  <option value="user_sent">Mail đã gửi (Từ hộp thư tôi)</option>
                   <option value="inbound">Khách / Ngoài gửi đến</option>
                   <option value="direct_to_me">Gửi trực tiếp tôi (To)</option>
                   <option value="cc_only">Tôi ở ô CC</option>
-                  <option value="outbound">Mail tôi gửi đi</option>
                   <option value="outbound_teammate">Đồng nghiệp gửi khách</option>
                   <option value="internal">Mail nội bộ</option>
                 </select>
@@ -1038,14 +1060,22 @@
         </div>
 
         <div class="card">
-          <h3 class="card-title" style="margin-bottom:6px;">Cách 1: Quét cả Thư mục chứa file .MSG / .EML lưu trên ổ cứng</h3>
-          <div class="helper-text" style="margin-bottom:8px;">Tự động quét xuyên suốt mọi thư mục con, lập chỉ mục tìm kiếm, chia khách hàng và đọc file đính kèm tại chỗ (không nhân đôi dung lượng ổ cứng).</div>
-          <div style="display:flex;gap:8px;">
-            <input type="text" id="localArchiveFolderInput" style="flex:1;" placeholder="VD: D:\Backup_Mail_Cu">
+          <h3 class="card-title" style="margin-bottom:6px;">Cách 1: Quét cả Thư mục chứa file .MSG / .EML lưu trên ổ cứng (Không giới hạn số lượng)</h3>
+          <div class="helper-text" style="margin-bottom:8px;">Tự động quét đa luồng xuyên suốt mọi thư mục con (như <code>RECEIVED</code> &amp; <code>SENT</code>), tự nhận diện Mail Nhận / Mail Đã Gửi, chống trùng lặp và đọc file đính kèm tại chỗ (không nhân đôi dung lượng ổ cứng).</div>
+          <div id="localSuggestedDirsRow" class="chip-row hidden" style="margin-bottom:8px;"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="text" id="localArchiveFolderInput" style="flex:1;min-width:220px;" placeholder="VD: D:\OUTLOOK BACKUP">
             <button type="button" class="btn" id="btnBrowseLocalArchiveFolder">Chọn thư mục...</button>
             <button type="button" class="btn btn-primary" id="btnSyncLocalArchiveFolder">Đồng bộ Thư mục</button>
           </div>
-          <div id="localFolderSyncResult" class="helper-text" style="margin-top:6px;font-weight:600;color:var(--color-primary);"></div>
+          <div id="localFolderProgressWrap" class="local-import-progress-wrap hidden">
+            <div class="local-import-progress-hdr">
+              <span id="localFolderSyncProgressLabel">Đang đồng bộ thư mục mail...</span>
+              <span id="localFolderSyncProgressPct">0%</span>
+            </div>
+            <progress id="localFolderSyncProgress" class="owa-native-progress" max="100" value="0" aria-labelledby="localFolderSyncProgressLabel"></progress>
+          </div>
+          <div id="localFolderSyncResult" class="helper-text" role="status" aria-live="polite" style="margin-top:6px;font-weight:600;color:var(--color-primary);"></div>
         </div>
 
         <div class="card">

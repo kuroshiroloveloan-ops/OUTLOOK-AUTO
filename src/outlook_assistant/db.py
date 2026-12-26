@@ -483,6 +483,7 @@ class Database:
         if "starred_at" not in email_cols:
             self._conn.execute("ALTER TABLE emails ADD COLUMN starred_at TEXT NOT NULL DEFAULT ''")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_starred ON emails(is_starred, received_at DESC)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_internet_msg_id ON emails(internet_msg_id)")
 
         missing_esi = [
             int(r[0])
@@ -2055,6 +2056,410 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_active_user_emails(self, explicit_my_emails: list[str] | None = None) -> list[str]:
+        """Resolve all email addresses belonging to the active user on this machine (multi-user safe, zero hardcoding)."""
+        email_re = re.compile(r"([a-zA-Z0-9_.+\-]+@[a-zA-Z0-9\-]+\.[a-zA-Z0-9.\-]+)")
+        collected: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw_val: str) -> None:
+            m = email_re.search((raw_val or "").strip())
+            if m:
+                addr = m.group(1).lower()
+                if addr not in seen:
+                    seen.add(addr)
+                    collected.append(addr)
+
+        if explicit_my_emails:
+            for item in explicit_my_emails:
+                _push(str(item or ""))
+        else:
+            settings_file = self.db_path.parent / "settings.json"
+            if settings_file.is_file():
+                try:
+                    raw_cfg = json.loads(settings_file.read_text(encoding="utf-8"))
+                    for item in raw_cfg.get("my_emails") or []:
+                        _push(str(item or ""))
+                except Exception:
+                    pass
+
+        with self._lock:
+            acc_rows = self._conn.execute(
+                "SELECT email_address, enabled FROM accounts WHERE email_address != '' ORDER BY enabled DESC, id ASC"
+            ).fetchall()
+            has_enabled_email = any(int(r["enabled"] or 0) == 1 for r in acc_rows)
+            for r in acc_rows:
+                if has_enabled_email and int(r["enabled"] or 0) != 1:
+                    continue
+                _push(str(r["email_address"] or ""))
+
+            if not collected:
+                top_sent = self._conn.execute(
+                    """
+                    SELECT lower(sender_email) AS se, COUNT(*) AS cnt
+                    FROM emails
+                    WHERE (folder_id = 'local_sent' OR direction = 'outbound')
+                      AND sender_email LIKE '%@%'
+                    GROUP BY lower(sender_email)
+                    ORDER BY cnt DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if top_sent and top_sent["se"]:
+                    _push(str(top_sent["se"]))
+
+        return collected
+
+    def _get_sent_monitored_folder_pairs(self) -> set[tuple[int, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account_id, folder_id FROM monitored_folders WHERE folder_role = 'sent'"
+            ).fetchall()
+            return {(int(r["account_id"]), str(r["folder_id"])) for r in rows}
+
+    def _build_user_sent_sql_predicate(
+        self,
+        alias: str = "e",
+        active_emails: list[str] | None = None,
+    ) -> tuple[str, list[Any]]:
+        active = active_emails if active_emails is not None else self.get_active_user_emails()
+        parts = [
+            f"{alias}.direction = 'outbound'",
+            f"{alias}.folder_id = 'local_sent'",
+            f"EXISTS (SELECT 1 FROM monitored_folders mf_sent WHERE mf_sent.account_id = {alias}.account_id AND mf_sent.folder_id = {alias}.folder_id AND mf_sent.folder_role = 'sent')",
+        ]
+        params: list[Any] = []
+        if active:
+            ph = ",".join("?" for _ in active)
+            parts.append(f"lower({alias}.sender_email) IN ({ph})")
+            params.extend(active)
+        return (f"({' OR '.join(parts)})", params)
+
+    @staticmethod
+    def _is_row_user_sent(
+        row_dict: dict[str, Any],
+        active_set: set[str],
+        sent_folder_pairs: set[tuple[int, str]],
+    ) -> bool:
+        if row_dict.get("direction") == "outbound" or row_dict.get("folder_id") == "local_sent":
+            return True
+        if (int(row_dict.get("account_id") or 0), str(row_dict.get("folder_id") or "")) in sent_folder_pairs:
+            return True
+        s_em = str(row_dict.get("sender_email") or "").strip().lower()
+        return bool(s_em and s_em in active_set)
+
+    def list_existing_mail_dedup_index(
+        self,
+    ) -> tuple[set[str], set[str], dict[str, dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
+        """Load O(1) in-memory deduplication sets (message_uid, normalized local path, internet_msg_id, fallback envelope key)."""
+        import os
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
+        known_uids: set[str] = set()
+        known_paths: set[str] = set()
+        by_inet_id: dict[str, dict[str, Any]] = {}
+        by_envelope_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        def _add_path(p_str: str) -> None:
+            s = (p_str or "").strip()
+            if s and (":" in s or s.startswith("\\") or s.startswith("/")):
+                try:
+                    known_paths.add(os.path.normcase(os.path.abspath(s)))
+                except Exception:
+                    pass
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, message_uid, connector_type, entry_id, internet_msg_id,
+                       sender_email, subject, subject_base, received_at,
+                       body_status, raw_meta_json, COALESCE(manual_customer_lock, 0) AS manual_lock
+                FROM emails
+                """
+            ).fetchall()
+
+        for r in rows:
+            uid = str(r["message_uid"] or "")
+            if uid:
+                known_uids.add(uid)
+            if r["connector_type"] == "file_import":
+                _add_path(str(r["entry_id"] or ""))
+            raw_meta_str = str(r["raw_meta_json"] or "")
+            if raw_meta_str and raw_meta_str != "{}":
+                try:
+                    meta = json.loads(raw_meta_str)
+                    _add_path(str(meta.get("source_path") or ""))
+                    for bp in meta.get("backup_paths") or []:
+                        _add_path(str(bp or ""))
+                except Exception:
+                    pass
+            info = {
+                "id": int(r["id"]),
+                "connector_type": str(r["connector_type"] or ""),
+                "body_status": str(r["body_status"] or ""),
+                "manual_lock": int(r["manual_lock"] or 0),
+            }
+            inet = str(r["internet_msg_id"] or "").strip()
+            if inet and inet not in by_inet_id:
+                by_inet_id[inet] = info
+            s_em = str(r["sender_email"] or "").strip().lower()
+            s_base = str(r["subject_base"] or "").strip() or normalize_subject_base(str(r["subject"] or ""))
+            rec_min = str(r["received_at"] or "")[:16]
+            if s_em and s_base and rec_min:
+                env_k = (s_em, s_base, rec_min)
+                if env_k not in by_envelope_key or r["connector_type"] != "file_import":
+                    by_envelope_key[env_k] = info
+        return (known_uids, known_paths, by_inet_id, by_envelope_key)
+
+    def bulk_persist_local_import_batch(
+        self,
+        account_id: int,
+        actions: list[dict[str, Any]],
+    ) -> dict[str, list[int]]:
+        """Persist a batch of local .msg/.eml actions (insert_new, hydrate_existing, link_path) inside a single transaction."""
+        from outlook_assistant.followup_tracker import normalize_subject_base
+
+        inserted_ids: list[int] = []
+        hydrated_ids: list[int] = []
+        if not actions:
+            return {"inserted_ids": inserted_ids, "hydrated_ids": hydrated_ids}
+
+        with self._lock:
+            for act in actions:
+                kind = act["kind"]
+                if kind == "link_path":
+                    eid = int(act["email_id"])
+                    src_p = str(act["source_path"])
+                    cur_row = self._conn.execute("SELECT raw_meta_json FROM emails WHERE id = ?", (eid,)).fetchone()
+                    if not cur_row:
+                        continue
+                    try:
+                        meta = json.loads(cur_row["raw_meta_json"] or "{}")
+                    except Exception:
+                        meta = {}
+                    bpaths = list(meta.get("backup_paths") or [])
+                    if src_p not in bpaths:
+                        bpaths.append(src_p)
+                    meta["backup_paths"] = bpaths
+                    if not meta.get("source_path"):
+                        meta["source_path"] = src_p
+                    self._conn.execute(
+                        "UPDATE emails SET raw_meta_json = ? WHERE id = ?",
+                        (json.dumps(meta, ensure_ascii=False), eid),
+                    )
+
+                elif kind == "hydrate_existing":
+                    eid = int(act["email_id"])
+                    detail: RawMailDetail = act["detail"]
+                    clean_html = str(act.get("clean_html") or "")
+                    src_p = str(act["source_path"])
+                    ident = act.get("ident")
+                    tkey = act.get("thread_key")
+                    cur_row = self._conn.execute("SELECT * FROM emails WHERE id = ?", (eid,)).fetchone()
+                    if not cur_row:
+                        continue
+                    try:
+                        meta = json.loads(cur_row["raw_meta_json"] or "{}")
+                    except Exception:
+                        meta = {}
+                    if not meta.get("source_path"):
+                        meta["source_path"] = src_p
+                    bpaths = list(meta.get("backup_paths") or [])
+                    if src_p not in bpaths:
+                        bpaths.append(src_p)
+                    meta["backup_paths"] = bpaths
+
+                    real_att_count = sum(1 for a in detail.attachments if not a.is_inline_noise)
+                    recips_payload = json.dumps(
+                        {"to": detail.header.to_recipients, "cc": detail.header.cc_recipients},
+                        ensure_ascii=False,
+                    )
+                    body_text = re.sub(
+                        r"[\ufffc\ufffd]+",
+                        "",
+                        detail.body_text or cur_row["body_text"] or cur_row["preview_text"] or "",
+                    ).strip()
+                    subj_base = normalize_subject_base(detail.header.subject or cur_row["subject"] or "")
+                    is_locked = int(cur_row["manual_customer_lock"] or 0) == 1
+                    next_cid = (
+                        cur_row["customer_id"]
+                        if (is_locked and cur_row["customer_id"] is not None)
+                        else (ident.customer_id if (ident and ident.customer_id is not None) else cur_row["customer_id"])
+                    )
+                    next_dept = (
+                        cur_row["department"]
+                        if (is_locked and cur_row["department"])
+                        else ((ident.department if ident else "") or cur_row["department"] or "")
+                    )
+                    next_dir = cur_row["direction"] if is_locked else ((ident.direction if ident else None) or cur_row["direction"])
+                    next_direct = int(ident.is_direct_to_me) if ident else int(cur_row["is_direct_to_me"])
+
+                    self._conn.execute(
+                        """
+                        UPDATE emails
+                        SET body_text = ?, body_html = '', body_status = 'hydrated', subject_base = ?,
+                            has_attachments = ?, real_attachment_count = ?, recipients_json = ?,
+                            sender_email = COALESCE(NULLIF(?, ''), sender_email),
+                            internet_msg_id = COALESCE(NULLIF(?, ''), internet_msg_id),
+                            in_reply_to = COALESCE(NULLIF(?, ''), in_reply_to),
+                            customer_id = ?, department = ?, direction = ?, is_direct_to_me = ?,
+                            thread_key = ?, raw_meta_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            body_text,
+                            subj_base,
+                            int(bool(detail.attachments) or bool(cur_row["has_attachments"])),
+                            real_att_count,
+                            recips_payload,
+                            detail.header.sender_email.strip().lower(),
+                            detail.header.internet_msg_id,
+                            detail.header.in_reply_to,
+                            next_cid,
+                            next_dept,
+                            next_dir,
+                            next_direct,
+                            tkey or cur_row["thread_key"],
+                            json.dumps(meta, ensure_ascii=False),
+                            eid,
+                        ),
+                    )
+                    if clean_html:
+                        self._conn.execute(
+                            """
+                            INSERT INTO email_bodies(email_id, body_html)
+                            VALUES (?, ?)
+                            ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
+                            """,
+                            (eid, clean_html),
+                        )
+                    for att in detail.attachments:
+                        self._conn.execute(
+                            """
+                            INSERT INTO attachments(email_id, att_index, filename, ext, size_bytes, content_id, is_inline_noise)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(email_id, att_index) DO UPDATE SET
+                                filename = excluded.filename,
+                                ext = excluded.ext,
+                                size_bytes = excluded.size_bytes,
+                                content_id = excluded.content_id,
+                                is_inline_noise = excluded.is_inline_noise
+                            """,
+                            (
+                                eid,
+                                att.att_index,
+                                att.filename,
+                                att.ext.lower(),
+                                att.size_bytes,
+                                att.content_id,
+                                int(att.is_inline_noise),
+                            ),
+                        )
+                    self._refresh_email_fts(eid)
+                    hydrated_ids.append(eid)
+
+                elif kind == "insert_new":
+                    detail = act["detail"]
+                    hdr = detail.header
+                    clean_html = str(act.get("clean_html") or "")
+                    ident = act["ident"]
+                    tkey = str(act["thread_key"])
+                    analysis = act["analysis"]
+
+                    existing_uid = self._conn.execute(
+                        "SELECT id FROM emails WHERE message_uid = ?",
+                        (hdr.message_uid,),
+                    ).fetchone()
+                    if existing_uid:
+                        continue
+
+                    recips_payload = json.dumps(
+                        {"to": hdr.to_recipients, "cc": hdr.cc_recipients},
+                        ensure_ascii=False,
+                    )
+                    raw_meta_str = json.dumps(hdr.raw_meta or {}, ensure_ascii=False)
+                    rec_utc = normalize_iso_utc(hdr.received_at_iso)
+                    subj_base = normalize_subject_base(hdr.subject)
+                    clean_preview = re.sub(r"[\ufffc\ufffd]+", "", hdr.preview_text or "").strip()
+                    body_text = re.sub(r"[\ufffc\ufffd]+", "", detail.body_text or clean_preview).strip()
+                    real_att_count = sum(1 for a in detail.attachments if not a.is_inline_noise)
+
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO emails(
+                            account_id, message_uid, connector_type, store_id, folder_id, entry_id,
+                            internet_msg_id, in_reply_to, thread_key, customer_id, department, direction, is_direct_to_me,
+                            subject, subject_base, sender_name, sender_email, recipients_json, received_at,
+                            is_unread, importance, has_attachments, real_attachment_count, preview_text, body_text, body_html,
+                            body_status, ai_status, ai_summary, ai_category, ai_priority,
+                            extracted_refs_json, suggested_reply, needs_user_reply, expects_their_reply, raw_meta_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'hydrated', 'analyzed', ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            account_id,
+                            hdr.message_uid,
+                            hdr.connector_type,
+                            hdr.store_id,
+                            hdr.folder_id,
+                            hdr.entry_id,
+                            hdr.internet_msg_id,
+                            hdr.in_reply_to,
+                            tkey,
+                            ident.customer_id,
+                            ident.department,
+                            ident.direction,
+                            int(ident.is_direct_to_me),
+                            hdr.subject,
+                            subj_base,
+                            hdr.sender_name,
+                            hdr.sender_email.strip().lower(),
+                            recips_payload,
+                            rec_utc,
+                            int(hdr.is_unread),
+                            int(hdr.importance),
+                            int(bool(detail.attachments) or bool(hdr.has_attachments)),
+                            real_att_count,
+                            clean_preview,
+                            body_text,
+                            analysis.summary,
+                            analysis.category,
+                            analysis.priority,
+                            json.dumps(analysis.extracted_po_or_refs, ensure_ascii=False),
+                            analysis.suggested_reply,
+                            int(analysis.needs_user_reply),
+                            int(analysis.expects_their_reply),
+                            raw_meta_str,
+                        ),
+                    )
+                    eid = int(cur.lastrowid)
+                    if clean_html:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO email_bodies(email_id, body_html) VALUES (?, ?)",
+                            (eid, clean_html),
+                        )
+                    for att in detail.attachments:
+                        self._conn.execute(
+                            """
+                            INSERT INTO attachments(email_id, att_index, filename, ext, size_bytes, content_id, is_inline_noise)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                eid,
+                                att.att_index,
+                                att.filename,
+                                att.ext.lower(),
+                                att.size_bytes,
+                                att.content_id,
+                                int(att.is_inline_noise),
+                            ),
+                        )
+                    self._refresh_email_fts(eid)
+                    inserted_ids.append(eid)
+
+            self._conn.commit()
+
+        return {"inserted_ids": inserted_ids, "hydrated_ids": hydrated_ids}
+
     def get_email(self, email_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -2085,6 +2490,9 @@ class Database:
                     "SELECT * FROM tasks WHERE email_id = ? ORDER BY id ASC", (email_id,)
                 ).fetchall()
             ]
+            active_set = set(self.get_active_user_emails())
+            sent_pairs = self._get_sent_monitored_folder_pairs()
+            d["is_user_sent"] = self._is_row_user_sent(d, active_set, sent_pairs)
             return d
 
     def _email_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -2222,9 +2630,12 @@ class Database:
                 ORDER BY e.received_at ASC, e.id ASC
             """
             rows = self._conn.execute(sql, params).fetchall()
+            active_set = set(self.get_active_user_emails())
+            sent_pairs = self._get_sent_monitored_folder_pairs()
             out: list[dict[str, Any]] = []
             for r in rows:
                 d = self._email_row_to_dict(r)
+                d["is_user_sent"] = self._is_row_user_sent(d, active_set, sent_pairs)
                 # Strip heavy full base64 HTML in thread summary list except keep body_text/preview_text & basic meta
                 d.pop("body_html", None)
                 out.append(d)
@@ -2335,15 +2746,27 @@ class Database:
             clauses.append("(lower(e.department) = lower(?) OR (e.department = '' AND lower(COALESCE(c.default_department, '')) = lower(?)))")
             params.extend([department.strip(), department.strip()])
 
+        active_user_emails = self.get_active_user_emails()
+        active_user_set = set(active_user_emails)
+        sent_folder_pairs = self._get_sent_monitored_folder_pairs()
+        user_sent_sql, user_sent_params = self._build_user_sent_sql_predicate("e", active_user_emails)
+
         df = direction_filter.strip().lower()
-        if df == "inbound":
+        if df in ("user_sent", "sent"):
+            clauses.append(user_sent_sql)
+            params.extend(user_sent_params)
+        elif df in ("user_received", "received"):
+            clauses.append(f"NOT {user_sent_sql}")
+            params.extend(user_sent_params)
+        elif df == "inbound":
             clauses.append("e.direction = 'inbound'")
         elif df == "direct_to_me":
             clauses.append("COALESCE(e.is_direct_to_me, 0) = 1")
         elif df == "cc_only":
             clauses.append("e.direction = 'inbound' AND COALESCE(e.is_direct_to_me, 0) = 0")
         elif df == "outbound":
-            clauses.append("e.direction = 'outbound'")
+            clauses.append(user_sent_sql)
+            params.extend(user_sent_params)
         elif df == "outbound_teammate":
             clauses.append("e.direction = 'outbound_teammate'")
         elif df == "internal":
@@ -2363,7 +2786,13 @@ class Database:
         elif af == "starred":
             clauses.append("COALESCE(e.is_starred, 0) = 1")
 
-        if view == "unreplied":
+        if view == "sent":
+            clauses.append(user_sent_sql)
+            params.extend(user_sent_params)
+        elif view == "received":
+            clauses.append(f"NOT {user_sent_sql}")
+            params.extend(user_sent_params)
+        elif view == "unreplied":
             clauses.append("e.reply_state = 'unreplied'")
         elif view == "starred":
             clauses.append("COALESCE(e.is_starred, 0) = 1")
@@ -2449,6 +2878,7 @@ class Database:
             items = []
             for r in rows:
                 d = self._email_row_to_dict(r)
+                d["is_user_sent"] = self._is_row_user_sent(d, active_user_set, sent_folder_pairs)
                 d.pop("body_html", None)
                 items.append(d)
 
@@ -3490,8 +3920,18 @@ class Database:
                 "SELECT COUNT(*) FROM emails WHERE COALESCE(is_starred, 0) = 1"
             ).fetchone()[0]
             customers_cnt = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+            sent_sql, sent_params = self._build_user_sent_sql_predicate("e")
+            sent_cnt = self._conn.execute(
+                f"SELECT COUNT(*) FROM emails e WHERE {sent_sql}",
+                sent_params,
+            ).fetchone()[0]
+            total_int = int(total_emails)
+            sent_int = int(sent_cnt)
+            received_int = max(0, total_int - sent_int)
             return {
-                "total_emails": int(total_emails),
+                "total_emails": total_int,
+                "received_emails": received_int,
+                "sent_emails": sent_int,
                 "today_emails": int(today_emails),
                 "starred": int(starred_cnt),
                 "unreplied": int(unreplied),

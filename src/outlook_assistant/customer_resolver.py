@@ -103,16 +103,27 @@ def classify_participants_and_resolve_customer(
     my_emails: list[str],
     internal_domains: list[str],
     folder_role: str = "",
+    _preloaded_rules: list[dict] | None = None,
+    _preloaded_internal_domains: list[str] | None = None,
 ) -> ResolvedMailIdentity:
-    my_set = {normalize_email(e) for e in my_emails if normalize_email(e)}
+    effective_my_list = my_emails if my_emails else db.get_active_user_emails()
+    my_set = {normalize_email(e) for e in effective_my_list if normalize_email(e)}
+    s_email_pre = normalize_email(sender_email)
+    if folder_role == "sent" and s_email_pre:
+        my_set.add(s_email_pre)
     internal_doms = {d.strip().lower().lstrip("@") for d in internal_domains if d.strip()}
     for me in my_set:
         dom = extract_domain(me)
         if dom and dom not in PUBLIC_FREEMAIL_DOMAINS:
             internal_doms.add(dom)
 
-    rules = db.list_customer_rules()
-    for d_int in db.list_internal_org_domains():
+    rules = _preloaded_rules if _preloaded_rules is not None else db.list_customer_rules()
+    int_org_doms = (
+        _preloaded_internal_domains
+        if _preloaded_internal_domains is not None
+        else db.list_internal_org_domains()
+    )
+    for d_int in int_org_doms:
         if d_int and d_int not in PUBLIC_FREEMAIL_DOMAINS:
             internal_doms.add(d_int)
     internal_rule_emails: set[str] = set()
@@ -282,12 +293,13 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
     import json
     from outlook_assistant.followup_tracker import normalize_thread_key
 
+    effective_my_emails = db.get_active_user_emails(my_emails)
     with db._lock:
         valid_cust_ids = {
             int(r["id"]) for r in db._conn.execute("SELECT id FROM customers").fetchall()
         }
         rows = db._conn.execute(
-            "SELECT id, subject, sender_name, sender_email, recipients_json, direction, customer_id, department, COALESCE(manual_customer_lock, 0) AS manual_lock FROM emails"
+            "SELECT id, folder_id, subject, sender_name, sender_email, recipients_json, direction, customer_id, department, COALESCE(manual_customer_lock, 0) AS manual_lock FROM emails"
         ).fetchall()
 
     updated = 0
@@ -296,7 +308,7 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
             recips = json.loads(r["recipients_json"] or "{}")
         except Exception:
             recips = {}
-        folder_role = "sent" if r["direction"] == "outbound" else ""
+        folder_role = "sent" if (r["direction"] == "outbound" or r["folder_id"] == "local_sent") else ""
         ident = classify_participants_and_resolve_customer(
             db=db,
             sender_email=str(r["sender_email"] or ""),
@@ -304,7 +316,7 @@ def reapply_all_classification_rules(db: Database, my_emails: list[str], interna
             to_list=recips.get("to") or [],
             cc_list=recips.get("cc") or [],
             subject=str(r["subject"] or ""),
-            my_emails=my_emails,
+            my_emails=effective_my_emails,
             internal_domains=internal_domains,
             folder_role=folder_role,
         )

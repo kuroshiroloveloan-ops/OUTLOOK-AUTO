@@ -407,6 +407,7 @@ def create_app(
         d.pop("ai_api_key", None)
         d["masked_api_key"] = settings.masked_api_key()
         d["has_effective_api_key"] = bool(settings.effective_ai_api_key())
+        d["active_user_emails"] = db.get_active_user_emails(settings.my_emails)
         return {"ok": True, "settings": d}
 
     _SETTINGS_MUTABLE_FIELDS = {f.name for f in fields(AppSettings)} - {"ai_api_key"}
@@ -489,6 +490,32 @@ def create_app(
             items.append((uf.filename or "mail.eml", raw))
         return sync_service.import_uploaded_files(items)
 
+    @app.get("/api/import/status")
+    def api_import_status() -> dict[str, Any]:
+        settings = load_settings(data_dir)
+        candidate_roots = [
+            r"D:\OUTLOOK BACKUP",
+            r"D:\Outlook Backup",
+            r"E:\OUTLOOK BACKUP",
+            r"C:\OUTLOOK BACKUP",
+        ]
+        suggested: list[str] = []
+        seen_r: set[str] = set()
+        for p_str in list(settings.watched_backup_dirs or []) + candidate_roots:
+            p = Path(p_str)
+            if p.is_dir():
+                res_s = str(p.resolve())
+                key_s = os.path.normcase(res_s)
+                if key_s not in seen_r:
+                    seen_r.add(key_s)
+                    suggested.append(res_s)
+        return {
+            "ok": True,
+            "status": dict(sync_service.import_status),
+            "watched_backup_dirs": list(settings.watched_backup_dirs or []),
+            "suggested_backup_dirs": suggested,
+        }
+
     @app.post("/api/import/local-folder")
     def api_import_local_folder(payload: dict[str, Any]) -> dict[str, Any]:
         folder_str = str(payload.get("folder_path") or "").strip()
@@ -497,10 +524,21 @@ def create_app(
         folder_p = Path(folder_str)
         if not folder_p.is_dir():
             raise HTTPException(404, f"Không tìm thấy thư mục: {folder_str}")
+        max_f = int(payload.get("max_files") or 0)
+        run_ai_flag = bool(payload.get("run_ai", False))
+        if bool(payload.get("async_run", False)):
+            if sync_service.import_status.get("is_importing"):
+                return {"ok": True, "started": False, "already_running": True, "status": dict(sync_service.import_status)}
+            threading.Thread(
+                target=sync_service.import_local_directory,
+                kwargs={"folder_path": folder_p, "max_files": max_f, "run_ai": run_ai_flag},
+                daemon=True,
+            ).start()
+            return {"ok": True, "started": True, "status": dict(sync_service.import_status)}
         return sync_service.import_local_directory(
             folder_path=folder_p,
-            max_files=int(payload.get("max_files") or 3000),
-            run_ai=bool(payload.get("run_ai", False)),
+            max_files=max_f,
+            run_ai=run_ai_flag,
         )
 
     @app.post("/api/connectors/attach-pst")
@@ -718,6 +756,10 @@ def create_app(
         row = db.get_email_body_for_viewer(email_id)
         if not row:
             raise HTTPException(404, "Không tìm thấy email.")
+        if not str(row.get("body_html") or "").strip():
+            lazy_html = sync_service.ensure_local_backup_html_loaded(email_id)
+            if lazy_html:
+                row["body_html"] = lazy_html
         if has_unresolved_cid_src(str(row.get("body_html") or "")):
             healed = sync_service.heal_inline_cid_images(email_id)
             if healed is not None:

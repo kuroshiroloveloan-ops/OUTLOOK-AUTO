@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -15,6 +17,7 @@ from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
 from outlook_assistant.connectors.file_importer import (
     _EXT_TO_RASTER_MIME,
     build_cid_data_uri_map,
+    detect_local_mail_folder_role,
     has_unresolved_cid_src,
     neutralize_orphan_cid_sources,
     parse_eml_bytes,
@@ -25,8 +28,14 @@ from outlook_assistant.connectors.file_importer import (
 )
 from outlook_assistant.connectors.graph_oauth import GraphOAuthConnector
 from outlook_assistant.connectors.imap_direct import DirectImapConnector
-from outlook_assistant.customer_resolver import classify_participants_and_resolve_customer
-from outlook_assistant.db import Database
+from outlook_assistant.customer_resolver import (
+    PUBLIC_FREEMAIL_DOMAINS,
+    classify_participants_and_resolve_customer,
+    extract_domain,
+    normalize_email,
+)
+from outlook_assistant.db import Database, normalize_iso_utc
+from outlook_assistant.security import sanitize_email_html
 from outlook_assistant.exporters import (
     batch_export_emails_to_xlsx,
     build_eml_bytes_from_record,
@@ -35,6 +44,7 @@ from outlook_assistant.exporters import (
     sanitize_windows_filename,
 )
 from outlook_assistant.followup_tracker import (
+    normalize_subject_base,
     normalize_thread_key,
     recompute_thread_states_and_sla_tasks,
 )
@@ -55,6 +65,7 @@ class SyncService:
         self._emit = event_emitter or (lambda _ev, _data: None)
         self._sync_lock = threading.Lock()
         self._cid_heal_attempted: set[int] = set()
+        self._local_html_attempted: set[int] = set()
         self._classic_com = ClassicOutlookComConnector(oom_strike_threshold=1)
         init_settings = load_settings(self.data_dir)
         if init_settings.classic_com_no_popup_mode:
@@ -72,6 +83,19 @@ class SyncService:
         self.last_sync_at: str = ""
         self.last_sync_error: str = ""
         self.last_report: dict[str, Any] = {}
+        self.import_status: dict[str, Any] = {
+            "is_importing": False,
+            "phase": "idle",
+            "folder_path": "",
+            "total_files": 0,
+            "scanned_files": 0,
+            "imported_count": 0,
+            "deduplicated_count": 0,
+            "skipped_existing": 0,
+            "progress_pct": 0,
+            "message": "",
+            "errors": [],
+        }
 
     @property
     def oom_guarded(self) -> bool:
@@ -277,6 +301,25 @@ class SyncService:
                 latest_settings.ai_model = settings.ai_model
                 save_settings(self.data_dir, latest_settings)
 
+            # Step 3b: Incremental check on watched local backup directories (O(1) path skip for already-indexed files)
+            backup_imported = 0
+            for bdir_str in list(settings.watched_backup_dirs or []):
+                bp = Path(bdir_str)
+                if bp.is_dir():
+                    try:
+                        b_rep = self.import_local_directory(
+                            bp,
+                            max_files=0,
+                            run_ai=False,
+                            save_watch=False,
+                            _inside_sync_cycle=True,
+                        )
+                        backup_imported += int(b_rep.get("imported_count") or 0)
+                    except Exception as exc:
+                        errors.append(f"backup {bp}: {exc}")
+            if backup_imported > 0:
+                headers_synced += backup_imported
+
             # Step 4: Bidirectional SLA & Follow-up Tracker + Auto-harvest Contacts
             sla_stats = recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
             if headers_synced > 0 or details_hydrated > 0:
@@ -473,6 +516,54 @@ class SyncService:
 
         return self.db.get_email(email_id)
 
+    def ensure_local_backup_html_loaded(self, email_id: int) -> str:
+        """Lazily decompress rich RTF-encapsulated HTML & inline cid: images from local .msg/.eml on first click."""
+        if email_id in self._local_html_attempted:
+            return ""
+        self._local_html_attempted.add(email_id)
+        em = self.db.get_email(email_id)
+        if not em:
+            return ""
+        existing_html = str(em.get("body_html") or "").strip()
+        if existing_html:
+            return existing_html
+        try:
+            raw_meta = json.loads(em.get("raw_meta_json") or "{}")
+        except Exception:
+            raw_meta = {}
+        cand_paths = [str(raw_meta.get("source_path") or "")] + [str(p or "") for p in (raw_meta.get("backup_paths") or [])]
+        if em.get("connector_type") == "file_import" and em.get("entry_id"):
+            cand_paths.append(str(em["entry_id"]))
+
+        for p_str in cand_paths:
+            if not p_str:
+                continue
+            sp = Path(p_str)
+            if not sp.is_file():
+                continue
+            try:
+                if sp.suffix.lower() == ".msg":
+                    det = parse_msg_file(sp, message_uid=str(em["message_uid"]), pre_sanitize_html=True, defer_rtf_html=False)
+                elif sp.suffix.lower() == ".eml":
+                    det = parse_eml_bytes(sp.read_bytes(), message_uid=str(em["message_uid"]), source_path=str(sp), pre_sanitize_html=True)
+                else:
+                    continue
+                if det.body_html and det.body_html.strip():
+                    with self.db._lock:
+                        self.db._conn.execute(
+                            """
+                            INSERT INTO email_bodies(email_id, body_html)
+                            VALUES (?, ?)
+                            ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
+                            """,
+                            (email_id, det.body_html),
+                        )
+                        self.db._conn.commit()
+                    return det.body_html
+            except Exception:
+                continue
+        return ""
+
     def heal_inline_cid_images(self, email_id: int) -> dict[str, Any] | None:
         """Resolve <img src='cid:...'> in already-hydrated emails into safe raster data URIs and cache in SQLite."""
         em = self.db.get_email(email_id)
@@ -662,22 +753,71 @@ class SyncService:
         self._emit("counts_updated", self.db.get_dashboard_counts())
         return {"ok": True, "imported_count": len(imported_ids), "email_ids": imported_ids}
 
+    @staticmethod
+    def _parse_local_mail_file_worker(arg: tuple[str, bool] | str) -> dict[str, Any]:
+        if isinstance(arg, tuple):
+            path_str, defer_rtf = arg
+        else:
+            path_str, defer_rtf = (arg, False)
+        candidate = Path(path_str)
+        resolved_src = os.path.abspath(str(candidate))
+        norm_src = os.path.normcase(resolved_src)
+        ext = candidate.suffix.lower()
+        raw_bytes = candidate.read_bytes()
+        if not raw_bytes:
+            return {"empty": True, "resolved_src": resolved_src, "norm_src": norm_src}
+        sha = hashlib.sha1(raw_bytes).hexdigest()
+        uid = f"localfile:{sha}"
+        if ext == ".eml":
+            detail = parse_eml_bytes(raw_bytes, message_uid=uid, source_path=resolved_src, pre_sanitize_html=True)
+        else:
+            detail = parse_msg_file(
+                Path(resolved_src),
+                message_uid=uid,
+                pre_sanitize_html=True,
+                defer_rtf_html=defer_rtf,
+            )
+            detail.header.entry_id = resolved_src
+            detail.header.raw_meta["source_path"] = resolved_src
+        return {
+            "empty": False,
+            "resolved_src": resolved_src,
+            "norm_src": norm_src,
+            "sha": sha,
+            "uid": uid,
+            "detail": detail,
+            "clean_html": detail.body_html or "",
+        }
+
+    def _update_import_status(self, **kwargs: Any) -> None:
+        self.import_status.update(kwargs)
+        self._emit("import_progress", dict(self.import_status))
+
     def import_local_directory(
         self,
         folder_path: Path,
-        max_files: int = 3000,
+        max_files: int = 0,
         run_ai: bool = False,
+        save_watch: bool = True,
+        _inside_sync_cycle: bool = False,
     ) -> dict[str, Any]:
         """Recursively index .eml and .msg backup files stored anywhere inside folder_path without duplicating disk space."""
         root = Path(folder_path)
         if not root.is_dir():
             raise FileNotFoundError(f"Thư mục không tồn tại: {root}")
 
+        resolved_root = str(root.resolve())
         settings = load_settings(self.data_dir)
-        effective_settings = load_settings(self.data_dir)
+        if save_watch:
+            existing_resolved = {str(Path(p).resolve()) for p in (settings.watched_backup_dirs or []) if str(p).strip()}
+            if resolved_root not in existing_resolved:
+                settings.watched_backup_dirs.append(resolved_root)
+                save_settings(self.data_dir, settings)
+
+        offline_settings = load_settings(self.data_dir)
         if not run_ai:
-            effective_settings.ai_provider = "offline"
-            effective_settings.ai_enabled = False
+            offline_settings.ai_provider = "offline"
+            offline_settings.ai_enabled = False
 
         accounts = self.db.list_accounts(only_enabled=False)
         file_acc = next((a for a in accounts if a["connector_type"] == "file_import"), None)
@@ -687,81 +827,317 @@ class SyncService:
             else self.db.upsert_account("Kho Mail Lưu Trên Máy", "file_import", "", {}, "")
         )
 
-        imported_ids: list[int] = []
+        # Fast directory walk using os.walk (orders SENT files ahead of RECEIVED so owner auto-detection works on fresh profiles)
+        sent_candidates: list[str] = []
+        other_candidates: list[str] = []
+        for dirpath, _dirnames, filenames in os.walk(resolved_root):
+            dir_role, _ = detect_local_mail_folder_role(Path(dirpath) / "probe.msg")
+            for fn in filenames:
+                low_fn = fn.lower()
+                if not (low_fn.endswith(".msg") or low_fn.endswith(".eml")):
+                    continue
+                full_p = os.path.join(dirpath, fn)
+                if dir_role == "sent" or "_sent_" in low_fn or low_fn.startswith("sent_"):
+                    sent_candidates.append(full_p)
+                else:
+                    other_candidates.append(full_p)
+
+        all_candidates = sent_candidates + other_candidates
+        if max_files and max_files > 0:
+            all_candidates = all_candidates[:max_files]
+
+        total_found = len(all_candidates)
+        known_uids, known_paths, by_inet_id, by_envelope_key = self.db.list_existing_mail_dedup_index()
+
+        to_process: list[str] = []
         skipped_existing = 0
+        for p_str in all_candidates:
+            norm_p = os.path.normcase(os.path.abspath(p_str))
+            if norm_p in known_paths:
+                skipped_existing += 1
+            else:
+                to_process.append(p_str)
+
+        if not _inside_sync_cycle:
+            self._update_import_status(
+                is_importing=True,
+                phase="importing" if to_process else "done",
+                folder_path=resolved_root,
+                total_files=total_found,
+                scanned_files=skipped_existing,
+                imported_count=0,
+                deduplicated_count=0,
+                skipped_existing=skipped_existing,
+                progress_pct=100 if total_found == 0 or not to_process else int((skipped_existing * 100) / max(1, total_found)),
+                message=(
+                    f"Đang đồng bộ {len(to_process)} file mail mới từ {resolved_root}..."
+                    if to_process
+                    else f"Tất cả {total_found} file mail trong thư mục đã được đồng bộ sẵn."
+                ),
+                errors=[],
+            )
+
+        imported_ids: list[int] = []
+        hydrated_ids: list[int] = []
+        deduplicated_count = 0
         errors: list[str] = []
         now = datetime.now(timezone.utc).astimezone()
-        scanned = 0
+        active_task_cutoff = now - timedelta(days=max(14, int(settings.ai_scan_days or 7) * 2))
 
-        for candidate in root.rglob("*"):
-            if scanned >= max_files:
-                break
-            if not candidate.is_file():
-                continue
-            ext = candidate.suffix.lower()
-            if ext not in {".eml", ".msg"}:
-                continue
-            scanned += 1
+        active_my_emails = list(self.db.get_active_user_emails(settings.my_emails))
+        active_internal_domains = list(settings.internal_domains or [])
+
+        if to_process:
+            from outlook_assistant.shared_rules import sync_shared_org_rules_with_db
+
+            sync_shared_org_rules_with_db(self.db)
+            cached_rules = self.db.list_customer_rules()
+            cached_int_doms = self.db.list_internal_org_domains()
+            batch_size = 200
+            max_workers = min(8, max(1, (os.cpu_count() or 4)))
+
+            defer_rtf_for_bulk = len(to_process) > 40
             try:
-                raw_bytes = candidate.read_bytes()
-                if not raw_bytes:
-                    continue
-                sha = hashlib.sha1(raw_bytes).hexdigest()
-                uid = f"localfile:{sha}"
-                with self.db._lock:
-                    exists = self.db._conn.execute(
-                        "SELECT id FROM emails WHERE message_uid = ? OR message_uid = ?",
-                        (uid, f"file:{sha}"),
-                    ).fetchone()
-                if exists:
-                    skipped_existing += 1
-                    continue
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    for start_idx in range(0, len(to_process), batch_size):
+                        chunk_paths = to_process[start_idx : start_idx + batch_size]
+                        future_pairs = [
+                            (p, pool.submit(self._parse_local_mail_file_worker, (p, defer_rtf_for_bulk)))
+                            for p in chunk_paths
+                        ]
+                        parsed_items: list[dict[str, Any]] = []
+                        for p_str, fut in future_pairs:
+                            try:
+                                res_item = fut.result()
+                                if not res_item.get("empty"):
+                                    parsed_items.append(res_item)
+                            except Exception as exc:
+                                errors.append(f"{Path(p_str).name}: {exc}")
 
-                resolved_src = str(candidate.resolve())
-                if ext == ".eml":
-                    detail = parse_eml_bytes(raw_bytes, message_uid=uid, source_path=resolved_src)
-                else:
-                    detail = parse_msg_file(candidate, message_uid=uid)
-                    detail.header.raw_meta["source_path"] = resolved_src
+                        # If profile had no my_emails configured yet, auto-infer owner email from SENT folder items
+                        if not active_my_emails:
+                            sent_sender_counts: dict[str, int] = {}
+                            for pit in parsed_items:
+                                det: RawMailDetail = pit["detail"]
+                                if det.header.folder_id == "local_sent" and det.header.sender_email:
+                                    sem = normalize_email(det.header.sender_email)
+                                    if sem:
+                                        sent_sender_counts[sem] = sent_sender_counts.get(sem, 0) + 1
+                            if sent_sender_counts:
+                                top_owner = max(sent_sender_counts.items(), key=lambda kv: kv[1])[0]
+                                active_my_emails.append(top_owner)
+                                owner_dom = extract_domain(top_owner)
+                                if owner_dom and owner_dom not in PUBLIC_FREEMAIL_DOMAINS and owner_dom not in active_internal_domains:
+                                    active_internal_domains.append(owner_dom)
+                                if not settings.my_emails:
+                                    settings.my_emails = list(active_my_emails)
+                                    if not settings.internal_domains and active_internal_domains:
+                                        settings.internal_domains = list(active_internal_domains)
+                                    save_settings(self.data_dir, settings)
+                                if sync_shared_org_rules_with_db(self.db) > 0:
+                                    cached_rules = self.db.list_customer_rules()
+                                    cached_int_doms = self.db.list_internal_org_domains()
 
-                ident = classify_participants_and_resolve_customer(
-                    db=self.db,
-                    sender_email=detail.header.sender_email,
-                    sender_name=detail.header.sender_name,
-                    to_list=detail.header.to_recipients,
-                    cc_list=detail.header.cc_recipients,
-                    subject=detail.header.subject,
-                    my_emails=settings.my_emails,
-                    internal_domains=settings.internal_domains,
-                )
-                tkey = normalize_thread_key(detail.header.subject, ident.customer_id)
-                eid = self.db.upsert_email_header(
-                    account_id=acc_id,
-                    header=detail.header,
-                    customer_id=ident.customer_id,
-                    direction=ident.direction,
-                    is_direct_to_me=ident.is_direct_to_me,
-                    thread_key=tkey,
-                )
-                self.db.save_email_detail(
-                    email_id=eid,
-                    detail=detail,
-                    customer_id=ident.customer_id,
-                    direction=ident.direction,
-                    is_direct_to_me=ident.is_direct_to_me,
-                    thread_key=tkey,
-                )
-                self._analyze_email_row(eid, effective_settings, {acc_id: self.db.get_account(acc_id) or {}}, now)
-                imported_ids.append(eid)
+                        batch_actions: list[dict[str, Any]] = []
+                        recent_new_specs: list[tuple[int, RawMailDetail]] = []
+                        prev_cust_cnt = len(cached_rules)
+
+                        for pit in parsed_items:
+                            uid = pit["uid"]
+                            sha = pit["sha"]
+                            resolved_src = pit["resolved_src"]
+                            norm_src = pit["norm_src"]
+                            det = pit["detail"]
+                            clean_html = pit["clean_html"]
+                            inet_id = (det.header.internet_msg_id or "").strip()
+                            f_role = str(det.header.raw_meta.get("folder_role") or ("sent" if det.header.folder_id == "local_sent" else ""))
+
+                            if uid in known_uids or f"file:{sha}" in known_uids:
+                                skipped_existing += 1
+                                known_paths.add(norm_src)
+                                continue
+
+                            env_key = (
+                                (det.header.sender_email or "").strip().lower(),
+                                normalize_subject_base(det.header.subject or ""),
+                                normalize_iso_utc(det.header.received_at_iso)[:16],
+                            )
+                            matched_existing = by_inet_id.get(inet_id) if inet_id else None
+                            if matched_existing is None and not inet_id and all(env_key):
+                                matched_existing = by_envelope_key.get(env_key)
+
+                            if matched_existing is not None:
+                                ex_info = matched_existing
+                                known_paths.add(norm_src)
+                                if ex_info["body_status"] != "hydrated":
+                                    ident = classify_participants_and_resolve_customer(
+                                        db=self.db,
+                                        sender_email=det.header.sender_email,
+                                        sender_name=det.header.sender_name,
+                                        to_list=det.header.to_recipients,
+                                        cc_list=det.header.cc_recipients,
+                                        subject=det.header.subject,
+                                        my_emails=active_my_emails,
+                                        internal_domains=active_internal_domains,
+                                        folder_role=f_role,
+                                        _preloaded_rules=cached_rules,
+                                        _preloaded_internal_domains=cached_int_doms,
+                                    )
+                                    tkey = normalize_thread_key(det.header.subject, ident.customer_id)
+                                    batch_actions.append(
+                                        {
+                                            "kind": "hydrate_existing",
+                                            "email_id": ex_info["id"],
+                                            "detail": det,
+                                            "clean_html": clean_html,
+                                            "source_path": resolved_src,
+                                            "ident": ident,
+                                            "thread_key": tkey,
+                                        }
+                                    )
+                                    ex_info["body_status"] = "hydrated"
+                                    deduplicated_count += 1
+                                else:
+                                    batch_actions.append(
+                                        {
+                                            "kind": "link_path",
+                                            "email_id": ex_info["id"],
+                                            "source_path": resolved_src,
+                                        }
+                                    )
+                                    skipped_existing += 1
+                                continue
+
+                            ident = classify_participants_and_resolve_customer(
+                                db=self.db,
+                                sender_email=det.header.sender_email,
+                                sender_name=det.header.sender_name,
+                                to_list=det.header.to_recipients,
+                                cc_list=det.header.cc_recipients,
+                                subject=det.header.subject,
+                                my_emails=active_my_emails,
+                                internal_domains=active_internal_domains,
+                                folder_role=f_role,
+                                _preloaded_rules=cached_rules,
+                                _preloaded_internal_domains=cached_int_doms,
+                            )
+                            # Refresh cached rules if auto-customer creation added a new domain/email rule
+                            with self.db._lock:
+                                cur_rule_cnt = self.db._conn.execute("SELECT COUNT(*) FROM customer_rules").fetchone()[0]
+                            if cur_rule_cnt != prev_cust_cnt:
+                                cached_rules = self.db.list_customer_rules()
+                                prev_cust_cnt = cur_rule_cnt
+
+                            tkey = normalize_thread_key(det.header.subject, ident.customer_id)
+                            att_names_hint = " ".join(a.filename for a in det.attachments if not a.is_inline_noise)
+                            analysis = analyze_email(
+                                offline_settings,
+                                {
+                                    "subject": det.header.subject,
+                                    "sender_name": det.header.sender_name,
+                                    "sender_email": det.header.sender_email,
+                                    "direction": ident.direction,
+                                    "received_at": det.header.received_at_iso,
+                                    "body_text": det.body_text or det.header.preview_text or "",
+                                    "attachment_texts": att_names_hint,
+                                },
+                            )
+                            batch_actions.append(
+                                {
+                                    "kind": "insert_new",
+                                    "detail": det,
+                                    "clean_html": clean_html,
+                                    "ident": ident,
+                                    "thread_key": tkey,
+                                    "analysis": analysis,
+                                }
+                            )
+                            known_uids.add(uid)
+                            known_paths.add(norm_src)
+                            if inet_id:
+                                by_inet_id[inet_id] = {
+                                    "id": 0,
+                                    "connector_type": "file_import",
+                                    "body_status": "hydrated",
+                                    "manual_lock": 0,
+                                }
+                            if all(env_key) and env_key not in by_envelope_key:
+                                by_envelope_key[env_key] = {
+                                    "id": 0,
+                                    "connector_type": "file_import",
+                                    "body_status": "hydrated",
+                                    "manual_lock": 0,
+                                }
+                            recent_new_specs.append((len(batch_actions) - 1, det))
+
+                        persisted = self.db.bulk_persist_local_import_batch(acc_id, batch_actions)
+                        new_eids = persisted["inserted_ids"]
+                        hyd_eids = persisted["hydrated_ids"]
+                        imported_ids.extend(new_eids)
+                        hydrated_ids.extend(hyd_eids)
+
+                        # Extract full attachment texts / active tasks synchronously only for explicit AI runs or small imports (<= 40 files)
+                        if run_ai or len(to_process) <= 40:
+                            acc_map = {acc_id: self.db.get_account(acc_id) or {}}
+                            for eid in new_eids:
+                                em_row = self.db.get_email(eid)
+                                if em_row and (run_ai or em_row.get("has_attachments")):
+                                    self._analyze_email_row(eid, offline_settings, acc_map, now)
+
+                        done_so_far = skipped_existing + len(imported_ids) + deduplicated_count + len(errors)
+                        if not _inside_sync_cycle:
+                            pct = min(99, int((done_so_far * 100) / max(1, total_found)))
+                            self._update_import_status(
+                                is_importing=True,
+                                phase="importing",
+                                scanned_files=min(total_found, done_so_far),
+                                imported_count=len(imported_ids),
+                                deduplicated_count=deduplicated_count,
+                                skipped_existing=skipped_existing,
+                                progress_pct=pct,
+                                message=f"Đang đồng bộ {min(total_found, done_so_far)} / {total_found} file mail (mới: {len(imported_ids)})...",
+                                errors=errors[:20],
+                            )
             except Exception as exc:
-                errors.append(f"{candidate.name}: {exc}")
+                if not _inside_sync_cycle:
+                    self._update_import_status(
+                        is_importing=False,
+                        phase="error",
+                        message=f"Lỗi đồng bộ thư mục: {exc}",
+                        errors=(errors + [str(exc)])[:20],
+                    )
+                raise
 
-        recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
-        self._emit("counts_updated", self.db.get_dashboard_counts())
+        if imported_ids or hydrated_ids:
+            recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+            self.db.harvest_contacts_from_emails(active_my_emails)
+            self._emit("counts_updated", self.db.get_dashboard_counts())
+
+        if not _inside_sync_cycle:
+            self._update_import_status(
+                is_importing=False,
+                phase="done",
+                folder_path=resolved_root,
+                total_files=total_found,
+                scanned_files=total_found,
+                imported_count=len(imported_ids),
+                deduplicated_count=deduplicated_count,
+                skipped_existing=skipped_existing,
+                progress_pct=100,
+                message=(
+                    f"Hoàn tất! Đã quét {total_found} file → đồng bộ mới {len(imported_ids)} mail"
+                    + (f", ghép nội dung {deduplicated_count} mail" if deduplicated_count else "")
+                    + (f" ({skipped_existing} mail đã có sẵn)." if skipped_existing else ".")
+                ),
+                errors=errors[:20],
+            )
+
         return {
             "ok": True,
-            "scanned_files": scanned,
+            "folder_path": resolved_root,
+            "scanned_files": total_found,
             "imported_count": len(imported_ids),
+            "deduplicated_count": deduplicated_count,
             "skipped_existing": skipped_existing,
             "errors": errors[:20],
         }
