@@ -2402,6 +2402,343 @@ def test_word_by_word_mail_search_and_sender_recipient_advanced_filters(tmp_path
     assert [m["id"] for m in client.get("/api/emails", params={"attachment_filter": "excel"}).json()["emails"]] == [e2]
 
 
+def test_internal_colleague_rules_never_swallow_external_customer_threads(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+        ),
+    )
+    db = Database(tmp_path / "assistant.db")
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {}, "")
+
+    # Internal org has secondary domain firm.com.cn AND specific colleague email rule
+    c_int = db.upsert_customer("FIRM INTERNAL", primary_domain="firm.com.cn", entity_type="internal")
+    db.add_customer_rule(c_int, "email", "sales1@firm.vn", department="BP Kinh doanh")
+
+    # External customer only has a domain rule (no individual email rule)
+    c_tpv = db.upsert_customer("INTL PIONEER", primary_domain="intl.pioneer.co.jp", entity_type="customer")
+
+    # 1. Teammate sends email to external customer + internal sister-domain CC -> MUST resolve to INTL PIONEER!
+    ident_out = classify_participants_and_resolve_customer(
+        db=db,
+        sender_email="sales1@firm.vn",
+        sender_name="Sales 1",
+        to_list=[{"name": "Bui Ha", "email": "ha_bui@intl.pioneer.co.jp"}],
+        cc_list=[{"name": "Candy", "email": "candy@firm.com.cn"}, {"name": "Sales 3", "email": "sales3@firm.vn"}],
+        subject="PIONEER TPV: New item / TYF3250-A/VI",
+        my_emails=["sales3@firm.vn"],
+        internal_domains=["firm.vn"],
+    )
+    assert ident_out.customer_id == c_tpv
+    assert ident_out.direction == "outbound_teammate"
+
+    # 2. Inbound email from external customer to internal colleague with email rule -> MUST resolve to INTL PIONEER!
+    ident_in = classify_participants_and_resolve_customer(
+        db=db,
+        sender_email="ha_bui@intl.pioneer.co.jp",
+        sender_name="Bui Ha",
+        to_list=[{"name": "Sales 1", "email": "sales1@firm.vn"}],
+        cc_list=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+        subject="RE: PIONEER TPV: New item / TYF3250-A/VI",
+        my_emails=["sales3@firm.vn"],
+        internal_domains=["firm.vn"],
+    )
+    assert ident_in.customer_id == c_tpv
+    assert ident_in.direction == "inbound"
+
+    # 3. Purely internal email between firm.vn and firm.com.cn -> resolves to FIRM INTERNAL + BP Kinh doanh!
+    ident_pure_int = classify_participants_and_resolve_customer(
+        db=db,
+        sender_email="sales1@firm.vn",
+        sender_name="Sales 1",
+        to_list=[{"name": "Candy", "email": "candy@firm.com.cn"}],
+        cc_list=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+        subject="Internal mold schedule",
+        my_emails=["sales3@firm.vn"],
+        internal_domains=["firm.vn"],
+    )
+    assert ident_pure_int.customer_id == c_int
+    assert ident_pure_int.direction == "internal"
+    assert ident_pure_int.department == "BP Kinh doanh"
+
+    # 4. Simulate legacy misclassified external email saved under c_int; startup create_app auto-heals it!
+    hdr_legacy = RawMailHeader(
+        message_uid="legacy-swallowed-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="701",
+        internet_msg_id="<701@pioneer>",
+        in_reply_to="",
+        conversation_topic="PIONEER TPV: New item",
+        subject="PIONEER TPV: New item",
+        sender_name="Sales 1",
+        sender_email="sales1@firm.vn",
+        to_recipients=[{"name": "Bui Ha", "email": "ha_bui@intl.pioneer.co.jp"}],
+        cc_recipients=[{"name": "Sales 3", "email": "sales3@firm.vn"}],
+        received_at_iso="2026-12-25T03:00:00Z",
+        has_attachments=False,
+        preview_text="Legacy misclassified row",
+    )
+    eid_legacy = db.upsert_email_header(acc_id, hdr_legacy, c_int, "internal", False, "cust:1:legacy")
+    db.close()
+
+    app = create_app(data_dir=tmp_path)
+    healed = app.state.db.get_email(eid_legacy)
+    assert healed["customer_id"] == c_tpv
+    assert healed["direction"] == "outbound_teammate"
+
+
+def test_email_bodies_side_table_offloads_inline_html_and_fast_vi_fold(tmp_path: Path) -> None:
+    import time
+    from outlook_assistant.db import _fold_vi_text
+    from outlook_assistant.models import RawMailDetail
+
+    assert _fold_vi_text("Đơn hàng khuôn ĐỒNG bộ Ẩm Ướt TỶ LỆ") == "don hang khuon dong bo am uot ty le"
+    big_text = "Bảng báo giá chi phí khuôn đồng bộ xuất khẩu Hải Phòng " * 10000
+    t0 = time.perf_counter()
+    folded = _fold_vi_text(big_text)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert "bang bao gia chi phi khuon dong bo" in folded
+    assert elapsed_ms < 200.0
+
+    db = Database(tmp_path / "perf.db")
+    acc_id = db.upsert_account("IMAP", "imap_direct", "me@firm.vn", {}, "")
+    hdr = RawMailHeader(
+        message_uid="perf-html-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="801",
+        internet_msg_id="<801@firm.vn>",
+        in_reply_to="",
+        conversation_topic="Heavy HTML",
+        subject="Heavy HTML",
+        sender_name="Buyer",
+        sender_email="buyer@cust.com",
+        to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+        cc_recipients=[],
+        received_at_iso="2026-12-25T04:00:00Z",
+        has_attachments=False,
+        preview_text="Heavy inline html",
+    )
+    eid = db.upsert_email_header(acc_id, hdr, None, "inbound", True, "tk:heavy")
+    heavy_html = "<p>Hello Mold Tooling</p><div>" + ("A" * 25000) + "</div>"
+    db.save_email_detail(eid, RawMailDetail(header=hdr, body_text="Hello Mold Tooling", body_html=heavy_html, attachments=[]))
+
+    with db._lock:
+        inline_len = db._conn.execute("SELECT LENGTH(body_html) FROM emails WHERE id = ?", (eid,)).fetchone()[0]
+        side_len = db._conn.execute("SELECT LENGTH(body_html) FROM email_bodies WHERE email_id = ?", (eid,)).fetchone()[0]
+    assert inline_len == 0
+    assert side_len > 25000
+    loaded = db.get_email(eid)
+    assert "Hello Mold Tooling" in loaded["body_html"]
+    assert len(loaded["body_html"]) > 25000
+    db.close()
+
+
+def test_pptx_xml_xls_extraction_and_in_app_attachment_quick_preview(tmp_path: Path) -> None:
+    import openpyxl
+    import zipfile
+    from email.message import EmailMessage
+    from outlook_assistant.attachment_reader import extract_text_from_file
+
+    # 1. Create a valid .pptx OOXML file
+    pptx_path = tmp_path / "presentation.pptx"
+    with zipfile.ZipFile(pptx_path, "w") as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/presentation">'
+            "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Q4 Mold Tooling Roadmap TYF9988</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+        )
+    assert "TYF9988" in extract_text_from_file(pptx_path)
+
+    # 2. Create an e-invoice .xml file and an ERP HTML-table .xls file
+    xml_path = tmp_path / "einvoice.xml"
+    xml_path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?><HDon><NDHDon><NBan><Ten>CONG TY TNHH VONMAX</Ten></NBan>'
+        "<DSHHDVu><HHDVu><THHDVu>Khuon nhua TYF7766</THHDVu><ThTien>125000000</ThTien></HHDVu></DSHHDVu></NDHDon></HDon>",
+        encoding="utf-8",
+    )
+    assert "TYF7766" in extract_text_from_file(xml_path)
+
+    xls_path = tmp_path / "erp_export.xls"
+    xls_path.write_text(
+        "<html><body><table><tr><th>Part No</th><th>Qty</th></tr><tr><td>TYF5544-B</td><td>1200</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    assert "TYF5544-B" in extract_text_from_file(xls_path)
+
+    # 3. Create an email .eml containing an .xlsx workbook and import via API, then call /api/attachments/{id}/preview & /raw
+    xlsx_path = tmp_path / "quote.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Quotation"
+    ws.append(["Item Code", "Unit Price", "MOQ"])
+    ws.append(["TYF3250-A/VI", "4.85", "5000"])
+    wb.save(xlsx_path)
+
+    eml_msg = EmailMessage()
+    eml_msg["Subject"] = "Quotation Sheet Preview Test"
+    eml_msg["From"] = "buyer@pioneer.example.com"
+    eml_msg["To"] = "sales3@firm.vn"
+    eml_msg["Message-ID"] = "<prev-test-1@pioneer.example.com>"
+    eml_msg.set_content("Attached quotation sheet and ERP XLS.")
+    eml_msg.add_attachment(
+        xlsx_path.read_bytes(),
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename="quote.xlsx",
+    )
+    eml_msg.add_attachment(
+        xls_path.read_bytes(),
+        maintype="application",
+        subtype="vnd.ms-excel",
+        filename="erp_export.xls",
+    )
+
+    app_dir = tmp_path / "app_data"
+    save_settings(app_dir, AppSettings(onboarding_completed=True, my_emails=["sales3@firm.vn"], internal_domains=["firm.vn"]))
+    app = create_app(data_dir=app_dir)
+    client = TestClient(app)
+
+    html_ui = client.get("/").text
+    assert 'id="attachmentPreviewDialog"' in html_ui
+
+    r_imp = client.post(
+        "/api/import/files",
+        files=[("files", ("quote_mail.eml", eml_msg.as_bytes(), "message/rfc822"))],
+    )
+    assert r_imp.status_code == 200
+
+    atts = client.get("/api/attachments").json()["attachments"]
+    xlsx_att = next(a for a in atts if a["filename"] == "quote.xlsx")
+    xls_att = next(a for a in atts if a["filename"] == "erp_export.xls")
+
+    # Word-by-word search finds text extracted from the .xls attachment!
+    srch_xls = client.get("/api/emails", params={"q": "TYF5544-B", "search_scope": "attachment"}).json()["emails"]
+    assert len(srch_xls) == 1
+
+    # Structured in-app preview returns spreadsheet sheets + rows without downloading to user's Downloads!
+    prev_res = client.get(f"/api/attachments/{xlsx_att['id']}/preview")
+    assert prev_res.status_code == 200
+    prev_json = prev_res.json()
+    assert prev_json["ok"] is True
+    assert prev_json["preview_kind"] == "spreadsheet"
+    assert prev_json["sheets"][0]["name"] == "Quotation"
+    assert prev_json["sheets"][0]["rows"][1][0] == "TYF3250-A/VI"
+
+    prev_xls_res = client.get(f"/api/attachments/{xls_att['id']}/preview").json()
+    assert prev_xls_res["preview_kind"] == "spreadsheet"
+    assert prev_xls_res["sheets"][0]["rows"][1][0] == "TYF5544-B"
+
+    raw_res = client.get(f"/api/attachments/{xlsx_att['id']}/raw")
+    assert raw_res.status_code == 200
+    assert len(raw_res.content) == len(xlsx_path.read_bytes())
+
+
+def test_progressive_archive_hydration_for_non_com_accounts(tmp_path: Path) -> None:
+    from outlook_assistant.connectors.base import MailConnector
+    from outlook_assistant.models import RawMailDetail
+    from outlook_assistant.sync_service import SyncService
+
+    class FakeImapArchiveConnector(MailConnector):
+        connector_type = "imap_direct"
+
+        def test_connection(self) -> dict:
+            return {"ok": True}
+
+        def list_mail_folders(self) -> list:
+            return []
+
+        def fetch_headers(self, store_id: str, folder_id: str, since_iso: str = "", limit: int = 200) -> list[RawMailHeader]:
+            return []
+
+        def fetch_full_detail(self, email_row: dict, is_background: bool = False) -> RawMailDetail:
+            hdr = RawMailHeader(
+                message_uid=email_row["message_uid"],
+                connector_type="imap_direct",
+                store_id="s1",
+                folder_id="INBOX",
+                entry_id=email_row["entry_id"],
+                internet_msg_id="<arch-1@cust.com>",
+                in_reply_to="",
+                conversation_topic=email_row["subject"],
+                subject=email_row["subject"],
+                sender_name=email_row["sender_name"],
+                sender_email=email_row["sender_email"],
+                to_recipients=[{"name": "Me", "email": "sales3@firm.vn"}],
+                cc_recipients=[],
+                received_at_iso=email_row["received_at"],
+                has_attachments=False,
+                preview_text="Short preview",
+            )
+            return RawMailDetail(
+                header=hdr,
+                body_text="Full hydrated archive body from 6 months ago with PO-ARCHIVE-202606",
+                body_html="<p>Full hydrated archive body from 6 months ago with PO-ARCHIVE-202606</p>",
+                attachments=[],
+            )
+
+        def save_attachment_to(self, email_row: dict, att_index: int, dest_path: Path) -> Path:
+            return dest_path
+
+        def export_message_to(self, email_row: dict, fmt: str, dest_path: Path) -> Path:
+            return dest_path
+
+        def open_in_client(self, email_row: dict, action: str = "view", draft_body: str = "") -> dict:
+            return {"ok": True}
+
+        def push_reminder_to_client(self, task_row: dict, temp_dir: Path) -> dict:
+            return {"ok": True}
+
+    save_settings(
+        tmp_path,
+        AppSettings(
+            onboarding_completed=True,
+            my_emails=["sales3@firm.vn"],
+            internal_domains=["firm.vn"],
+            detail_hydration_days=90,
+        ),
+    )
+    db = Database(tmp_path / "assistant.db")
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales3@firm.vn", {"host": "imap.firm.vn"}, "pw")
+    old_hdr = RawMailHeader(
+        message_uid="old-arch-180d",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="101",
+        internet_msg_id="<arch-1@cust.com>",
+        in_reply_to="",
+        conversation_topic="Old June Order",
+        subject="Old June Order",
+        sender_name="Old Buyer",
+        sender_email="buyer@oldcust.com",
+        to_recipients=[{"name": "Me", "email": "sales3@firm.vn"}],
+        cc_recipients=[],
+        received_at_iso="2026-06-15T08:00:00Z",
+        has_attachments=False,
+        preview_text="Short preview",
+    )
+    old_eid = db.upsert_email_header(acc_id, old_hdr, None, "inbound", True, "tk:old")
+    assert db.get_email(old_eid)["body_status"] == "preview_only"
+
+    svc = SyncService(data_dir=tmp_path, db=db, connector_factory=lambda _acc: FakeImapArchiveConnector())
+    rep = svc.run_sync_cycle(now_dt=datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc))
+    assert rep["details_hydrated"] >= 1
+    updated = db.get_email(old_eid)
+    assert updated["body_status"] == "hydrated"
+    assert "PO-ARCHIVE-202606" in updated["body_text"]
+    db.close()
+
+
+
 
 
 

@@ -35,6 +35,7 @@ hiddenimports = [
     "multipart",
     "python_multipart",
     "openpyxl",
+    "xlrd",
     "pypdf",
     "docx",
     "extract_msg",

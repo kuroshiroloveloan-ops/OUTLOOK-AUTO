@@ -1312,6 +1312,23 @@
     </div>
   </dialog>
 
+  <!-- 12. In-App Attachment Quick Preview Dialog (Excel / XLS / PDF / Images / Word / PPTX / XML / ZIP) -->
+  <dialog id="attachmentPreviewDialog" closedby="any" aria-labelledby="attPreviewDialogTitle" class="att-preview-dialog">
+    <div class="dialog-header">
+      <div style="min-width:0;flex:1;">
+        <h1 id="attPreviewDialogTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Xem nhanh tệp đính kèm</h1>
+        <div id="attPreviewSubtitle" class="helper-text" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <button type="button" class="btn btn-sm hidden" id="btnTogglePdfTextMode">Xem dạng Chữ trích xuất</button>
+        <button type="button" class="btn btn-sm btn-primary" id="btnDownloadFromPreview">Tải file về máy</button>
+        <button type="button" class="btn btn-sm" data-close-dialog="attachmentPreviewDialog">Đóng</button>
+      </div>
+    </div>
+    <div id="attPreviewSheetTabs" class="att-sheet-tabs hidden" role="tablist" aria-label="Danh sách Sheet bảng tính"></div>
+    <div id="attPreviewBody" class="att-preview-body"></div>
+  </dialog>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

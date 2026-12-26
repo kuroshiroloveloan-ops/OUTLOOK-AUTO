@@ -111,13 +111,25 @@ def classify_participants_and_resolve_customer(
         if dom and dom not in PUBLIC_FREEMAIL_DOMAINS:
             internal_doms.add(dom)
 
+    rules = db.list_customer_rules()
+    for d_int in db.list_internal_org_domains():
+        if d_int and d_int not in PUBLIC_FREEMAIL_DOMAINS:
+            internal_doms.add(d_int)
+    internal_rule_emails: set[str] = set()
+    for r_item in rules:
+        if str(r_item.get("entity_type") or "customer") == "internal":
+            if r_item["match_type"] == "domain" and r_item["match_value"] and r_item["match_value"] not in PUBLIC_FREEMAIL_DOMAINS:
+                internal_doms.add(str(r_item["match_value"]).lower().lstrip("@"))
+            elif r_item["match_type"] == "email" and r_item["match_value"]:
+                internal_rule_emails.add(str(r_item["match_value"]).lower())
+
     def is_mine(addr: str) -> bool:
         return bool(addr and addr in my_set)
 
     def is_internal(addr: str) -> bool:
         if not addr:
             return False
-        if is_mine(addr):
+        if is_mine(addr) or addr in internal_rule_emails:
             return True
         dom = extract_domain(addr)
         return bool(dom and dom in internal_doms)
@@ -163,59 +175,81 @@ def classify_participants_and_resolve_customer(
             to_names_low = " ; ".join(n.lower() for _, n in to_parsed if n)
             is_direct_to_me = any(tok and tok in to_names_low for tok in my_tokens) if to_names_low else False
 
-    # 1. Check explicit customer_rules first (email -> subject_keyword -> domain), including internal & department rules!
-    rules = db.list_customer_rules()
+    # 1. Separate external (customer/supplier) rules from internal-organization colleague rules
     subj_lower = (subject or "").lower()
     all_emails_list = [e for e, _ in all_participants if e]
     non_mine_emails = [e for e in all_emails_list if not is_mine(e)] or all_emails_list
 
-    # Priority A: Exact email rules (matches external counterparty first, then internal colleague rules)
+    ext_rules = [r for r in rules if str(r.get("entity_type") or "customer") != "internal"]
+    int_rules = [r for r in rules if str(r.get("entity_type") or "customer") == "internal"]
+
+    # Purely internal email (no external counterparties at all): resolve against internal colleague/department rules
+    if direction == "internal" or not external_participants:
+        matched_int_subj = next(
+            (r for r in int_rules if r["match_type"] == "subject_keyword" and r["match_value"] and r["match_value"] in subj_lower),
+            None,
+        )
+        int_subj_dept = str((matched_int_subj or {}).get("department") or "")
+        sender_pool = [s_email] if (s_email and not is_mine(s_email)) else []
+        for pool in (sender_pool, non_mine_emails, all_emails_list):
+            if not pool:
+                continue
+            for rule in int_rules:
+                if rule["match_type"] == "email" and rule["match_value"] in pool:
+                    cid = int(rule["customer_id"])
+                    dept = str(rule.get("department") or int_subj_dept or rule.get("customer_default_department") or "")
+                    return ResolvedMailIdentity("internal", is_direct_to_me, cid, [], department=dept, entity_type="internal")
+
+        if matched_int_subj is not None:
+            cid = int(matched_int_subj["customer_id"])
+            dept = str(matched_int_subj.get("department") or matched_int_subj.get("customer_default_department") or "")
+            return ResolvedMailIdentity("internal", is_direct_to_me, cid, [], department=dept, entity_type="internal")
+
+        int_cand_doms = [extract_domain(e) for e in ([s_email] + non_mine_emails + all_emails_list) if extract_domain(e)]
+        for rule in int_rules:
+            if rule["match_type"] == "domain" and rule["match_value"] in int_cand_doms:
+                cid = int(rule["customer_id"])
+                dept = str(int_subj_dept or rule.get("department") or rule.get("customer_default_department") or "")
+                return ResolvedMailIdentity("internal", is_direct_to_me, cid, [], department=dept, entity_type="internal")
+
+        for d_cand in int_cand_doms:
+            int_cid = db.find_customer_by_domain(d_cand)
+            if int_cid is not None:
+                c_obj = db.get_customer(int_cid)
+                c_dept = str((c_obj or {}).get("default_department") or "")
+                return ResolvedMailIdentity("internal", is_direct_to_me, int_cid, [], department=c_dept, entity_type="internal")
+        return ResolvedMailIdentity("internal", is_direct_to_me, None, [], department="", entity_type="internal")
+
+    # External counterparty email (Customer / Supplier): NEVER allow internal colleague rules to hijack it!
     matched_subject_dept = ""
     matched_subject_rule = None
-    for rule in rules:
+    for rule in ext_rules:
         if rule["match_type"] == "subject_keyword" and rule["match_value"] and rule["match_value"] in subj_lower:
             matched_subject_rule = rule
             if rule.get("department"):
                 matched_subject_dept = str(rule["department"])
             break
 
-    for target_pool in (external_emails, non_mine_emails):
-        for rule in rules:
-            if rule["match_type"] == "email" and rule["match_value"] in target_pool:
-                cid = int(rule["customer_id"])
-                etype = str(rule.get("entity_type") or "customer")
-                dept = str(rule.get("department") or matched_subject_dept or rule.get("customer_default_department") or "")
-                eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
-                return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
+    for rule in ext_rules:
+        if rule["match_type"] == "email" and rule["match_value"] in external_emails:
+            cid = int(rule["customer_id"])
+            etype = str(rule.get("entity_type") or "customer")
+            dept = str(rule.get("department") or matched_subject_dept or rule.get("customer_default_department") or "")
+            return ResolvedMailIdentity(direction, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
 
     if matched_subject_rule is not None:
         cid = int(matched_subject_rule["customer_id"])
         etype = str(matched_subject_rule.get("entity_type") or "customer")
         dept = str(matched_subject_rule.get("department") or matched_subject_rule.get("customer_default_department") or "")
-        eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
-        return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
+        return ResolvedMailIdentity(direction, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
 
     ext_domains = [extract_domain(e) for e in external_emails if extract_domain(e)]
-    all_non_mine_domains = [extract_domain(e) for e in non_mine_emails if extract_domain(e)]
-    for dom_pool in (ext_domains, all_non_mine_domains):
-        for rule in rules:
-            if rule["match_type"] == "domain" and rule["match_value"] in dom_pool:
-                cid = int(rule["customer_id"])
-                etype = str(rule.get("entity_type") or "customer")
-                dept = str(matched_subject_dept or rule.get("department") or rule.get("customer_default_department") or "")
-                eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
-                return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
-
-    if direction == "internal" or not external_participants:
-        # Check if an internal organization profile exists for sender's internal domain
-        s_dom = extract_domain(s_email)
-        if s_dom:
-            int_cid = db.find_customer_by_domain(s_dom)
-            if int_cid is not None:
-                c_obj = db.get_customer(int_cid)
-                c_dept = str((c_obj or {}).get("default_department") or "")
-                return ResolvedMailIdentity("internal", is_direct_to_me, int_cid, external_emails, department=c_dept, entity_type="internal")
-        return ResolvedMailIdentity(direction, is_direct_to_me, None, external_emails, department="", entity_type="internal")
+    for rule in ext_rules:
+        if rule["match_type"] == "domain" and rule["match_value"] in ext_domains:
+            cid = int(rule["customer_id"])
+            etype = str(rule.get("entity_type") or "customer")
+            dept = str(matched_subject_dept or rule.get("department") or rule.get("customer_default_department") or "")
+            return ResolvedMailIdentity(direction, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
 
     # 2. Pick primary external counterparty
     if direction == "inbound" and s_email and not is_internal(s_email):
@@ -230,7 +264,7 @@ def classify_participants_and_resolve_customer(
         db.add_customer_rule(cust_id, "email", primary_email)
         return ResolvedMailIdentity(direction, is_direct_to_me, cust_id, external_emails)
 
-    existing_dom_cust = db.find_customer_by_domain(primary_dom)
+    existing_dom_cust = db.find_customer_by_domain(primary_dom, exclude_internal=True)
     if existing_dom_cust is not None:
         c_obj = db.get_customer(existing_dom_cust) or {}
         etype = str(c_obj.get("entity_type") or "customer")

@@ -45,12 +45,34 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_COMBINING_MARKS_RE = re.compile(r"[\u0300-\u036f]+")
+
+
+def _build_vi_fold_pair() -> tuple[str, str]:
+    src_chars: list[str] = []
+    dst_chars: list[str] = []
+    for cp in list(range(0x0041, 0x005B)) + list(range(0x00C0, 0x0250)) + list(range(0x1E00, 0x1F00)):
+        ch = chr(cp)
+        low = ch.lower().replace("đ", "d")
+        stripped = "".join(c for c in unicodedata.normalize("NFD", low) if unicodedata.category(c) != "Mn")
+        if stripped != ch and len(stripped) == 1:
+            src_chars.append(ch)
+            dst_chars.append(stripped)
+    return ("".join(src_chars), "".join(dst_chars))
+
+
+_VI_FOLD_TABLE = str.maketrans(*_build_vi_fold_pair())
+
+
 def _fold_vi_text(text: str) -> str:
     if not text:
         return ""
-    low = text.lower().replace("đ", "d")
-    nfd = unicodedata.normalize("NFD", low)
-    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    if text.isascii():
+        return text.lower()
+    folded = text.translate(_VI_FOLD_TABLE)
+    if folded.isascii():
+        return folded
+    return _COMBINING_MARKS_RE.sub("", folded)
 
 
 def _parse_search_tokens(query: str) -> list[str]:
@@ -397,6 +419,24 @@ class Database:
                 attachment_texts,
                 tokenize='unicode61'
             );
+
+            CREATE TABLE IF NOT EXISTS email_bodies (
+                email_id INTEGER PRIMARY KEY REFERENCES emails(id) ON DELETE CASCADE,
+                body_html TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS email_search_index (
+                email_id INTEGER PRIMARY KEY REFERENCES emails(id) ON DELETE CASCADE,
+                fold_subject TEXT NOT NULL DEFAULT '',
+                fold_body TEXT NOT NULL DEFAULT '',
+                fold_att TEXT NOT NULL DEFAULT '',
+                fold_all TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            );
             """
         )
         cust_cols = {
@@ -436,7 +476,36 @@ class Database:
         if "starred_at" not in email_cols:
             self._conn.execute("ALTER TABLE emails ADD COLUMN starred_at TEXT NOT NULL DEFAULT ''")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_starred ON emails(is_starred, received_at DESC)")
+
+        missing_esi = [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT e.id FROM emails e LEFT JOIN email_search_index esi ON esi.email_id = e.id WHERE esi.email_id IS NULL"
+            ).fetchall()
+        ]
+        if missing_esi:
+            for mid in missing_esi:
+                self._refresh_email_fts(mid)
+            self._conn.commit()
+
+        has_inline_html = self._conn.execute(
+            "SELECT 1 FROM emails WHERE body_html != '' LIMIT 1"
+        ).fetchone()
         self._conn.commit()
+        if has_inline_html:
+            self._conn.execute(
+                """
+                INSERT INTO email_bodies(email_id, body_html)
+                SELECT id, body_html FROM emails WHERE body_html != ''
+                ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
+                """
+            )
+            self._conn.execute("UPDATE emails SET body_html = '' WHERE body_html != ''")
+            self._conn.commit()
+            try:
+                self._conn.execute("VACUUM")
+            except Exception:
+                pass
 
     def _seed_defaults(self) -> None:
         cnt = self._conn.execute("SELECT COUNT(*) FROM reply_templates").fetchone()[0]
@@ -1231,10 +1300,40 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def find_customer_by_domain(self, domain: str) -> int | None:
+    def get_meta(self, key: str) -> str:
+        with self._lock:
+            row = self._conn.execute("SELECT meta_value FROM schema_meta WHERE meta_key = ?", (key,)).fetchone()
+            return str(row["meta_value"]) if row else ""
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO schema_meta(meta_key, meta_value)
+                VALUES (?, ?)
+                ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value
+                """,
+                (key, value),
+            )
+            self._conn.commit()
+
+    def list_internal_org_domains(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT lower(primary_domain) AS dom FROM customers WHERE entity_type = 'internal' AND primary_domain != ''"
+            ).fetchall()
+            return [str(r["dom"]).strip().lstrip("@") for r in rows if str(r["dom"]).strip()]
+
+    def find_customer_by_domain(self, domain: str, exclude_internal: bool = False) -> int | None:
         dom = domain.strip().lower().lstrip("@")
         with self._lock:
-            row = self._conn.execute("SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)).fetchone()
+            if exclude_internal:
+                row = self._conn.execute(
+                    "SELECT id FROM customers WHERE lower(primary_domain) = ? AND COALESCE(entity_type, 'customer') != 'internal'",
+                    (dom,),
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)).fetchone()
             return int(row["id"]) if row else None
 
     def find_customer_by_name(self, display_name: str) -> int | None:
@@ -1444,19 +1543,28 @@ class Database:
     # ---------------- Emails, Attachments & FTS5 ----------------
     def _refresh_email_fts(self, email_id: int) -> None:
         row = self._conn.execute(
-            "SELECT subject, sender_name, sender_email, body_text, preview_text, ai_summary FROM emails WHERE id = ?",
+            """
+            SELECT e.subject, e.sender_name, e.sender_email, e.recipients_json,
+                   e.body_text, e.preview_text, e.ai_summary, e.department,
+                   COALESCE(c.display_name, '') AS customer_name
+            FROM emails e
+            LEFT JOIN customers c ON c.id = e.customer_id
+            WHERE e.id = ?
+            """,
             (email_id,),
         ).fetchone()
         self._conn.execute("DELETE FROM emails_fts WHERE rowid = ?", (email_id,))
         if not row:
+            self._conn.execute("DELETE FROM email_search_index WHERE email_id = ?", (email_id,))
             return
         att_rows = self._conn.execute(
-            "SELECT filename, extracted_text FROM attachments WHERE email_id = ?",
+            "SELECT filename, extracted_text, is_inline_noise FROM attachments WHERE email_id = ?",
             (email_id,),
         ).fetchall()
-        att_names = " ".join(r["filename"] for r in att_rows if r["filename"])
+        att_names = " ".join(r["filename"] for r in att_rows if r["filename"] and not r["is_inline_noise"])
         att_texts = "\n".join(r["extracted_text"] for r in att_rows if r["extracted_text"])
         searchable_body = row["body_text"] or row["preview_text"] or ""
+        subj_str = row["subject"] or ""
         self._conn.execute(
             """
             INSERT INTO emails_fts(rowid, subject, sender_name, sender_email, body_text, ai_summary, attachment_names, attachment_texts)
@@ -1464,7 +1572,7 @@ class Database:
             """,
             (
                 email_id,
-                row["subject"] or "",
+                subj_str,
                 row["sender_name"] or "",
                 row["sender_email"] or "",
                 searchable_body,
@@ -1472,6 +1580,34 @@ class Database:
                 att_names,
                 att_texts,
             ),
+        )
+        f_subj = _fold_vi_text(subj_str)
+        f_body = _fold_vi_text(f"{row['body_text'] or ''}\n{row['preview_text'] or ''}")
+        f_att = _fold_vi_text(f"{att_names}\n{att_texts}")
+        f_extra = _fold_vi_text(
+            "\n".join(
+                [
+                    row["ai_summary"] or "",
+                    row["sender_name"] or "",
+                    row["sender_email"] or "",
+                    row["recipients_json"] or "",
+                    row["customer_name"] or "",
+                    row["department"] or "",
+                ]
+            )
+        )
+        f_all = f"{f_subj}\n{f_body}\n{f_extra}\n{f_att}"
+        self._conn.execute(
+            """
+            INSERT INTO email_search_index(email_id, fold_subject, fold_body, fold_att, fold_all)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(email_id) DO UPDATE SET
+                fold_subject = excluded.fold_subject,
+                fold_body = excluded.fold_body,
+                fold_att = excluded.fold_att,
+                fold_all = excluded.fold_all
+            """,
+            (email_id, f_subj, f_body, f_att, f_all),
         )
 
     def upsert_email_header(
@@ -1623,7 +1759,15 @@ class Database:
     def update_email_body_html(self, email_id: int, raw_html: str) -> str:
         clean_html = sanitize_email_html(raw_html) if raw_html else ""
         with self._lock:
-            self._conn.execute("UPDATE emails SET body_html = ? WHERE id = ?", (clean_html, email_id))
+            self._conn.execute(
+                """
+                INSERT INTO email_bodies(email_id, body_html)
+                VALUES (?, ?)
+                ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
+                """,
+                (email_id, clean_html),
+            )
+            self._conn.execute("UPDATE emails SET body_html = '' WHERE id = ? AND body_html != ''", (email_id,))
             self._conn.commit()
         return clean_html
 
@@ -1654,7 +1798,7 @@ class Database:
             self._conn.execute(
                 """
                 UPDATE emails
-                SET body_text = ?, body_html = ?, body_status = ?, subject_base = ?,
+                SET body_text = ?, body_html = '', body_status = ?, subject_base = ?,
                     has_attachments = ?, real_attachment_count = ?,
                     recipients_json = ?,
                     sender_email = COALESCE(NULLIF(?, ''), sender_email),
@@ -1665,7 +1809,6 @@ class Database:
                 """,
                 (
                     body_text,
-                    clean_html,
                     detail.body_status,
                     subj_base,
                     int(bool(detail.attachments) or bool(cur_row["has_attachments"])),
@@ -1682,6 +1825,15 @@ class Database:
                     email_id,
                 ),
             )
+            if clean_html:
+                self._conn.execute(
+                    """
+                    INSERT INTO email_bodies(email_id, body_html)
+                    VALUES (?, ?)
+                    ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
+                    """,
+                    (email_id, clean_html),
+                )
             for att in detail.attachments:
                 self._conn.execute(
                     """
@@ -1782,10 +1934,12 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+                SELECT e.*, COALESCE(NULLIF(eb.body_html, ''), e.body_html) AS _stored_body_html,
+                       c.display_name AS customer_name, c.is_vip AS customer_is_vip,
                        c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
                        c.default_department AS customer_default_department
                 FROM emails e
+                LEFT JOIN email_bodies eb ON eb.email_id = e.id
                 LEFT JOIN customers c ON c.id = e.customer_id
                 WHERE e.id = ?
                 """,
@@ -1810,6 +1964,8 @@ class Database:
 
     def _email_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        if "_stored_body_html" in d:
+            d["body_html"] = str(d.pop("_stored_body_html") or d.get("body_html") or "")
         d["recipients"] = json.loads(d.get("recipients_json") or '{"to":[],"cc":[]}')
         d["extracted_refs"] = json.loads(d.get("extracted_refs_json") or "[]")
         d["department"] = str(d.get("department") or d.get("customer_default_department") or "")
@@ -2108,13 +2264,44 @@ class Database:
             clauses.append("e.received_at <= ?")
             params.append(s_to)
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         scope = (search_scope or "all").strip().lower()
-        need_att_text = bool(search_query.strip()) and scope in ("all", "attachment")
-        att_cols = (
-            """,
-                   (SELECT GROUP_CONCAT(a.filename, ' ') FROM attachments a WHERE a.email_id = e.id AND a.is_inline_noise = 0) AS _att_names,
-                   (SELECT GROUP_CONCAT(a.extracted_text, '\n') FROM attachments a WHERE a.email_id = e.id AND a.extracted_text != '') AS _att_texts"""
+        word_tokens = _parse_search_tokens(search_query) if search_query.strip() else []
+        esi_join = ""
+        if word_tokens:
+            esi_join = "LEFT JOIN email_search_index esi ON esi.email_id = e.id"
+            esi_col = {
+                "subject": "esi.fold_subject",
+                "body": "esi.fold_body",
+                "attachment": "esi.fold_att",
+            }.get(scope, "esi.fold_all")
+            for tok in word_tokens:
+                tf = _fold_vi_text(tok)
+                if not tf:
+                    continue
+                esc = tf.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like_pat = f"%{esc}%"
+                if scope == "all":
+                    clauses.append(
+                        f"(esi.email_id IS NULL OR {esi_col} LIKE ? ESCAPE '\\' OR lower(COALESCE(c.display_name, '')) LIKE ? ESCAPE '\\' OR lower(COALESCE(e.department, '')) LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like_pat, like_pat, like_pat])
+                else:
+                    clauses.append(f"(esi.email_id IS NULL OR {esi_col} LIKE ? ESCAPE '\\')")
+                    params.append(like_pat)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        need_att_text = bool(word_tokens) and scope in ("all", "attachment")
+        att_cols = ", att_agg._att_names, att_agg._att_texts" if need_att_text else ""
+        att_join = (
+            """
+            LEFT JOIN (
+                SELECT email_id,
+                       GROUP_CONCAT(CASE WHEN is_inline_noise = 0 THEN filename ELSE NULL END, ' ') AS _att_names,
+                       GROUP_CONCAT(NULLIF(extracted_text, ''), char(10)) AS _att_texts
+                FROM attachments
+                GROUP BY email_id
+            ) att_agg ON att_agg.email_id = e.id
+            """
             if need_att_text
             else ""
         )
@@ -2125,6 +2312,8 @@ class Database:
                    c.default_department AS customer_default_department{att_cols}
             FROM emails e
             LEFT JOIN customers c ON c.id = e.customer_id
+            {esi_join}
+            {att_join}
             {where}
             ORDER BY e.received_at DESC
             LIMIT ? OFFSET ?
@@ -2249,16 +2438,27 @@ class Database:
         return out
 
     def list_emails_needing_hydration(self, since_iso: str, limit: int = 50) -> list[dict[str, Any]]:
-        since_utc = normalize_iso_utc(since_iso)
+        since_utc = normalize_iso_utc(since_iso) if since_iso else ""
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM emails
-                WHERE body_status = 'preview_only' AND received_at >= ?
-                ORDER BY received_at DESC LIMIT ?
-                """,
-                (since_utc, limit),
-            ).fetchall()
+            if since_utc:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM emails
+                    WHERE body_status = 'preview_only' AND received_at >= ?
+                    ORDER BY received_at DESC LIMIT ?
+                    """,
+                    (since_utc, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM emails
+                    WHERE body_status = 'preview_only'
+                      AND connector_type IN ('imap_direct', 'graph_oauth')
+                    ORDER BY received_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             return [self._email_row_to_dict(r) for r in rows]
 
     def list_emails_needing_analysis(self, since_iso: str, limit: int = 30) -> list[dict[str, Any]]:

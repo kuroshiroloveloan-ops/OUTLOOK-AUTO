@@ -54,6 +54,9 @@
     assignTargetEmailIds: [],
     starredGroupBy: 'customer',
     starredSubjectFilter: '',
+    previewAttId: null,
+    previewPayload: null,
+    previewPdfShowText: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -862,8 +865,18 @@
 
       const body = mkEl('div', 'mail-row-body');
       const top = mkEl('div', 'mail-row-top');
-      top.append(mkEl('div', 'mail-sender', a.customer_name), mkEl('div', 'mail-time', fmtBytes(a.size_bytes)));
-      const fname = mkEl('div', 'mail-subject', a.filename);
+      const rightMeta = mkEl('div', 'chip-row');
+      const btnQuickPrev = mkEl('button', 'btn btn-xs', 'Xem nhanh');
+      btnQuickPrev.type = 'button';
+      btnQuickPrev.title = `Xem nhanh nội dung tệp ${a.filename} ngay trên App`;
+      btnQuickPrev.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openAttachmentPreview(a.id, a.filename);
+      });
+      rightMeta.append(btnQuickPrev, mkEl('span', 'mail-time', fmtBytes(a.size_bytes)));
+      top.append(mkEl('div', 'mail-sender', a.customer_name), rightMeta);
+      const fname = mkEl('div', 'mail-subject');
+      appendHighlightedText(fname, a.filename, state.searchQuery);
       const subj = mkEl('div', 'mail-summary', `${fmtDate(a.email_received_at)} • ${a.email_subject || ''}`);
       body.append(top, fname, subj);
       row.append(chk, body);
@@ -1129,8 +1142,10 @@
       const pillsBox = document.getElementById('quickAttPills');
       pillsBox.replaceChildren();
       for (const previewAtt of sortedAtts.slice(0, 3)) {
-        const p = mkEl('span', 'quick-att-pill', previewAtt.filename);
-        p.title = `${previewAtt.filename} (${fmtBytes(previewAtt.size_bytes)})`;
+        const p = mkEl('button', 'quick-att-pill clickable', `👁 ${previewAtt.filename}`);
+        p.type = 'button';
+        p.title = `Bấm để xem nhanh ${previewAtt.filename} (${fmtBytes(previewAtt.size_bytes)}) ngay trên App`;
+        p.addEventListener('click', () => openAttachmentPreview(previewAtt.id, previewAtt.filename));
         pillsBox.appendChild(p);
       }
       if (sortedAtts.length > 3) {
@@ -1173,7 +1188,18 @@
         nameEl.title = a.filename;
         nameEl.style.cssText = 'font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
         lbl.append(chk, extBadge, nameEl);
-        item.append(lbl, mkEl('span', 'helper-text', fmtBytes(a.size_bytes)));
+
+        const rightActions = mkEl('div', 'chip-row');
+        rightActions.style.flexShrink = '0';
+        const btnPrev = mkEl('button', 'btn btn-xs', 'Xem');
+        btnPrev.type = 'button';
+        btnPrev.title = `Xem nhanh ${a.filename} ngay trên App không cần tải về`;
+        btnPrev.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openAttachmentPreview(a.id, a.filename);
+        });
+        rightActions.append(mkEl('span', 'helper-text', fmtBytes(a.size_bytes)), btnPrev);
+        item.append(lbl, rightActions);
         attList.appendChild(item);
       }
     }
@@ -1898,13 +1924,207 @@
     refreshCenterPane();
   });
 
+  // ---------------- In-App Attachment Quick Preview & Pro Keyboard Shortcuts ----------------
+  function renderSpreadsheetPreviewTable(sheet) {
+    const wrap = mkEl('div', 'preview-sheet-wrap');
+    const tbl = mkEl('table', 'preview-sheet-table');
+    const rows = (sheet && sheet.rows) || [];
+    if (!rows.length) {
+      wrap.appendChild(mkEl('div', 'empty-state', 'Sheet này không có dữ liệu.'));
+      return wrap;
+    }
+    const maxCols = rows.reduce((acc, r) => Math.max(acc, r.length), 1);
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    headTr.appendChild(mkEl('th', 'row-num-cell', '#'));
+    const firstRow = rows[0] || [];
+    for (let c = 0; c < maxCols; c += 1) {
+      const th = document.createElement('th');
+      appendHighlightedText(th, firstRow[c] || `Cột ${c + 1}`, state.searchQuery);
+      headTr.appendChild(th);
+    }
+    thead.appendChild(headTr);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (let rIdx = 1; rIdx < rows.length; rIdx += 1) {
+      const tr = document.createElement('tr');
+      tr.appendChild(mkEl('td', 'row-num-cell', String(rIdx)));
+      const rVals = rows[rIdx] || [];
+      for (let c = 0; c < maxCols; c += 1) {
+        const td = document.createElement('td');
+        appendHighlightedText(td, rVals[c] || '', state.searchQuery);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    return wrap;
+  }
+
+  function renderCurrentAttachmentPreviewBody() {
+    const data = state.previewPayload;
+    const body = document.getElementById('attPreviewBody');
+    const tabsBar = document.getElementById('attPreviewSheetTabs');
+    const btnPdfMode = document.getElementById('btnTogglePdfTextMode');
+    body.replaceChildren();
+    tabsBar.replaceChildren();
+    tabsBar.classList.add('hidden');
+    btnPdfMode.classList.add('hidden');
+    if (!data) return;
+
+    const kind = data.preview_kind;
+    if (kind === 'spreadsheet') {
+      const sheets = data.sheets || [];
+      let activeIdx = 0;
+      const drawSheet = (idx) => {
+        activeIdx = idx;
+        for (const [i, b] of Array.from(tabsBar.children).entries()) {
+          b.classList.toggle('active', i === activeIdx);
+        }
+        body.replaceChildren(renderSpreadsheetPreviewTable(sheets[activeIdx]));
+      };
+      if (sheets.length > 1) {
+        tabsBar.classList.remove('hidden');
+        sheets.forEach((sh, i) => {
+          const tab = mkEl('button', 'seg-pill' + (i === 0 ? ' active' : ''), `${sh.name} (${(sh.rows || []).length} dòng)`);
+          tab.type = 'button';
+          tab.addEventListener('click', () => drawSheet(i));
+          tabsBar.appendChild(tab);
+        });
+      }
+      drawSheet(0);
+      return;
+    }
+
+    if (kind === 'pdf') {
+      if (data.text) {
+        btnPdfMode.classList.remove('hidden');
+        btnPdfMode.textContent = state.previewPdfShowText ? 'Xem bản PDF gốc' : 'Xem Chữ trích xuất';
+      }
+      if (state.previewPdfShowText && data.text) {
+        const pre = mkEl('pre', 'preview-text-box');
+        appendHighlightedText(pre, data.text, state.searchQuery);
+        body.appendChild(pre);
+      } else {
+        const frame = mkEl('iframe', 'preview-pdf-frame');
+        frame.src = data.raw_url;
+        frame.title = data.filename || 'PDF Preview';
+        body.appendChild(frame);
+      }
+      return;
+    }
+
+    if (kind === 'image') {
+      const wrap = mkEl('div', 'preview-img-wrap');
+      const img = document.createElement('img');
+      img.src = data.raw_url;
+      img.alt = data.filename || '';
+      wrap.appendChild(img);
+      body.appendChild(wrap);
+      return;
+    }
+
+    if (kind === 'text' && data.text) {
+      const pre = mkEl('pre', 'preview-text-box');
+      appendHighlightedText(pre, data.text, state.searchQuery);
+      body.appendChild(pre);
+      return;
+    }
+
+    body.appendChild(
+      mkEl(
+        'div',
+        'empty-state',
+        'Định dạng tệp này không hỗ trợ xem trực tiếp trong khung đọc. Bấm "Tải file về máy" ở góc trên để lưu và mở bằng phần mềm chuyên dụng.'
+      )
+    );
+  }
+
+  async function openAttachmentPreview(attachmentId, filenameHint = '') {
+    state.previewAttId = Number(attachmentId);
+    state.previewPayload = null;
+    state.previewPdfShowText = false;
+
+    const dlg = document.getElementById('attachmentPreviewDialog');
+    document.getElementById('attPreviewDialogTitle').textContent = filenameHint || 'Đang tải bản xem nhanh...';
+    document.getElementById('attPreviewSubtitle').textContent = 'Đang trích xuất nội dung tệp đính kèm...';
+    document.getElementById('attPreviewSheetTabs').classList.add('hidden');
+    document.getElementById('btnTogglePdfTextMode').classList.add('hidden');
+    document.getElementById('attPreviewBody').replaceChildren(
+      mkEl('div', 'empty-state', 'Đang nạp nội dung xem nhanh...')
+    );
+    if (!dlg.open) dlg.showModal();
+
+    try {
+      const res = await api(`/api/attachments/${attachmentId}/preview`);
+      state.previewPayload = res;
+      document.getElementById('attPreviewDialogTitle').textContent = res.filename || filenameHint || 'Xem tệp đính kèm';
+      const subParts = [];
+      if (res.size_bytes) subParts.push(fmtBytes(res.size_bytes));
+      if (res.customer_name) subParts.push(res.customer_name);
+      if (res.email_subject) subParts.push(res.email_subject);
+      document.getElementById('attPreviewSubtitle').textContent = subParts.join(' • ');
+      renderCurrentAttachmentPreviewBody();
+    } catch (err) {
+      document.getElementById('attPreviewBody').replaceChildren(
+        mkEl('div', 'empty-state', `Không thể xem nhanh tệp này: ${err.message}`)
+      );
+    }
+  }
+
+  document.getElementById('btnTogglePdfTextMode').addEventListener('click', () => {
+    state.previewPdfShowText = !state.previewPdfShowText;
+    renderCurrentAttachmentPreviewBody();
+  });
+
+  document.getElementById('btnDownloadFromPreview').addEventListener('click', () => {
+    if (!state.previewAttId) return;
+    document.getElementById('attachmentPreviewDialog').close();
+    openDownloadModal({ mode: 'attachments', attachmentIds: [state.previewAttId] });
+  });
+
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       document.getElementById('globalSearchInput').focus();
-    } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'n' || (e.shiftKey && e.key.toLowerCase() === 'm'))) {
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'n' || (e.shiftKey && e.key.toLowerCase() === 'm'))) {
       e.preventDefault();
       openComposeModal({ mode: 'new' });
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector('dialog[open]')) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (document.activeElement && document.activeElement.isContentEditable)) {
+      return;
+    }
+    const key = e.key;
+    if (key === '/') {
+      e.preventDefault();
+      document.getElementById('globalSearchInput').focus();
+    } else if ((key === 'ArrowDown' || key.toLowerCase() === 'j') && state.emails.length && !['tasks_board', 'appointments', 'attachments_gallery'].includes(state.view)) {
+      e.preventDefault();
+      const idx = state.emails.findIndex((m) => m.id === state.selectedEmailId);
+      const nextIdx = idx < 0 ? 0 : Math.min(state.emails.length - 1, idx + 1);
+      selectEmail(state.emails[nextIdx].id, state.detailTab);
+    } else if ((key === 'ArrowUp' || key.toLowerCase() === 'k') && state.emails.length && !['tasks_board', 'appointments', 'attachments_gallery'].includes(state.view)) {
+      e.preventDefault();
+      const idx = state.emails.findIndex((m) => m.id === state.selectedEmailId);
+      const prevIdx = idx <= 0 ? 0 : idx - 1;
+      selectEmail(state.emails[prevIdx].id, state.detailTab);
+    } else if (key.toLowerCase() === 's' && state.currentEmail) {
+      e.preventDefault();
+      toggleEmailStar(state.currentEmail.id, !Boolean(state.currentEmail.is_starred), false);
+    } else if (key.toLowerCase() === 'e' && state.selectedEmailId) {
+      e.preventDefault();
+      document.getElementById('btnMarkEmailHandled').click();
+    } else if (key.toLowerCase() === 'r' && state.currentEmail) {
+      e.preventDefault();
+      document.getElementById('btnComposeReply').click();
     }
   });
 

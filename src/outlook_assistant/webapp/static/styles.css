@@ -961,6 +961,133 @@ mark.owa-hl {
   border-radius: 2px;
 }
 
+/* In-App Attachment Quick Preview Modal */
+.att-preview-dialog {
+  max-width: 1080px;
+  width: calc(100% - 28px);
+  height: calc(100vh - 44px);
+  max-height: calc(100vh - 44px);
+}
+
+.att-preview-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.att-sheet-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface-alt);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.att-preview-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--color-surface-alt);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-sheet-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.preview-sheet-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.preview-sheet-table th,
+.preview-sheet-table td {
+  border: 1px solid var(--color-border);
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+  max-width: 340px;
+  word-break: break-word;
+}
+
+.preview-sheet-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--color-surface-alt);
+  font-weight: 700;
+  color: var(--color-fg);
+}
+
+.preview-sheet-table .row-num-cell {
+  width: 36px;
+  text-align: right;
+  color: var(--color-muted);
+  background: var(--color-surface-alt);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.preview-pdf-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 480px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+}
+
+.preview-img-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+
+.preview-img-wrap img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.preview-text-box {
+  flex: 1;
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+}
+
+.quick-att-pill.clickable:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+  background: var(--color-primary-soft);
+}
+
 .batch-bar {
   background: var(--color-primary);
   color: #ffffff;

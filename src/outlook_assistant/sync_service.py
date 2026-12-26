@@ -202,11 +202,14 @@ class SyncService:
                 except Exception as exc:
                     errors.append(f"{f.get('folder_path')}: {exc}")
 
-            # Tier 2a: Non-AI Detail Hydration (default 90 days)
+            # Tier 2a: Non-AI Detail Hydration (default 90 days; plus progressive archive hydration on idle cycles for IMAP/Graph)
             hydration_cutoff = (now - timedelta(days=max(1, int(settings.detail_hydration_days)))).isoformat(
                 timespec="seconds"
             )
             to_hydrate = self.db.list_emails_needing_hydration(hydration_cutoff, limit=60)
+            if not to_hydrate and headers_synced == 0:
+                to_hydrate = self.db.list_emails_needing_hydration("", limit=25)
+
             for em in to_hydrate:
                 acc = accounts.get(int(em["account_id"]))
                 conn = self.get_connector_for_account(acc)
@@ -223,6 +226,31 @@ class SyncService:
                     continue
                 self._persist_hydrated_detail(int(em["id"]), detail, settings)
                 details_hydrated += 1
+
+            # Backfill extracted text for newly supported formats (.xls, .pptx, .xml, .eml, .msg) on idle cycles
+            if headers_synced == 0:
+                with self.db._lock:
+                    backfill_eids = [
+                        int(r["email_id"])
+                        for r in self.db._conn.execute(
+                            """
+                            SELECT DISTINCT a.email_id
+                            FROM attachments a
+                            JOIN emails e ON e.id = a.email_id
+                            WHERE a.is_inline_noise = 0
+                              AND a.extracted_text = ''
+                              AND lower(a.ext) IN ('.xls', '.pptx', '.xml', '.eml', '.msg')
+                              AND e.connector_type IN ('imap_direct', 'graph_oauth', 'file_import')
+                            ORDER BY a.email_id DESC
+                            LIMIT 12
+                            """
+                        ).fetchall()
+                    ]
+                for bf_eid in backfill_eids:
+                    bf_em = self.db.get_email(bf_eid)
+                    if bf_em:
+                        bf_conn = self.get_connector_for_account(accounts.get(int(bf_em["account_id"])))
+                        self._extract_attachments_text_for_email(bf_em, bf_conn)
 
             # Tier 2b: Attachment Text + AI / Offline Analysis (default 7 days)
             ai_cutoff = (now - timedelta(days=max(1, int(settings.ai_scan_days)))).isoformat(timespec="seconds")
@@ -765,6 +793,51 @@ class SyncService:
             errors=errors,
             target_dir=str(target_dir),
         )
+
+    def load_attachment_bytes(self, attachment_id: int) -> tuple[dict[str, Any], bytes]:
+        rows = self.db.get_attachments_by_ids([attachment_id])
+        if not rows:
+            raise FileNotFoundError("Không tìm thấy tệp đính kèm.")
+        r = rows[0]
+        fname = str(r.get("filename") or "attachment.bin")
+        ext = Path(fname).suffix.lower() or str(r.get("ext") or "").lower()
+        temp_dir = self.data_dir / "temp_extract"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dest = resolve_collision_safe_path(temp_dir, f"preview_{attachment_id}_{sanitize_windows_filename(fname)}")
+
+        raw_meta = json.loads(r.get("raw_meta_json") or "{}")
+        source_path = str(raw_meta.get("source_path") or "")
+        accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=False)}
+
+        try:
+            if source_path and Path(source_path).is_file():
+                sp = Path(source_path)
+                if sp.suffix.lower() == ".eml":
+                    save_attachment_from_eml(sp, int(r["att_index"]), tmp_dest)
+                elif sp.suffix.lower() == ".msg":
+                    save_attachment_from_msg(sp, int(r["att_index"]), tmp_dest)
+                else:
+                    raise RuntimeError("Định dạng tệp nguồn không hỗ trợ.")
+            else:
+                conn = self.get_connector_for_account(accounts.get(int(r["account_id"])))
+                if conn is None:
+                    raise RuntimeError("Không tìm thấy kết nối hộp thư để đọc tệp đính kèm.")
+                conn.save_attachment_to(r, int(r["att_index"]), tmp_dest)
+
+            if not tmp_dest.is_file():
+                raise FileNotFoundError("Không thể trích xuất dữ liệu tệp đính kèm.")
+
+            if ext in SUPPORTED_DOC_EXTS and not str(r.get("extracted_text") or "").strip():
+                from outlook_assistant.attachment_reader import extract_text_from_file
+
+                extracted = extract_text_from_file(tmp_dest, max_chars=8000)
+                if extracted:
+                    self.db.update_attachment_extracted_text(int(r["email_id"]), int(r["att_index"]), extracted)
+                    r["extracted_text"] = extracted
+
+            return (r, tmp_dest.read_bytes())
+        finally:
+            tmp_dest.unlink(missing_ok=True)
 
     def manual_export_emails(
         self,

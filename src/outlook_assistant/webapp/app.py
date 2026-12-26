@@ -12,7 +12,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from outlook_assistant.analyzer import detect_best_gemini_model
@@ -82,6 +82,12 @@ def create_app(
     resolved_static.mkdir(parents=True, exist_ok=True)
 
     db = Database(data_dir / "assistant.db")
+    if db.get_meta("reapplied_ext_priority_v2") != "1":
+        s_boot = load_settings(data_dir)
+        reapply_all_classification_rules(db, s_boot.my_emails, s_boot.internal_domains)
+        recompute_thread_states_and_sla_tasks(db, s_boot)
+        db.set_meta("reapplied_ext_priority_v2", "1")
+
     bus = EventBus()
 
     sync_service = SyncService(
@@ -685,6 +691,74 @@ def create_app(
             email_ids=eids,
         )
         return {"ok": True, "attachments": atts}
+
+    @app.get("/api/attachments/{attachment_id}/raw")
+    def api_get_attachment_raw(attachment_id: int) -> Response:
+        try:
+            row, raw_bytes = sync_service.load_attachment_bytes(attachment_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(400, f"Không thể đọc file đính kèm: {exc}") from exc
+
+        fname = str(row.get("filename") or "attachment.bin")
+        ext = Path(fname).suffix.lower()
+        safe_inline_mimes = {
+            ".pdf": "application/pdf",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".bmp": "image/bmp",
+        }
+        ascii_name = re.sub(r"[^a-zA-Z0-9._\- ]", "_", fname) or "attachment"
+        if ext in safe_inline_mimes:
+            media_type = safe_inline_mimes[ext]
+            disp = f'inline; filename="{ascii_name}"'
+        else:
+            media_type = "application/octet-stream"
+            disp = f'attachment; filename="{ascii_name}"'
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": disp,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/api/attachments/{attachment_id}/preview")
+    def api_preview_attachment(attachment_id: int) -> dict[str, Any]:
+        from outlook_assistant.attachment_reader import build_attachment_preview_payload
+        import uuid
+
+        try:
+            row, raw_bytes = sync_service.load_attachment_bytes(attachment_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(400, f"Không thể xem nhanh file đính kèm: {exc}") from exc
+
+        fname = str(row.get("filename") or "attachment.bin")
+        ext = Path(fname).suffix.lower()
+        temp_dir = data_dir / "temp_extract"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = temp_dir / f"prev_{uuid.uuid4().hex}{ext}"
+        try:
+            tmp_file.write_bytes(raw_bytes)
+            payload = build_attachment_preview_payload(
+                file_path=tmp_file,
+                filename=fname,
+                raw_url=f"/api/attachments/{attachment_id}/raw",
+            )
+            payload["attachment_id"] = attachment_id
+            payload["size_bytes"] = len(raw_bytes)
+            payload["customer_name"] = row.get("customer_name") or ""
+            payload["email_subject"] = row.get("email_subject") or ""
+            return payload
+        finally:
+            tmp_file.unlink(missing_ok=True)
 
     @app.post("/api/attachments/download")
     def api_download_attachments(payload: dict[str, Any]) -> dict[str, Any]:
