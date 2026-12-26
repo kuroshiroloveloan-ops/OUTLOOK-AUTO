@@ -146,7 +146,7 @@
 
         <div class="sidebar-section" style="padding-bottom: 4px;">
           <div class="sidebar-heading">
-            <span>Đơn Vị &amp; Bộ Phận (<span id="cntCustomers">0</span>)</span>
+            <span style="white-space:nowrap;">Đơn Vị (<span id="cntCustomers">0</span>)</span>
             <button type="button" class="btn btn-sm" id="btnManageCustomer" style="height:22px;padding:0 6px;font-size:11px;">+ Quy tắc / BP</button>
           </div>
           <div class="dir-type-tabs" id="directoryTypeTabs" role="tablist" aria-label="Phân nhóm Khách hàng, Nhà cung cấp và Nội bộ">
@@ -652,7 +652,7 @@
   </dialog>
 
   <!-- 4. Organization (Customer / Supplier / Internal), Department Rules & Merge Dialog -->
-  <dialog id="customerDialog" closedby="any" aria-labelledby="customerDialogTitle">
+  <dialog id="customerDialog" closedby="any" aria-labelledby="customerDialogTitle" style="max-width:860px;">
     <div class="dialog-header">
       <h1 id="customerDialogTitle">Quy Tắc Phân Loại Khách Hàng • Nhà Cung Cấp • Nội Bộ &amp; Bộ Phận</h1>
       <button type="button" class="btn btn-sm" data-close-dialog="customerDialog">Đóng</button>
@@ -665,9 +665,9 @@
             <div class="field">
               <label for="custTargetSelect">Đơn vị đang chọn</label>
               <select id="custTargetSelect"></select>
-              <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
-                <span class="helper-text">Loại đơn vị này:</span>
-                <select id="editSelectedCustType" style="height:26px;padding:0 6px;font-size:12px;border-radius:5px;border:1px solid var(--color-border);">
+              <div style="display:flex;gap:6px;margin-top:4px;align-items:center;min-width:0;">
+                <span class="helper-text" style="flex-shrink:0;">Loại đơn vị này:</span>
+                <select id="editSelectedCustType" style="height:28px;padding:0 8px;font-size:12px;border-radius:5px;border:1px solid var(--color-border);flex:1;min-width:0;">
                   <option value="customer">Khách hàng</option>
                   <option value="supplier">Nhà cung cấp / Forwarder</option>
                   <option value="internal">Nội bộ công ty</option>
@@ -676,16 +676,16 @@
             </div>
             <div class="field">
               <label for="newCustNameInput">Hoặc tạo Đơn vị mới</label>
-              <div style="display:flex;gap:5px;margin-bottom:5px;">
-                <select id="newCustTypeSelect" style="width:132px;padding:6px;">
+              <div style="display:flex;gap:6px;margin-bottom:5px;min-width:0;">
+                <select id="newCustTypeSelect" style="width:126px;padding:6px 8px;flex-shrink:0;">
                   <option value="customer">Khách hàng</option>
                   <option value="supplier">Nhà cung cấp</option>
                   <option value="internal">Nội bộ công ty</option>
                 </select>
-                <input type="text" id="newCustNameInput" placeholder="Tên đơn vị (VD: DHSLOGISTICS)" style="flex:1;">
+                <input type="text" id="newCustNameInput" placeholder="Tên đơn vị (VD: DHSLOGISTICS)" style="flex:1;min-width:0;">
               </div>
-              <div style="display:flex;gap:5px;">
-                <input type="text" id="newCustDomainInput" placeholder="Tên miền @ (tùy chọn, VD: dhslogistics.vn)" style="flex:1;">
+              <div style="display:flex;gap:6px;min-width:0;">
+                <input type="text" id="newCustDomainInput" placeholder="Tên miền @ (VD: dhslogistics.vn)" style="flex:1;min-width:0;">
                 <button type="button" class="btn btn-sm btn-primary" id="btnCreateCustomer">Tạo đơn vị</button>
               </div>
             </div>

@@ -297,6 +297,18 @@
     document.getElementById('cntCustomers').textContent = String(
       state.entityTypeFilter === 'all' ? state.customers.length : visibleTotal
     );
+
+    if (!wrap.childElementCount) {
+      let hint = 'Không có đơn vị khớp bộ lọc.';
+      if (state.entityTypeFilter === 'supplier' && !q) {
+        hint = 'Chưa gắn đơn vị nào là NCC. Bấm "+ Quy tắc / BP" hoặc chọn 1 đơn vị để đổi sang Nhà cung cấp.';
+      } else if (state.entityTypeFilter === 'internal' && !q) {
+        hint = 'Đang lọc mail Nội bộ ở cột giữa. Bấm "+ Quy tắc / BP" nếu muốn tạo các Bộ phận nội bộ riêng.';
+      }
+      const note = mkEl('div', 'helper-text', hint);
+      note.style.padding = '8px 6px';
+      wrap.appendChild(note);
+    }
   }
 
   function renderCustomerContextBar() {
@@ -1903,7 +1915,10 @@
         const opt = document.createElement('option');
         opt.value = String(c.id);
         const tag = c.entity_type === 'supplier' ? '[NCC] ' : (c.entity_type === 'internal' ? '[Nội bộ] ' : '[Khách] ');
-        opt.textContent = `${tag}${c.display_name} (${c.email_count || 0} mail)`;
+        const rawName = String(c.display_name || '');
+        const shortName = rawName.length > 42 ? rawName.slice(0, 41) + '…' : rawName;
+        opt.textContent = `${tag}${shortName} (${c.email_count || 0} mail)`;
+        opt.title = `${tag}${rawName} (${c.email_count || 0} mail)`;
         sel.appendChild(opt);
       }
     }
@@ -2106,8 +2121,11 @@
       sel.replaceChildren(defOpt);
       for (const g of state.contactGroups) {
         const cnt = (g.members || []).length;
-        const suffix = cnt > 0 ? ` (${cnt} email)` : ' (Chưa nạp email thành viên)';
-        const opt = mkEl('option', '', `${g.group_name}${suffix}`);
+        const suffix = cnt > 0 ? ` (${cnt} email)` : ' (Chưa nạp thành viên)';
+        const rawGName = String(g.group_name || '');
+        const shortGName = rawGName.length > 42 ? rawGName.slice(0, 41) + '…' : rawGName;
+        const opt = mkEl('option', '', `${shortGName}${suffix}`);
+        opt.title = `${rawGName}${suffix}`;
         opt.value = String(g.id);
         sel.appendChild(opt);
       }

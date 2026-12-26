@@ -134,6 +134,8 @@ def test_modern_web_ui_assets_dialogs_sandbox_and_tray_icon(tmp_path: Path) -> N
     assert css_resp.status_code == 200
     assert "dialog:modal" in css_resp.text
     assert "overscroll-behavior: contain" in css_resp.text
+    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)" in css_resp.text
+    assert "overflow-x: hidden" in css_resp.text
     assert "--color-primary" in css_resp.text
 
     js_resp = client.get("/static/app.js")
