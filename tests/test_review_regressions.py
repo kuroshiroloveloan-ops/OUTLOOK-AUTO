@@ -3009,6 +3009,54 @@ def test_fast_email_click_skips_false_alt_cid_refetch_and_streams_body_html(tmp_
     assert "/body-html" in js_txt
 
 
+def test_compact_right_detail_pane_maximizes_email_reading_space(tmp_path: Path) -> None:
+    save_settings(tmp_path, AppSettings(onboarding_completed=True, my_emails=["sales3@firm.vn"]))
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+
+    html_txt = client.get("/").text
+    css_txt = client.get("/static/styles.css").text
+    js_txt = client.get("/static/app.js").text
+
+    # 1. Secondary mail actions are tucked into floating #detailMoreActionsPopover (collapsed by default)
+    assert 'id="btnToggleDetailMoreActions"' in html_txt
+    assert 'id="detailMoreActionsPopover"' in html_txt
+    more_idx = html_txt.index('id="detailMoreActionsPopover"')
+    more_tag_start = html_txt.rfind("<", 0, more_idx)
+    more_tag_end = html_txt.find(">", more_idx)
+    assert "hidden" in html_txt[more_tag_start:more_tag_end]
+    more_block = html_txt[more_tag_start : more_tag_start + 2600]
+    for sec_btn_id in (
+        'id="btnStarEntireThread"',
+        'id="btnAssignSingleThread"',
+        'id="btnQuickClassifySender"',
+        'id="btnOpenOriginalOutlook"',
+        'id="btnExportSingleMail"',
+        'id="btnReanalyzeSingle"',
+    ):
+        assert sec_btn_id in more_block
+
+    # 2. AI summary strip is collapsed by default behind #btnToggleAiSummary, and reader focus toggle exists
+    assert 'id="btnToggleAiSummary"' in html_txt
+    assert 'id="btnToggleCompactReader"' in html_txt
+    ai_idx = html_txt.index('id="detailAiBox"')
+    ai_tag_start = html_txt.rfind("<", 0, ai_idx)
+    ai_tag_end = html_txt.find(">", ai_idx)
+    assert "hidden" in html_txt[ai_tag_start:ai_tag_end]
+
+    # 3. Tabs + inline thread stepper share a single compact bar (.detail-nav-bar) and popovers float via position: absolute
+    assert "detail-nav-bar" in html_txt
+    assert ".detail-more-popover" in css_txt
+    assert "position: absolute" in css_txt
+    assert ".reader-focus-mode" in css_txt
+
+    # 4. #quickAttStrip in reading view is hidden when an email only has inline signature/embedded images
+    assert "isInlineEmbeddedImage" in js_txt
+    assert "quickVisibleAtts.length === 0" in js_txt
+    assert "reader-focus-mode" in js_txt
+
+
+
 
 
 

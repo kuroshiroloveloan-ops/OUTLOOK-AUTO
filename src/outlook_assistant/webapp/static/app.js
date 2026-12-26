@@ -63,6 +63,10 @@
     emailDetailCache: new Map(),
     threadCardsDirty: false,
     attGridDirty: false,
+    detailMoreOpen: false,
+    threadStepPopoverOpen: false,
+    aiSummaryOpen: false,
+    readerFocusMode: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -200,6 +204,14 @@
     if (DOC_EXTS.has(ext)) return true;
     if (!ext && /\.(pdf|xlsx?|xlsm|csv|docx?|pptx?|zip|rar|7z|txt|eml|msg)$/i.test(att.filename || '')) return true;
     return !IMG_EXTS.has(ext) && !/\.(png|jpe?g|gif|bmp|webp)$/i.test(att.filename || '');
+  }
+
+  function isInlineEmbeddedImage(att) {
+    if (!att) return false;
+    if (att.is_inline_noise) return true;
+    if (isDocAttachment(att)) return false;
+    if (String(att.content_id || '').trim()) return true;
+    return /^image\d{2,4}\.(png|jpe?g|gif|bmp|webp)$/i.test(String(att.filename || '').trim());
   }
 
   function getExtBadgeLabel(att) {
@@ -462,6 +474,54 @@
     const pop = document.getElementById('advEmailFiltersPanel');
     if (pop) pop.classList.toggle('hidden', !state.advFiltersOpen);
     updateAdvFilterIndicator();
+  }
+
+  function setDetailMoreActionsOpen(nextOpen) {
+    state.detailMoreOpen = Boolean(nextOpen);
+    const pop = document.getElementById('detailMoreActionsPopover');
+    const btn = document.getElementById('btnToggleDetailMoreActions');
+    if (pop) pop.classList.toggle('hidden', !state.detailMoreOpen);
+    if (btn) {
+      btn.textContent = state.detailMoreOpen ? 'Thao tác ▴' : 'Thao tác ▾';
+      btn.classList.toggle('is-active', state.detailMoreOpen);
+      btn.setAttribute('aria-expanded', state.detailMoreOpen ? 'true' : 'false');
+    }
+  }
+
+  function setThreadStepPopoverOpen(nextOpen) {
+    state.threadStepPopoverOpen = Boolean(nextOpen);
+    const pop = document.getElementById('threadStepPopover');
+    const btn = document.getElementById('threadPositionLabel');
+    if (pop) pop.classList.toggle('hidden', !state.threadStepPopoverOpen);
+    if (btn) {
+      btn.setAttribute('aria-expanded', state.threadStepPopoverOpen ? 'true' : 'false');
+    }
+  }
+
+  function setAiSummaryOpen(nextOpen) {
+    state.aiSummaryOpen = Boolean(nextOpen);
+    const box = document.getElementById('detailAiBox');
+    const btn = document.getElementById('btnToggleAiSummary');
+    if (box) box.classList.toggle('hidden', !state.aiSummaryOpen);
+    if (btn) {
+      const refCnt = ((state.currentEmail && state.currentEmail.extracted_refs) || []).length;
+      const suffix = refCnt > 0 ? ` (${refCnt})` : '';
+      btn.textContent = `Tóm tắt${suffix} ${state.aiSummaryOpen ? '▴' : '▾'}`;
+      btn.classList.toggle('is-active', state.aiSummaryOpen);
+      btn.setAttribute('aria-expanded', state.aiSummaryOpen ? 'true' : 'false');
+    }
+  }
+
+  function setReaderFocusMode(nextActive) {
+    state.readerFocusMode = Boolean(nextActive);
+    const wrap = document.getElementById('detailContentWrap');
+    const btn = document.getElementById('btnToggleCompactReader');
+    if (wrap) wrap.classList.toggle('reader-focus-mode', state.readerFocusMode);
+    if (btn) {
+      btn.textContent = state.readerFocusMode ? 'Thu nhỏ ▾' : '⤢ Đọc rộng';
+      btn.classList.toggle('is-active', state.readerFocusMode);
+      btn.setAttribute('aria-pressed', state.readerFocusMode ? 'true' : 'false');
+    }
   }
 
   function renderCustomerContextBar() {
@@ -1069,10 +1129,13 @@
 
     const bar = document.getElementById('threadTimelineBar');
     bar.classList.toggle('hidden', threadList.length <= 1);
+    if (threadList.length <= 1 && state.threadStepPopoverOpen) {
+      setThreadStepPopoverOpen(false);
+    }
 
     const curIdx = Math.max(0, threadList.findIndex((m) => m.id === em.id));
     if (threadList.length > 1) {
-      document.getElementById('threadPositionLabel').textContent = `Luồng ${curIdx + 1}/${threadList.length}`;
+      document.getElementById('threadPositionLabel').textContent = `Luồng ${curIdx + 1}/${threadList.length} ▾`;
       document.getElementById('btnPrevThreadMail').disabled = curIdx <= 0;
       document.getElementById('btnNextThreadMail').disabled = curIdx >= threadList.length - 1;
 
@@ -1082,15 +1145,18 @@
         const who = m.direction === 'outbound'
           ? 'Bạn'
           : (m.sender_name || (m.sender_email || '').split('@')[0] || 'Mail');
-        const shortWho = who.length > 14 ? who.slice(0, 13) + '…' : who;
+        const shortWho = who.length > 22 ? who.slice(0, 21) + '…' : who;
         const pill = mkEl(
           'button',
           'thread-step-pill' + (m.id === em.id ? ' active' : ''),
-          `#${idx + 1} ${shortWho} (${fmtDate(m.received_at).slice(-5)})`
+          `#${idx + 1} • ${shortWho} (${fmtDate(m.received_at)})`
         );
         pill.type = 'button';
         pill.title = `${m.sender_name || m.sender_email} • ${fmtDate(m.received_at)}\n${m.subject || ''}`;
-        pill.addEventListener('click', () => selectEmail(m.id, 'mail'));
+        pill.addEventListener('click', () => {
+          setThreadStepPopoverOpen(false);
+          selectEmail(m.id, 'mail');
+        });
         pillsWrap.appendChild(pill);
       });
     }
@@ -1213,14 +1279,15 @@
 
   function paintEmailHeaderAndMetaDom(em) {
     const subjEl = document.getElementById('detailSubject');
+    subjEl.classList.remove('is-expanded');
     subjEl.replaceChildren();
     appendHighlightedText(subjEl, em.subject || '(Không tiêu đề)', state.searchQuery);
-    subjEl.title = em.subject || '';
+    subjEl.title = `${em.subject || ''}\n(Bấm vào tiêu đề để mở rộng / thu gọn)`;
 
     const isEmStarred = Boolean(em.is_starred);
     const btnStarSingle = document.getElementById('btnToggleStarSingle');
     btnStarSingle.classList.toggle('is-starred-btn', isEmStarred);
-    document.getElementById('btnToggleStarSingleText').textContent = isEmStarred ? 'Đã gắn sao' : 'Gắn sao';
+    document.getElementById('btnToggleStarSingleText').textContent = isEmStarred ? 'Đã sao' : 'Sao';
 
     const badges = document.getElementById('detailBadges');
     badges.replaceChildren();
@@ -1237,39 +1304,43 @@
       badges.appendChild(mkEl('span', 'chip', 'Nội bộ công ty'));
     }
     if (em.department) badges.appendChild(mkEl('span', 'chip chip-dept', em.department));
-    if (em.reply_state === 'unreplied') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời khách'));
-    if (em.reply_state === 'waiting_reply') badges.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách phản hồi'));
+    if (em.reply_state === 'unreplied') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
+    if (em.reply_state === 'waiting_reply') badges.appendChild(mkEl('span', 'chip chip-warn', 'Chờ phản hồi'));
     if (em.reply_state === 'replied') badges.appendChild(mkEl('span', 'chip chip-ok', 'Đã phản hồi'));
-    if (em.ai_priority === 'urgent') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn cấp'));
+    if (em.ai_priority === 'urgent') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Khẩn'));
 
     const meta = document.getElementById('detailMetaGrid');
     meta.replaceChildren();
 
-    const line1 = mkEl('div', 'meta-line');
-    const senderWrap = mkEl('span');
+    const singleRow = mkEl('div', 'meta-single-row');
+    const peopleInline = mkEl('div', 'meta-people-inline');
     const senderDisplay = em.sender_name && em.sender_email && em.sender_name !== em.sender_email
       ? `${em.sender_name} <${em.sender_email}>`
       : (em.sender_email || em.sender_name || 'Không rõ');
-    senderWrap.append(mkEl('strong', '', 'Từ: '), document.createTextNode(senderDisplay));
-    line1.append(senderWrap, mkEl('span', 'mail-time', fmtDate(em.received_at)));
-    meta.appendChild(line1);
+    const fromSeg = mkEl('span', 'meta-from-seg');
+    fromSeg.title = `Từ: ${senderDisplay}`;
+    fromSeg.append(mkEl('strong', '', 'Từ: '), document.createTextNode(senderDisplay));
+    peopleInline.appendChild(fromSeg);
 
     const toList = ((em.recipients || {}).to || []).map((r) => r.email || r.name).filter(Boolean);
     const ccList = ((em.recipients || {}).cc || []).map((r) => r.email || r.name).filter(Boolean);
     const allRecips = [...toList, ...ccList];
+    let fullBox = null;
     if (allRecips.length > 0) {
-      const recLine = mkEl('div', 'meta-recips-line');
-      const shortPreview = allRecips.slice(0, 2).join(', ');
-      recLine.append(mkEl('strong', '', 'Đến: '), mkEl('span', '', shortPreview));
+      peopleInline.appendChild(mkEl('span', 'meta-arrow-sep', '→'));
+      const toSeg = mkEl('span', 'meta-to-seg');
+      toSeg.title = `Đến: ${allRecips.join(', ')}`;
+      toSeg.append(mkEl('strong', '', 'Đến: '), document.createTextNode(allRecips[0]));
+      peopleInline.appendChild(toSeg);
 
-      if (allRecips.length > 2 || ccList.length > 0) {
-        const extraCount = Math.max(0, allRecips.length - 2);
+      if (allRecips.length > 1 || ccList.length > 0) {
+        const extraCount = Math.max(0, allRecips.length - 1);
         const btnLabel = extraCount > 0
-          ? `+${extraCount} người nhận${ccList.length ? ' / CC' : ''} ▾`
-          : `Xem CC (${ccList.length}) ▾`;
+          ? `+${extraCount}${ccList.length ? ' / CC' : ''} ▾`
+          : `CC (${ccList.length}) ▾`;
         const expandBtn = mkEl('button', 'meta-expand-btn', btnLabel);
         expandBtn.type = 'button';
-        const fullBox = mkEl('div', 'meta-full-recips hidden');
+        fullBox = mkEl('div', 'meta-full-recips hidden');
         if (toList.length) {
           const toRow = mkEl('div');
           toRow.append(mkEl('strong', '', 'Người nhận: '), document.createTextNode(toList.join(', ')));
@@ -1280,19 +1351,21 @@
           ccRow.append(mkEl('strong', '', 'CC: '), document.createTextNode(ccList.join(', ')));
           fullBox.appendChild(ccRow);
         }
-        expandBtn.addEventListener('click', () => {
+        expandBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
           const isHidden = fullBox.classList.toggle('hidden');
           expandBtn.textContent = isHidden ? btnLabel : 'Thu gọn ▴';
         });
-        recLine.appendChild(expandBtn);
-        meta.append(recLine, fullBox);
-      } else {
-        meta.appendChild(recLine);
+        peopleInline.appendChild(expandBtn);
       }
     }
 
+    singleRow.append(peopleInline, mkEl('span', 'mail-time', fmtDate(em.received_at)));
+    meta.appendChild(singleRow);
+    if (fullBox) meta.appendChild(fullBox);
+
     document.getElementById('detailAiSummary').textContent =
-      em.ai_summary || em.preview_text || 'Bấm "Phân tích lại" để trích xuất tóm tắt & đầu việc cho email này.';
+      em.ai_summary || em.preview_text || 'Bấm "Thao tác ▾ → Phân tích lại AI" để trích xuất tóm tắt & đầu việc cho email này.';
   }
 
   function applyFullEmailDetailToInspector(em, forceReloadBody = false) {
@@ -1335,36 +1408,48 @@
 
     const docAtts = sortedAtts.filter(isDocAttachment);
     const imgAtts = sortedAtts.filter((a) => !isDocAttachment(a));
+    const quickVisibleAtts = nonNoiseAtts
+      .filter((a) => !isInlineEmbeddedImage(a))
+      .sort((a, b) => Number(isDocAttachment(b)) - Number(isDocAttachment(a)));
     document.getElementById('detailAttCount').textContent = String(sortedAtts.length);
 
     const defaultOnlyDocs = docAtts.length > 0 && imgAtts.length > 0;
+    const defaultQuickOnly = quickVisibleAtts.length > 0 && quickVisibleAtts.length < sortedAtts.length;
+    const quickIdSet = new Set(quickVisibleAtts.map((x) => x.id));
     for (const a of sortedAtts) {
-      const isDoc = isDocAttachment(a);
-      if (defaultOnlyDocs ? isDoc : true) {
+      const shouldCheck = defaultQuickOnly
+        ? quickIdSet.has(a.id)
+        : (defaultOnlyDocs ? isDocAttachment(a) : true);
+      if (shouldCheck) {
         state.checkedDetailAttIds.add(a.id);
       }
     }
 
+    // Only show #quickAttStrip in reading tab when real attached documents/files exist (never for image001.gif inline images!)
     const quickStrip = document.getElementById('quickAttStrip');
-    quickStrip.classList.toggle('hidden', sortedAtts.length === 0);
-    if (sortedAtts.length > 0) {
+    quickStrip.classList.toggle('hidden', quickVisibleAtts.length === 0);
+    if (quickVisibleAtts.length > 0) {
+      const qDocs = quickVisibleAtts.filter(isDocAttachment);
+      const qImgs = quickVisibleAtts.filter((a) => !isDocAttachment(a));
       const parts = [];
-      if (docAtts.length) parts.push(`${docAtts.length} tài liệu`);
-      if (imgAtts.length) parts.push(`${imgAtts.length} hình ảnh`);
-      document.getElementById('quickAttText').textContent = `${sortedAtts.length} đính kèm (${parts.join(' • ')})`;
+      if (qDocs.length) parts.push(`${qDocs.length} tài liệu`);
+      if (qImgs.length) parts.push(`${qImgs.length} ảnh`);
+      document.getElementById('quickAttText').textContent = `${quickVisibleAtts.length} tệp (${parts.join(' • ')})`;
       const pillsBox = document.getElementById('quickAttPills');
       pillsBox.replaceChildren();
-      for (const previewAtt of sortedAtts.slice(0, 3)) {
+      for (const previewAtt of quickVisibleAtts.slice(0, 3)) {
         const p = mkEl('button', 'quick-att-pill clickable', `👁 ${previewAtt.filename}`);
         p.type = 'button';
         p.title = `Bấm để xem nhanh ${previewAtt.filename} (${fmtBytes(previewAtt.size_bytes)}) ngay trên App`;
         p.addEventListener('click', () => openAttachmentPreview(previewAtt.id, previewAtt.filename));
         pillsBox.appendChild(p);
       }
-      if (sortedAtts.length > 3) {
-        pillsBox.appendChild(mkEl('span', 'helper-text', `+${sortedAtts.length - 3}`));
+      if (quickVisibleAtts.length > 3) {
+        pillsBox.appendChild(mkEl('span', 'helper-text', `+${quickVisibleAtts.length - 3}`));
       }
     }
+
+    setAiSummaryOpen(state.aiSummaryOpen);
 
     if (state.detailTab === 'files') {
       renderDetailAttachmentGridDom();
@@ -1381,7 +1466,7 @@
 
     const btnHandled = document.getElementById('btnMarkEmailHandled');
     const isFullyDone = Boolean(em.user_handled) && openTaskCnt === 0 && em.reply_state !== 'unreplied';
-    btnHandled.textContent = isFullyDone ? '✓ Đã hoàn tất' : '✓ Đã xử lý xong';
+    btnHandled.textContent = isFullyDone ? '✓ Đã xong' : '✓ Xong';
     btnHandled.classList.toggle('is-active', isFullyDone);
     document.getElementById('replyDraftInput').value = em.suggested_reply || '';
 
@@ -1403,6 +1488,8 @@
 
     // 1. O(1) row selection highlight — ZERO list DOM rebuild, ZERO scroll stutter!
     updateSelectedEmailRowHighlight(numId);
+    if (state.detailMoreOpen) setDetailMoreActionsOpen(false);
+    if (state.threadStepPopoverOpen) setThreadStepPopoverOpen(false);
 
     if (state.selectAbortCtrl) {
       state.selectAbortCtrl.abort();
@@ -2202,12 +2289,35 @@
         setCustActionsMenuOpen(false);
       }
     }
+    if (state.detailMoreOpen) {
+      const moreWrap = document.getElementById('detailMoreMenuWrap');
+      if (moreWrap && !moreWrap.contains(ev.target)) {
+        setDetailMoreActionsOpen(false);
+      }
+    }
+    if (state.threadStepPopoverOpen) {
+      const threadBar = document.getElementById('threadTimelineBar');
+      if (threadBar && !threadBar.contains(ev.target)) {
+        setThreadStepPopoverOpen(false);
+      }
+    }
+    const openFullRecips = document.querySelector('#detailMetaGrid .meta-full-recips:not(.hidden)');
+    if (openFullRecips) {
+      const metaGrid = document.getElementById('detailMetaGrid');
+      if (metaGrid && !metaGrid.contains(ev.target)) {
+        openFullRecips.classList.add('hidden');
+      }
+    }
   });
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       if (state.advFiltersOpen) setAdvFiltersOpen(false);
       if (state.custActionsMenuOpen) setCustActionsMenuOpen(false);
+      if (state.detailMoreOpen) setDetailMoreActionsOpen(false);
+      if (state.threadStepPopoverOpen) setThreadStepPopoverOpen(false);
+      const openFullRecips = document.querySelector('#detailMetaGrid .meta-full-recips:not(.hidden)');
+      if (openFullRecips) openFullRecips.classList.add('hidden');
     }
   });
 
@@ -2718,7 +2828,38 @@
     await selectEmail(state.selectedEmailId, state.detailTab, true);
   });
 
-  document.getElementById('btnOpenThreadTab').addEventListener('click', () => setDetailTab('thread'));
+  document.getElementById('btnOpenThreadTab').addEventListener('click', () => {
+    setThreadStepPopoverOpen(false);
+    setDetailTab('thread');
+  });
+
+  document.getElementById('threadPositionLabel').addEventListener('click', () => {
+    setDetailMoreActionsOpen(false);
+    setThreadStepPopoverOpen(!state.threadStepPopoverOpen);
+  });
+
+  document.getElementById('btnToggleDetailMoreActions').addEventListener('click', () => {
+    setThreadStepPopoverOpen(false);
+    setDetailMoreActionsOpen(!state.detailMoreOpen);
+  });
+
+  document.getElementById('detailMoreActionsPopover').addEventListener('click', (ev) => {
+    if (ev.target.closest('button')) {
+      setDetailMoreActionsOpen(false);
+    }
+  });
+
+  document.getElementById('btnToggleAiSummary').addEventListener('click', () => {
+    setAiSummaryOpen(!state.aiSummaryOpen);
+  });
+
+  document.getElementById('btnToggleCompactReader').addEventListener('click', () => {
+    setReaderFocusMode(!state.readerFocusMode);
+  });
+
+  document.getElementById('detailSubject').addEventListener('click', () => {
+    document.getElementById('detailSubject').classList.toggle('is-expanded');
+  });
 
   document.getElementById('btnPrevThreadMail').addEventListener('click', () => {
     const list = state.currentThreadEmails || [];
