@@ -24,10 +24,15 @@ from outlook_assistant.connectors.graph_oauth import (
     start_microsoft_device_code_flow,
 )
 from outlook_assistant.connectors.imap_direct import DirectImapConnector, discover_imap_settings
-from outlook_assistant.customer_resolver import merge_customers
+from outlook_assistant.customer_resolver import merge_customers, reapply_all_classification_rules
 from outlook_assistant.db import Database
 from outlook_assistant.exporters import build_ics_calendar_file
 from outlook_assistant.followup_tracker import recompute_thread_states_and_sla_tasks
+from outlook_assistant.mail_sender import (
+    discover_smtp_settings,
+    send_email_from_app,
+    sync_outlook_contacts_and_quicksteps,
+)
 from outlook_assistant.scheduler import ReminderScheduler, compute_snooze_until
 from outlook_assistant.sync_service import SyncService
 
@@ -536,6 +541,8 @@ def create_app(
         limit: int = 150,
         offset: int = 0,
         group_threads: bool = False,
+        entity_type: str = "",
+        department: str = "",
     ) -> dict[str, Any]:
         emails = db.list_emails(
             view=view,
@@ -546,6 +553,8 @@ def create_app(
             limit=limit,
             offset=offset,
             group_threads=group_threads,
+            entity_type=entity_type,
+            department=department,
         )
         return {"ok": True, "emails": emails, "counts": db.get_dashboard_counts()}
 
@@ -691,7 +700,13 @@ def create_app(
             is_vip=bool(payload.get("is_vip", False)),
             sla_reply_hours=float(payload.get("sla_reply_hours") or 0),
             notes=str(payload.get("notes") or ""),
+            entity_type=str(payload.get("entity_type") or "customer"),
+            default_department=str(payload.get("default_department") or ""),
         )
+        if payload.get("reapply", True) and payload.get("primary_domain"):
+            s = load_settings(data_dir)
+            reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+            recompute_thread_states_and_sla_tasks(db, s)
         return {"ok": True, "customer_id": cid}
 
     @app.put("/api/customers/{customer_id}")
@@ -704,8 +719,13 @@ def create_app(
             sla_reply_hours=payload.get("sla_reply_hours"),
             notes=payload.get("notes"),
             color_tag=payload.get("color_tag"),
+            entity_type=payload.get("entity_type"),
+            default_department=payload.get("default_department"),
         )
-        recompute_thread_states_and_sla_tasks(db, load_settings(data_dir))
+        s = load_settings(data_dir)
+        if payload.get("reapply") or "entity_type" in payload or "default_department" in payload:
+            reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+        recompute_thread_states_and_sla_tasks(db, s)
         counts = db.get_dashboard_counts()
         bus.publish("counts_updated", counts)
         return {"ok": True, "customer": db.get_customer(customer_id), "counts": counts}
@@ -751,15 +771,33 @@ def create_app(
     def api_add_customer_rule(customer_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         mtype = str(payload.get("match_type") or "email")
         mval = str(payload.get("match_value") or "").strip().lower()
+        dept = str(payload.get("department") or "").strip()
         if not mval:
             raise HTTPException(400, "Giá trị quy tắc không được để trống.")
-        rid = db.add_customer_rule(customer_id, mtype, mval)
+        rid = db.add_customer_rule(customer_id, mtype, mval, department=dept)
+        if payload.get("reapply", True):
+            s = load_settings(data_dir)
+            reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+            recompute_thread_states_and_sla_tasks(db, s)
+            bus.publish("counts_updated", db.get_dashboard_counts())
         return {"ok": True, "rule_id": rid}
 
     @app.delete("/api/customer-rules/{rule_id}")
     def api_delete_customer_rule(rule_id: int) -> dict[str, Any]:
         db.delete_customer_rule(rule_id)
+        s = load_settings(data_dir)
+        reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+        recompute_thread_states_and_sla_tasks(db, s)
         return {"ok": True}
+
+    @app.post("/api/classification/reapply")
+    def api_reapply_classification() -> dict[str, Any]:
+        s = load_settings(data_dir)
+        updated = reapply_all_classification_rules(db, s.my_emails, s.internal_domains)
+        recompute_thread_states_and_sla_tasks(db, s)
+        counts = db.get_dashboard_counts()
+        bus.publish("counts_updated", counts)
+        return {"ok": True, "updated_emails": updated, "counts": counts}
 
     # ---------------- Tasks, Appointments & Reminders ----------------
     @app.get("/api/tasks")
@@ -886,6 +924,161 @@ def create_app(
     def api_delete_template(template_id: int) -> dict[str, Any]:
         db.delete_reply_template(template_id)
         return {"ok": True}
+
+    # ---------------- Contacts, Contact Groups, Quick Steps & Direct Mail Send ----------------
+    @app.get("/api/contacts")
+    def api_list_contacts(
+        q: str = "",
+        entity_type: str = "",
+        customer_id: int | None = None,
+        limit: int = 300,
+    ) -> dict[str, Any]:
+        items = db.list_contacts(q=q, entity_type=entity_type, customer_id=customer_id, limit=limit)
+        if not items and not q and not entity_type and customer_id is None:
+            s = load_settings(data_dir)
+            db.harvest_contacts_from_emails(s.my_emails)
+            items = db.list_contacts(limit=limit)
+        return {"ok": True, "contacts": items}
+
+    @app.post("/api/contacts")
+    def api_upsert_contact(payload: dict[str, Any]) -> dict[str, Any]:
+        cid = db.upsert_contact(
+            email=str(payload.get("email") or ""),
+            name=str(payload.get("name") or ""),
+            company_name=str(payload.get("company_name") or ""),
+            customer_id=int(payload["customer_id"]) if payload.get("customer_id") else None,
+            entity_type=str(payload.get("entity_type") or "customer"),
+            department=str(payload.get("department") or ""),
+            source="manual",
+        )
+        return {"ok": True, "contact_id": cid}
+
+    @app.delete("/api/contacts/{contact_id}")
+    def api_delete_contact(contact_id: int) -> dict[str, Any]:
+        db.delete_contact(contact_id)
+        return {"ok": True}
+
+    @app.get("/api/contact-groups")
+    def api_list_contact_groups() -> dict[str, Any]:
+        return {"ok": True, "contact_groups": db.list_contact_groups()}
+
+    @app.post("/api/contact-groups")
+    def api_upsert_contact_group(payload: dict[str, Any]) -> dict[str, Any]:
+        gid = db.upsert_contact_group(
+            group_name=str(payload.get("group_name") or ""),
+            members=list(payload.get("members") or []),
+            customer_id=int(payload["customer_id"]) if payload.get("customer_id") else None,
+            department=str(payload.get("department") or ""),
+            notes=str(payload.get("notes") or ""),
+            group_id=int(payload["id"]) if payload.get("id") else None,
+        )
+        return {"ok": True, "group_id": gid, "contact_groups": db.list_contact_groups()}
+
+    @app.delete("/api/contact-groups/{group_id}")
+    def api_delete_contact_group(group_id: int) -> dict[str, Any]:
+        db.delete_contact_group(group_id)
+        return {"ok": True}
+
+    @app.get("/api/quick-steps")
+    def api_list_quick_steps() -> dict[str, Any]:
+        return {"ok": True, "quick_steps": db.list_quick_steps()}
+
+    @app.post("/api/quick-steps")
+    def api_upsert_quick_step(payload: dict[str, Any]) -> dict[str, Any]:
+        qid = db.upsert_quick_step(
+            title=str(payload.get("title") or ""),
+            action_type=str(payload.get("action_type") or "compose"),
+            contact_group_id=int(payload["contact_group_id"]) if payload.get("contact_group_id") else None,
+            to_emails=list(payload.get("to_emails") or []),
+            cc_emails=list(payload.get("cc_emails") or []),
+            subject_template=str(payload.get("subject_template") or ""),
+            body_template=str(payload.get("body_template") or ""),
+            mark_handled=bool(payload.get("mark_handled", True)),
+            department_tag=str(payload.get("department_tag") or ""),
+            quick_step_id=int(payload["id"]) if payload.get("id") else None,
+        )
+        return {"ok": True, "quick_step_id": qid, "quick_steps": db.list_quick_steps()}
+
+    @app.delete("/api/quick-steps/{quick_step_id}")
+    def api_delete_quick_step(quick_step_id: int) -> dict[str, Any]:
+        db.delete_quick_step(quick_step_id)
+        return {"ok": True}
+
+    @app.post("/api/outlook/sync-contacts-quicksteps")
+    def api_sync_outlook_contacts_quicksteps(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        s = load_settings(data_dir)
+        report = sync_outlook_contacts_and_quicksteps(
+            db=db,
+            my_emails=s.my_emails,
+            read_outlook_members_with_confirm=bool(body.get("read_outlook_members", False)),
+        )
+        return {
+            **report,
+            "contact_groups": db.list_contact_groups(),
+            "quick_steps": db.list_quick_steps(),
+            "contacts_count": len(db.list_contacts(limit=1000)),
+        }
+
+    @app.post("/api/mail/discover-smtp")
+    def api_discover_smtp(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        s = load_settings(data_dir)
+        hint = str(body.get("email_address") or (s.my_emails[0] if s.my_emails else ""))
+        return discover_smtp_settings(hint)
+
+    @app.post("/api/mail/send")
+    async def api_send_mail(request: Request) -> dict[str, Any]:
+        ctype = (request.headers.get("content-type") or "").lower()
+        att_list: list[tuple[str, bytes, str]] = []
+        if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
+            form = await request.form()
+            to_raw = str(form.get("to") or "")
+            cc_raw = str(form.get("cc") or "")
+            bcc_raw = str(form.get("bcc") or "")
+            subj = str(form.get("subject") or "")
+            btxt = str(form.get("body_text") or "")
+            rep_raw = str(form.get("reply_to_email_id") or "").strip()
+            grp_raw = str(form.get("contact_group_id") or "").strip()
+            reply_eid = int(rep_raw) if rep_raw.isdigit() else None
+            group_id = int(grp_raw) if grp_raw.isdigit() else None
+            for uf in form.getlist("attachments"):
+                if hasattr(uf, "read"):
+                    raw_b = await uf.read()
+                    att_list.append((getattr(uf, "filename", "") or "attachment.bin", raw_b, getattr(uf, "content_type", "") or ""))
+        else:
+            payload = await request.json()
+            to_raw = str(payload.get("to") or "")
+            cc_raw = str(payload.get("cc") or "")
+            bcc_raw = str(payload.get("bcc") or "")
+            subj = str(payload.get("subject") or "")
+            btxt = str(payload.get("body_text") or "")
+            reply_eid = int(payload["reply_to_email_id"]) if payload.get("reply_to_email_id") else None
+            group_id = int(payload["contact_group_id"]) if payload.get("contact_group_id") else None
+
+        try:
+            s = load_settings(data_dir)
+            res = send_email_from_app(
+                db=db,
+                settings=s,
+                to_raw=to_raw,
+                cc_raw=cc_raw,
+                bcc_raw=bcc_raw,
+                subject=subj,
+                body_text=btxt,
+                attachments=att_list,
+                reply_to_email_id=reply_eid,
+                contact_group_id=group_id,
+            )
+            scheduler.remove_active_alerts(res.get("closed_task_ids") or [])
+            counts = db.get_dashboard_counts()
+            bus.publish("counts_updated", counts)
+            bus.publish("reminder_updated", {"items": scheduler.get_active_alerts()})
+            return {**res, "counts": counts}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(500, f"Gửi email thất bại: {exc}") from exc
 
     @app.get("/api/briefing")
     def api_daily_briefing() -> dict[str, Any]:

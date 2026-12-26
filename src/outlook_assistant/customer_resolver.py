@@ -89,6 +89,8 @@ class ResolvedMailIdentity:
     is_direct_to_me: bool
     customer_id: int | None
     external_emails: list[str] = field(default_factory=list)
+    department: str = ""
+    entity_type: str = "customer"
 
 
 def classify_participants_and_resolve_customer(
@@ -161,24 +163,59 @@ def classify_participants_and_resolve_customer(
             to_names_low = " ; ".join(n.lower() for _, n in to_parsed if n)
             is_direct_to_me = any(tok and tok in to_names_low for tok in my_tokens) if to_names_low else False
 
-    # 1. Check explicit customer_rules first (subject_keyword -> email -> domain)
+    # 1. Check explicit customer_rules first (email -> subject_keyword -> domain), including internal & department rules!
     rules = db.list_customer_rules()
     subj_lower = (subject or "").lower()
+    all_emails_list = [e for e, _ in all_participants if e]
+    non_mine_emails = [e for e in all_emails_list if not is_mine(e)] or all_emails_list
+
+    # Priority A: Exact email rules (matches external counterparty first, then internal colleague rules)
+    matched_subject_dept = ""
+    matched_subject_rule = None
     for rule in rules:
         if rule["match_type"] == "subject_keyword" and rule["match_value"] and rule["match_value"] in subj_lower:
-            return ResolvedMailIdentity(direction, is_direct_to_me, int(rule["customer_id"]), external_emails)
+            matched_subject_rule = rule
+            if rule.get("department"):
+                matched_subject_dept = str(rule["department"])
+            break
 
-    for rule in rules:
-        if rule["match_type"] == "email" and rule["match_value"] in external_emails:
-            return ResolvedMailIdentity(direction, is_direct_to_me, int(rule["customer_id"]), external_emails)
+    for target_pool in (external_emails, non_mine_emails):
+        for rule in rules:
+            if rule["match_type"] == "email" and rule["match_value"] in target_pool:
+                cid = int(rule["customer_id"])
+                etype = str(rule.get("entity_type") or "customer")
+                dept = str(rule.get("department") or matched_subject_dept or rule.get("customer_default_department") or "")
+                eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
+                return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
+
+    if matched_subject_rule is not None:
+        cid = int(matched_subject_rule["customer_id"])
+        etype = str(matched_subject_rule.get("entity_type") or "customer")
+        dept = str(matched_subject_rule.get("department") or matched_subject_rule.get("customer_default_department") or "")
+        eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
+        return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
 
     ext_domains = [extract_domain(e) for e in external_emails if extract_domain(e)]
-    for rule in rules:
-        if rule["match_type"] == "domain" and rule["match_value"] in ext_domains:
-            return ResolvedMailIdentity(direction, is_direct_to_me, int(rule["customer_id"]), external_emails)
+    all_non_mine_domains = [extract_domain(e) for e in non_mine_emails if extract_domain(e)]
+    for dom_pool in (ext_domains, all_non_mine_domains):
+        for rule in rules:
+            if rule["match_type"] == "domain" and rule["match_value"] in dom_pool:
+                cid = int(rule["customer_id"])
+                etype = str(rule.get("entity_type") or "customer")
+                dept = str(matched_subject_dept or rule.get("department") or rule.get("customer_default_department") or "")
+                eff_dir = "internal" if (etype == "internal" and not external_participants) else direction
+                return ResolvedMailIdentity(eff_dir, is_direct_to_me, cid, external_emails, department=dept, entity_type=etype)
 
     if direction == "internal" or not external_participants:
-        return ResolvedMailIdentity(direction, is_direct_to_me, None, external_emails)
+        # Check if an internal organization profile exists for sender's internal domain
+        s_dom = extract_domain(s_email)
+        if s_dom:
+            int_cid = db.find_customer_by_domain(s_dom)
+            if int_cid is not None:
+                c_obj = db.get_customer(int_cid)
+                c_dept = str((c_obj or {}).get("default_department") or "")
+                return ResolvedMailIdentity("internal", is_direct_to_me, int_cid, external_emails, department=c_dept, entity_type="internal")
+        return ResolvedMailIdentity(direction, is_direct_to_me, None, external_emails, department="", entity_type="internal")
 
     # 2. Pick primary external counterparty
     if direction == "inbound" and s_email and not is_internal(s_email):
@@ -195,12 +232,67 @@ def classify_participants_and_resolve_customer(
 
     existing_dom_cust = db.find_customer_by_domain(primary_dom)
     if existing_dom_cust is not None:
-        return ResolvedMailIdentity(direction, is_direct_to_me, existing_dom_cust, external_emails)
+        c_obj = db.get_customer(existing_dom_cust) or {}
+        etype = str(c_obj.get("entity_type") or "customer")
+        c_dept = str(matched_subject_dept or c_obj.get("default_department") or "")
+        return ResolvedMailIdentity(direction, is_direct_to_me, existing_dom_cust, external_emails, department=c_dept, entity_type=etype)
 
     company_label = pretty_company_name_from_domain(primary_dom)
     cust_id = db.upsert_customer(display_name=company_label, primary_domain=primary_dom)
     db.add_customer_rule(cust_id, "domain", primary_dom)
-    return ResolvedMailIdentity(direction, is_direct_to_me, cust_id, external_emails)
+    return ResolvedMailIdentity(direction, is_direct_to_me, cust_id, external_emails, department=matched_subject_dept)
+
+
+def reapply_all_classification_rules(db: Database, my_emails: list[str], internal_domains: list[str]) -> int:
+    """Re-classify all stored emails against current Customer / Supplier / Internal & Department rules."""
+    import json
+    from outlook_assistant.followup_tracker import normalize_thread_key
+
+    with db._lock:
+        rows = db._conn.execute(
+            "SELECT id, subject, sender_name, sender_email, recipients_json, direction FROM emails"
+        ).fetchall()
+
+    updated = 0
+    for r in rows:
+        try:
+            recips = json.loads(r["recipients_json"] or "{}")
+        except Exception:
+            recips = {}
+        folder_role = "sent" if r["direction"] == "outbound" else ""
+        ident = classify_participants_and_resolve_customer(
+            db=db,
+            sender_email=str(r["sender_email"] or ""),
+            sender_name=str(r["sender_name"] or ""),
+            to_list=recips.get("to") or [],
+            cc_list=recips.get("cc") or [],
+            subject=str(r["subject"] or ""),
+            my_emails=my_emails,
+            internal_domains=internal_domains,
+            folder_role=folder_role,
+        )
+        new_tkey = normalize_thread_key(str(r["subject"] or ""), ident.customer_id)
+        with db._lock:
+            db._conn.execute(
+                """
+                UPDATE emails
+                SET customer_id = ?, department = ?, direction = ?, is_direct_to_me = ?, thread_key = ?
+                WHERE id = ?
+                """,
+                (
+                    ident.customer_id,
+                    ident.department,
+                    ident.direction,
+                    int(ident.is_direct_to_me),
+                    new_tkey,
+                    int(r["id"]),
+                ),
+            )
+        updated += 1
+    with db._lock:
+        db._conn.commit()
+    db.harvest_contacts_from_emails(my_emails)
+    return updated
 
 
 def merge_customers(db: Database, target_customer_id: int, source_customer_id: int) -> None:

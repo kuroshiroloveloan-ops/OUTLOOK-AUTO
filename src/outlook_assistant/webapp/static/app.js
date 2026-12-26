@@ -33,6 +33,16 @@
     environment: {},
     settings: {},
     dismissedOomBanner: false,
+    entityTypeFilter: 'all',
+    departmentFilter: '',
+    contacts: [],
+    contactGroups: [],
+    quickSteps: [],
+    composeAttachments: [],
+    composeReplyEmailId: null,
+    composeGroupId: null,
+    cqsActiveTab: 'groups',
+    didAutoSyncOutlookGroups: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -118,6 +128,47 @@
     document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
   }
 
+  function entityTypeLabel(etype) {
+    if (etype === 'supplier') return 'Nhà cung cấp';
+    if (etype === 'internal') return 'Nội bộ công ty';
+    return 'Khách hàng';
+  }
+
+  function formatEntityBadgeText(name, etype) {
+    if (!name) return '';
+    if (etype === 'supplier') return `NCC: ${name}`;
+    if (etype === 'internal') return `Nội bộ: ${name}`;
+    return name;
+  }
+
+  function formatEntityBadgeClass(etype) {
+    if (etype === 'supplier') return 'chip chip-warn';
+    if (etype === 'internal') return 'chip';
+    return 'chip chip-teal';
+  }
+
+  function parseEmailTokens(rawStr) {
+    return String(rawStr || '')
+      .split(/[;,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function appendUniqueRecipients(existingRaw, additions) {
+    const cur = parseEmailTokens(existingRaw);
+    const seen = new Set(cur.map((x) => x.toLowerCase()));
+    for (const item of additions || []) {
+      const clean = String(item || '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cur.push(clean);
+      }
+    }
+    return cur.join('; ');
+  }
+
   const DOC_EXTS = new Set([
     '.pdf', '.xlsx', '.xls', '.xlsm', '.csv', '.docx', '.doc',
     '.pptx', '.ppt', '.zip', '.rar', '.7z', '.txt', '.xml', '.eml', '.msg',
@@ -182,15 +233,30 @@
     const wrap = document.getElementById('customerList');
     wrap.replaceChildren();
 
+    let visibleTotal = 0;
     for (const c of state.customers) {
-      if (q && !c.display_name.toLowerCase().includes(q) && !(c.primary_domain || '').toLowerCase().includes(q)) {
+      const cType = c.entity_type || 'customer';
+      if (state.entityTypeFilter !== 'all' && cType !== state.entityTypeFilter) {
+        continue;
+      }
+      visibleTotal += 1;
+      const depts = c.departments || [];
+      if (
+        q &&
+        !c.display_name.toLowerCase().includes(q) &&
+        !(c.primary_domain || '').toLowerCase().includes(q) &&
+        !(c.default_department || '').toLowerCase().includes(q) &&
+        !depts.some((d) => String(d.name || '').toLowerCase().includes(q))
+      ) {
         continue;
       }
       const btn = mkEl('button', 'nav-item customer-item' + (state.customerId === c.id ? ' active' : ''));
       btn.type = 'button';
       const domHint = c.primary_domain ? ` (@${c.primary_domain})` : '';
-      btn.title = `${c.display_name}${domHint} — ${c.email_count || 0} mail` +
+      const deptHint = depts.length ? ` • BP: ${depts.map((d) => d.name).join(', ')}` : '';
+      btn.title = `[${entityTypeLabel(cType)}] ${c.display_name}${domHint} — ${c.email_count || 0} mail` +
         (c.unreplied_count > 0 ? `, ${c.unreplied_count} chưa trả lời` : '') +
+        deptHint +
         (c.ignore_sla ? ' [Đã tắt nhắc SLA]' : '');
 
       const left = mkEl('span', 'nav-item-left');
@@ -198,11 +264,18 @@
       if (c.is_vip) dotCls += ' vip';
       else if (c.ignore_sla) dotCls += ' muted-sla';
       const dot = mkEl('span', dotCls);
+      left.appendChild(dot);
+
+      if (cType === 'supplier') {
+        left.appendChild(mkEl('span', 'entity-mini-tag supplier', 'NCC'));
+      } else if (cType === 'internal') {
+        left.appendChild(mkEl('span', 'entity-mini-tag internal', 'NB'));
+      }
       const nameSpan = mkEl('span', '', (c.is_vip ? '★ ' : '') + c.display_name);
-      left.append(dot, nameSpan);
+      left.appendChild(nameSpan);
 
       const countsWrap = mkEl('span', 'customer-counts');
-      if (c.unreplied_count > 0 && !c.ignore_sla) {
+      if (c.unreplied_count > 0 && !c.ignore_sla && cType !== 'internal') {
         const unrep = mkEl('span', 'cust-unreplied-pill', String(c.unreplied_count));
         unrep.title = `${c.unreplied_count} mail chưa trả lời`;
         countsWrap.appendChild(unrep);
@@ -213,12 +286,17 @@
       btn.addEventListener('click', () => {
         state.customerId = c.id;
         state.customerName = c.display_name;
-        if (state.view === 'internal') state.view = 'all';
+        state.departmentFilter = '';
+        if (state.view === 'internal' && cType !== 'internal') state.view = 'all';
         refreshNavigationHighlight();
         refreshCenterPane();
       });
       wrap.appendChild(btn);
     }
+
+    document.getElementById('cntCustomers').textContent = String(
+      state.entityTypeFilter === 'all' ? state.customers.length : visibleTotal
+    );
   }
 
   function renderCustomerContextBar() {
@@ -234,11 +312,17 @@
       return;
     }
     bar.classList.remove('hidden');
+    const cType = cust.entity_type || 'customer';
+    const typeSel = document.getElementById('ctxEntityTypeSelect');
+    if (typeSel) typeSel.value = cType;
+
     const meta = document.getElementById('customerContextMeta');
     meta.replaceChildren();
-    const domText = cust.primary_domain ? `@${cust.primary_domain}` : 'Khách hàng';
+    const domText = cust.primary_domain ? `@${cust.primary_domain}` : entityTypeLabel(cType);
     const statText = `${cust.email_count || 0} mail` +
-      (cust.ignore_sla ? ' • Đã tắt báo Chưa trả lời' : (cust.unreplied_count > 0 ? ` • ${cust.unreplied_count} chưa rep` : ''));
+      (cust.ignore_sla || cType === 'internal'
+        ? ' • Không nhắc SLA khách ngoài'
+        : (cust.unreplied_count > 0 ? ` • ${cust.unreplied_count} chưa rep` : ''));
     meta.append(mkEl('strong', '', domText), mkEl('span', '', statText));
 
     const btnVip = document.getElementById('btnToggleCustVip');
@@ -253,12 +337,45 @@
     const btnMute = document.getElementById('btnToggleCustMuteSla');
     btnMute.textContent = cust.ignore_sla ? 'Đang tắt nhắc SLA' : 'Tắt nhắc SLA';
     btnMute.classList.toggle('is-active', Boolean(cust.ignore_sla));
+
+    // Render Department Filter Pills for selected organization
+    const deptRow = document.getElementById('ctxDepartmentPills');
+    if (deptRow) {
+      deptRow.replaceChildren();
+      const depts = cust.departments || [];
+      if (depts.length > 0 || state.departmentFilter) {
+        deptRow.classList.remove('hidden');
+        const allPill = mkEl('button', 'seg-pill' + (!state.departmentFilter ? ' active' : ''), 'Tất cả Bộ phận');
+        allPill.type = 'button';
+        allPill.addEventListener('click', () => {
+          state.departmentFilter = '';
+          refreshCenterPane();
+        });
+        deptRow.appendChild(allPill);
+
+        for (const d of depts) {
+          const isAct = state.departmentFilter === d.name;
+          const p = mkEl('button', 'seg-pill' + (isAct ? ' active' : ''), `${d.name} (${d.count})`);
+          p.type = 'button';
+          p.addEventListener('click', () => {
+            state.departmentFilter = isAct ? '' : d.name;
+            refreshCenterPane();
+          });
+          deptRow.appendChild(p);
+        }
+      } else {
+        deptRow.classList.add('hidden');
+      }
+    }
   }
 
   function refreshNavigationHighlight() {
     for (const item of document.querySelectorAll('#smartNavList .nav-item')) {
       const isMatch = state.customerId === null && item.dataset.view === state.view;
       item.classList.toggle('active', isMatch);
+    }
+    for (const tab of document.querySelectorAll('#directoryTypeTabs [data-dir-type]')) {
+      tab.classList.toggle('active', tab.dataset.dirType === state.entityTypeFilter);
     }
     renderCustomerSidebar();
   }
@@ -290,9 +407,14 @@
       internal: 'Email Nội Bộ Công Ty',
     };
     const baseTitle = titles[state.view] || 'Danh sách Email';
-    document.getElementById('centerPaneTitle').textContent = state.customerId
-      ? `${state.customerName} — ${baseTitle}`
-      : baseTitle;
+    let fullTitle = baseTitle;
+    if (state.customerId) {
+      const deptPart = state.departmentFilter ? ` (${state.departmentFilter})` : '';
+      fullTitle = `${state.customerName}${deptPart} — ${baseTitle}`;
+    } else if (state.entityTypeFilter !== 'all') {
+      fullTitle = `[${entityTypeLabel(state.entityTypeFilter)}] ${baseTitle}`;
+    }
+    document.getElementById('centerPaneTitle').textContent = fullTitle;
 
     if (isAttGallery) {
       await loadAndRenderAttachmentsGallery();
@@ -309,6 +431,10 @@
       group_threads: state.groupThreads ? 'true' : 'false',
     });
     if (state.customerId) params.set('customer_id', String(state.customerId));
+    else if (state.entityTypeFilter && state.entityTypeFilter !== 'all') {
+      params.set('entity_type', state.entityTypeFilter);
+    }
+    if (state.departmentFilter) params.set('department', state.departmentFilter);
     if (state.searchQuery) params.set('q', state.searchQuery);
     if (state.dateFrom) params.set('date_from', state.dateFrom);
     if (state.dateTo) params.set('date_to', state.dateTo + 'T23:59:59');
@@ -356,7 +482,20 @@
       if ((em.thread_count || 1) > 1) {
         chips.appendChild(mkEl('span', 'chip chip-teal', `${em.thread_count} mail trong luồng`));
       }
-      if (em.customer_name) chips.appendChild(mkEl('span', 'chip chip-teal', em.customer_name));
+      if (em.customer_name) {
+        chips.appendChild(
+          mkEl(
+            'span',
+            formatEntityBadgeClass(em.customer_entity_type),
+            formatEntityBadgeText(em.customer_name, em.customer_entity_type)
+          )
+        );
+      } else if (em.direction === 'internal') {
+        chips.appendChild(mkEl('span', 'chip', 'Nội bộ'));
+      }
+      if (em.department) {
+        chips.appendChild(mkEl('span', 'chip chip-dept', em.department));
+      }
       if (em.reply_state === 'unreplied') chips.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời'));
       else if (em.reply_state === 'waiting_reply') chips.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách rep'));
       else if (em.user_handled || em.reply_state === 'replied') chips.appendChild(mkEl('span', 'chip chip-ok', 'Đã xử lý'));
@@ -644,8 +783,18 @@
     // Badges
     const badges = document.getElementById('detailBadges');
     badges.replaceChildren();
-    if (em.customer_name) badges.appendChild(mkEl('span', 'chip chip-teal', em.customer_name));
-    else if (em.direction === 'internal') badges.appendChild(mkEl('span', 'chip', 'Nội bộ công ty'));
+    if (em.customer_name) {
+      badges.appendChild(
+        mkEl(
+          'span',
+          formatEntityBadgeClass(em.customer_entity_type),
+          formatEntityBadgeText(em.customer_name, em.customer_entity_type)
+        )
+      );
+    } else if (em.direction === 'internal') {
+      badges.appendChild(mkEl('span', 'chip', 'Nội bộ công ty'));
+    }
+    if (em.department) badges.appendChild(mkEl('span', 'chip chip-dept', em.department));
     if (em.reply_state === 'unreplied') badges.appendChild(mkEl('span', 'chip chip-urgent', 'Chưa trả lời khách'));
     if (em.reply_state === 'waiting_reply') badges.appendChild(mkEl('span', 'chip chip-warn', 'Chờ khách phản hồi'));
     if (em.reply_state === 'replied') badges.appendChild(mkEl('span', 'chip chip-ok', 'Đã phản hồi'));
@@ -1142,6 +1291,24 @@
       state.view = item.dataset.view;
       state.customerId = null;
       state.customerName = '';
+      state.departmentFilter = '';
+      if (state.view === 'internal') {
+        state.entityTypeFilter = 'all';
+      }
+      refreshNavigationHighlight();
+      refreshCenterPane();
+    });
+  }
+
+  for (const tab of document.querySelectorAll('#directoryTypeTabs [data-dir-type]')) {
+    tab.addEventListener('click', () => {
+      state.entityTypeFilter = tab.dataset.dirType || 'all';
+      state.customerId = null;
+      state.customerName = '';
+      state.departmentFilter = '';
+      if (['tasks_board', 'appointments', 'attachments_gallery', 'internal'].includes(state.view)) {
+        state.view = 'all';
+      }
       refreshNavigationHighlight();
       refreshCenterPane();
     });
@@ -1162,6 +1329,9 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       document.getElementById('globalSearchInput').focus();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'n' || (e.shiftKey && e.key.toLowerCase() === 'm'))) {
+      e.preventDefault();
+      openComposeModal({ mode: 'new' });
     }
   });
 
@@ -1289,6 +1459,28 @@
     });
   }
 
+  document.getElementById('ctxEntityTypeSelect').addEventListener('change', async (e) => {
+    if (!state.customerId) return;
+    const cust = state.customers.find((x) => x.id === state.customerId);
+    if (!cust) return;
+    const nextType = e.target.value;
+    const res = await api(`/api/customers/${state.customerId}`, {
+      method: 'PUT',
+      json: { entity_type: nextType, reapply: true },
+    });
+    updateCounts(res.counts);
+    await loadCustomers();
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    showToast(`Đã đổi phân loại "${cust.display_name}" sang ${entityTypeLabel(nextType)}.`);
+  });
+
+  document.getElementById('btnOpenDeptRuleForCust').addEventListener('click', async () => {
+    await populateCustomerDialog(state.customerId);
+    document.getElementById('customerDialog').showModal();
+    document.getElementById('ruleDeptInput').focus();
+  });
+
   document.getElementById('btnToggleCustVip').addEventListener('click', async () => {
     if (!state.customerId) return;
     const cust = state.customers.find((x) => x.id === state.customerId);
@@ -1387,6 +1579,107 @@
     await selectEmail(state.selectedEmailId, state.detailTab);
     await loadCustomers();
     showToast('Đã cập nhật phân tích công việc.');
+  });
+
+  document.getElementById('btnComposeReply').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    openComposeModal({
+      mode: 'reply',
+      email: state.currentEmail,
+      initialDraft: document.getElementById('replyDraftInput').value.trim(),
+    });
+  });
+
+  document.getElementById('btnComposeReplyAll').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    openComposeModal({
+      mode: 'reply_all',
+      email: state.currentEmail,
+      initialDraft: document.getElementById('replyDraftInput').value.trim(),
+    });
+  });
+
+  document.getElementById('btnComposeForward').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    openComposeModal({
+      mode: 'forward',
+      email: state.currentEmail,
+    });
+  });
+
+  document.getElementById('btnQuickClassifySender').addEventListener('click', async () => {
+    const em = state.currentEmail;
+    await populateCustomerDialog(em ? em.customer_id : state.customerId);
+    if (em) {
+      const senderEm = String(em.sender_email || '').trim().toLowerCase();
+      document.getElementById('ruleTypeSelect').value = 'email';
+      document.getElementById('ruleValueInput').value = senderEm;
+      document.getElementById('ruleDeptInput').value = em.department || '';
+      if (!em.customer_id && senderEm.includes('@')) {
+        const dom = senderEm.split('@')[1] || '';
+        const mineDoms = new Set((state.settings.internal_domains || []).map((d) => String(d).trim().toLowerCase().replace(/^@/, '')));
+        if (mineDoms.has(dom)) {
+          document.getElementById('newCustTypeSelect').value = 'internal';
+          document.getElementById('newCustNameInput').value = dom.split('.')[0].toUpperCase();
+        } else {
+          document.getElementById('newCustTypeSelect').value = 'customer';
+          document.getElementById('newCustNameInput').value = dom.split('.')[0].toUpperCase();
+          document.getElementById('newCustDomainInput').value = dom;
+        }
+      }
+    }
+    document.getElementById('customerDialog').showModal();
+    document.getElementById('ruleDeptInput').focus();
+  });
+
+  document.getElementById('btnOpenFullComposeWithDraft').addEventListener('click', () => {
+    if (!state.currentEmail) return;
+    openComposeModal({
+      mode: 'reply_all',
+      email: state.currentEmail,
+      initialDraft: document.getElementById('replyDraftInput').value,
+    });
+  });
+
+  document.getElementById('btnSendInlineReplyNow').addEventListener('click', async () => {
+    if (!state.currentEmail) return;
+    const draft = document.getElementById('replyDraftInput').value.trim();
+    if (!draft) {
+      showToast('Vui lòng nhập hoặc chọn mẫu nội dung trả lời trước khi gửi.');
+      document.getElementById('replyDraftInput').focus();
+      return;
+    }
+    const { toList, ccList, subject } = buildReplyTargets(state.currentEmail, 'reply_all');
+    if (!toList.length) {
+      openComposeModal({ mode: 'reply_all', email: state.currentEmail, initialDraft: draft });
+      return;
+    }
+    const btn = document.getElementById('btnSendInlineReplyNow');
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = 'Đang gửi...';
+    try {
+      const res = await api('/api/mail/send', {
+        method: 'POST',
+        json: {
+          to: toList.join('; '),
+          cc: ccList.join('; '),
+          subject,
+          body_text: draft,
+          reply_to_email_id: state.currentEmail.id,
+        },
+      });
+      updateCounts(res.counts);
+      showToast(`Đã gửi phản hồi thành công tới ${(res.to || toList).length} người nhận!`);
+      await loadCustomers();
+      await refreshCenterPane(true);
+      await selectEmail(state.currentEmail.id, state.detailTab);
+    } catch (err) {
+      showToast(`Lỗi gửi mail: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
   });
 
   document.getElementById('btnOpenOriginalOutlook').addEventListener('click', async () => {
@@ -1599,8 +1892,8 @@
     await refreshAll();
   });
 
-  // Customer Management Dialog
-  async function populateCustomerDialog() {
+  // Organization (Customer / Supplier / Internal) & Department Rules Dialog
+  async function populateCustomerDialog(preferredCustomerId = null) {
     await loadCustomers();
     const selects = ['custTargetSelect', 'mergeSourceSelect', 'mergeTargetSelect'];
     for (const sid of selects) {
@@ -1609,12 +1902,21 @@
       for (const c of state.customers) {
         const opt = document.createElement('option');
         opt.value = String(c.id);
-        opt.textContent = `${c.display_name} (${c.email_count} mail)`;
+        const tag = c.entity_type === 'supplier' ? '[NCC] ' : (c.entity_type === 'internal' ? '[Nội bộ] ' : '[Khách] ');
+        opt.textContent = `${tag}${c.display_name} (${c.email_count || 0} mail)`;
         sel.appendChild(opt);
       }
     }
+    const targetId = preferredCustomerId || state.customerId;
+    if (targetId && state.customers.some((c) => c.id === Number(targetId))) {
+      document.getElementById('custTargetSelect').value = String(targetId);
+    }
     if (state.customers.length) {
       await loadSelectedCustomerRules();
+    } else {
+      document.getElementById('custRulesList').replaceChildren(
+        mkEl('span', 'helper-text', 'Chưa có đơn vị nào. Hãy tạo đơn vị đầu tiên ở ô bên phải.')
+      );
     }
   }
 
@@ -1624,56 +1926,905 @@
     box.replaceChildren();
     if (!cid) return;
     const data = await api(`/api/customers/${cid}`);
-    for (const r of (data.customer.rules || [])) {
-      const chip = mkEl('span', 'chip');
-      chip.style.marginRight = '6px';
-      chip.textContent = `${r.match_type}: ${r.match_value} ×`;
-      chip.style.cursor = 'pointer';
+    const cust = data.customer || {};
+    document.getElementById('editSelectedCustType').value = cust.entity_type || 'customer';
+
+    const rules = cust.rules || [];
+    if (!rules.length) {
+      box.appendChild(
+        mkEl('span', 'helper-text', 'Chưa gắn quy tắc email / tên miền / bộ phận riêng cho đơn vị này.')
+      );
+      return;
+    }
+
+    for (const r of rules) {
+      const chip = mkEl('span', r.department ? 'chip chip-dept clickable' : 'chip clickable');
+      const deptPart = r.department ? ` → [${r.department}]` : '';
+      chip.textContent = `${r.match_type}: ${r.match_value}${deptPart} ×`;
+      chip.title = 'Bấm để xóa quy tắc này';
       chip.addEventListener('click', async () => {
         await api(`/api/customer-rules/${r.id}`, { method: 'DELETE' });
-        loadSelectedCustomerRules();
+        await loadCustomers();
+        await loadSelectedCustomerRules();
+        await refreshCenterPane(true);
+        if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+        showToast('Đã xóa quy tắc và cập nhật phân loại.');
       });
       box.appendChild(chip);
     }
   }
 
   document.getElementById('custTargetSelect').addEventListener('change', loadSelectedCustomerRules);
+
+  document.getElementById('editSelectedCustType').addEventListener('change', async (e) => {
+    const cid = Number(document.getElementById('custTargetSelect').value);
+    if (!cid) return;
+    const nextType = e.target.value;
+    const res = await api(`/api/customers/${cid}`, {
+      method: 'PUT',
+      json: { entity_type: nextType, reapply: true },
+    });
+    updateCounts(res.counts);
+    await populateCustomerDialog(cid);
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    showToast(`Đã cập nhật loại đơn vị sang ${entityTypeLabel(nextType)}.`);
+  });
+
   document.getElementById('btnManageCustomer').addEventListener('click', async () => {
-    await populateCustomerDialog();
+    await populateCustomerDialog(state.customerId);
     document.getElementById('customerDialog').showModal();
   });
 
+  for (const presetBtn of document.querySelectorAll('#deptPresetChips [data-dept-preset]')) {
+    presetBtn.addEventListener('click', () => {
+      document.getElementById('ruleDeptInput').value = presetBtn.dataset.deptPreset || '';
+      if (!document.getElementById('ruleValueInput').value.trim()) {
+        document.getElementById('ruleValueInput').focus();
+      }
+    });
+  }
+
   document.getElementById('btnCreateCustomer').addEventListener('click', async () => {
     const name = document.getElementById('newCustNameInput').value.trim();
-    if (!name) return;
-    await api('/api/customers', { method: 'POST', json: { display_name: name } });
+    const dom = document.getElementById('newCustDomainInput').value.trim().toLowerCase().replace(/^@/, '');
+    const etype = document.getElementById('newCustTypeSelect').value;
+    if (!name) {
+      showToast('Vui lòng nhập tên Đơn vị (Khách hàng / Nhà cung cấp / Nội bộ).');
+      return;
+    }
+    const res = await api('/api/customers', {
+      method: 'POST',
+      json: { display_name: name, primary_domain: dom, entity_type: etype, reapply: true },
+    });
     document.getElementById('newCustNameInput').value = '';
-    await populateCustomerDialog();
-    showToast(`Đã tạo hồ sơ khách hàng ${name}.`);
+    document.getElementById('newCustDomainInput').value = '';
+    await populateCustomerDialog(res.customer_id);
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    showToast(`Đã tạo đơn vị [${entityTypeLabel(etype)}] ${name}.`);
   });
 
   document.getElementById('btnAddCustRule').addEventListener('click', async () => {
     const cid = document.getElementById('custTargetSelect').value;
     const mtype = document.getElementById('ruleTypeSelect').value;
     const mval = document.getElementById('ruleValueInput').value.trim();
-    if (!cid || !mval) return;
-    await api(`/api/customers/${cid}/rules`, { method: 'POST', json: { match_type: mtype, match_value: mval } });
+    const dept = document.getElementById('ruleDeptInput').value.trim();
+    if (!cid || !mval) {
+      showToast('Vui lòng chọn Đơn vị và nhập Email / Tên miền / Từ khóa cần gắn quy tắc.');
+      return;
+    }
+    await api(`/api/customers/${cid}/rules`, {
+      method: 'POST',
+      json: { match_type: mtype, match_value: mval, department: dept, reapply: true },
+    });
     document.getElementById('ruleValueInput').value = '';
-    await loadSelectedCustomerRules();
-    showToast('Đã lưu quy tắc phân nhóm khách hàng.');
+    await populateCustomerDialog(Number(cid));
+    await refreshCenterPane(true);
+    if (state.selectedEmailId) await selectEmail(state.selectedEmailId, state.detailTab);
+    await loadContactsGroupsAndQuickSteps();
+    showToast(dept ? `Đã lưu quy tắc & gắn vào "${dept}"!` : 'Đã lưu quy tắc phân loại & cập nhật hộp thư!');
   });
 
   document.getElementById('btnExecuteMerge').addEventListener('click', async () => {
     const src = Number(document.getElementById('mergeSourceSelect').value);
     const tgt = Number(document.getElementById('mergeTargetSelect').value);
     if (!src || !tgt || src === tgt) {
-      showToast('Vui lòng chọn 2 hồ sơ khách hàng khác nhau để gộp.');
+      showToast('Vui lòng chọn 2 hồ sơ đơn vị khác nhau để gộp.');
       return;
     }
     await api('/api/customers/merge', { method: 'POST', json: { source_customer_id: src, target_customer_id: tgt } });
-    showToast('Đã gộp hồ sơ khách hàng thành công.');
-    await populateCustomerDialog();
+    showToast('Đã gộp hồ sơ đơn vị thành công.');
+    await populateCustomerDialog(tgt);
     await refreshCenterPane();
+  });
+
+  // ---------------- In-App Mail Composer, Contact Groups & Quick Steps ----------------
+  function getMyEmailsSet() {
+    return new Set(
+      (state.settings.my_emails || [])
+        .map((x) => String(x || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+  }
+
+  function buildReplyTargets(em, mode = 'reply_all') {
+    const mine = getMyEmailsSet();
+    const sender = String(em.sender_email || '').trim().toLowerCase();
+    const recTo = ((em.recipients || {}).to || []).map((r) => String(r.email || '').trim().toLowerCase()).filter(Boolean);
+    const recCc = ((em.recipients || {}).cc || []).map((r) => String(r.email || '').trim().toLowerCase()).filter(Boolean);
+
+    const toSet = new Set();
+    const ccSet = new Set();
+
+    if (em.direction === 'outbound') {
+      for (const addr of recTo) {
+        if (!mine.has(addr)) toSet.add(addr);
+      }
+      if (!toSet.size && recTo.length) toSet.add(recTo[0]);
+    } else {
+      if (sender && !mine.has(sender)) toSet.add(sender);
+      if (mode === 'reply_all') {
+        for (const addr of recTo) {
+          if (!mine.has(addr)) toSet.add(addr);
+        }
+      }
+      if (!toSet.size && sender) toSet.add(sender);
+    }
+
+    if (mode === 'reply_all') {
+      for (const addr of recCc) {
+        if (!mine.has(addr) && !toSet.has(addr)) ccSet.add(addr);
+      }
+    }
+
+    const rawSubj = String(em.subject || '').trim();
+    let subject = rawSubj;
+    if (mode === 'forward') {
+      if (!/^(?:fw|fwd|转发)[:：]/i.test(rawSubj)) subject = `FW: ${rawSubj}`;
+    } else if (!/^(?:re|tr|tl|回复|答复)[:：]/i.test(rawSubj)) {
+      subject = `RE: ${rawSubj}`;
+    }
+
+    return {
+      toList: Array.from(toSet),
+      ccList: Array.from(ccSet),
+      subject,
+    };
+  }
+
+  function populateComposePickers() {
+    const grpSelects = ['composeGroupSelect', 'qsGroupSelect'];
+    for (const sid of grpSelects) {
+      const sel = document.getElementById(sid);
+      if (!sel) continue;
+      const firstText = sid === 'composeGroupSelect'
+        ? '-- Chọn Nhóm người nhận (Group Contact) --'
+        : '-- Không chọn nhóm --';
+      const defOpt = mkEl('option', '', firstText);
+      defOpt.value = '';
+      sel.replaceChildren(defOpt);
+      for (const g of state.contactGroups) {
+        const cnt = (g.members || []).length;
+        const suffix = cnt > 0 ? ` (${cnt} email)` : ' (Chưa nạp email thành viên)';
+        const opt = mkEl('option', '', `${g.group_name}${suffix}`);
+        opt.value = String(g.id);
+        sel.appendChild(opt);
+      }
+    }
+
+    const qsSel = document.getElementById('composeQuickStepSelect');
+    if (qsSel) {
+      const defOpt = mkEl('option', '', '-- Chọn Quick Step / Mẫu thao tác nhanh --');
+      defOpt.value = '';
+      qsSel.replaceChildren(defOpt);
+      for (const qs of state.quickSteps) {
+        const opt = mkEl('option', '', qs.title);
+        opt.value = String(qs.id);
+        qsSel.appendChild(opt);
+      }
+    }
+
+    document.getElementById('cntCqsGroups').textContent = String(state.contactGroups.length);
+    document.getElementById('cntCqsQuickSteps').textContent = String(state.quickSteps.length);
+    document.getElementById('cntCqsContacts').textContent = String(state.contacts.length);
+  }
+
+  async function loadContactsGroupsAndQuickSteps() {
+    const [grpRes, qsRes, ctRes] = await Promise.all([
+      api('/api/contact-groups'),
+      api('/api/quick-steps'),
+      api('/api/contacts?limit=400'),
+    ]);
+    state.contactGroups = grpRes.contact_groups || [];
+    state.quickSteps = qsRes.quick_steps || [];
+    state.contacts = ctRes.contacts || [];
+    populateComposePickers();
+
+    // Auto-import Outlook Contact Groups & Quick Steps silently once on launch (unguarded GetTable = 0 popups)
+    if (!state.didAutoSyncOutlookGroups && state.contactGroups.length === 0 && state.environment.classic_outlook_installed) {
+      state.didAutoSyncOutlookGroups = true;
+      api('/api/outlook/sync-contacts-quicksteps', {
+        method: 'POST',
+        json: { read_outlook_members: false },
+      }).then((syncRes) => {
+        if (syncRes.contact_groups) state.contactGroups = syncRes.contact_groups;
+        if (syncRes.quick_steps) state.quickSteps = syncRes.quick_steps;
+        populateComposePickers();
+      }).catch(() => {});
+    }
+  }
+
+  function renderComposeAttachments() {
+    const box = document.getElementById('composeFilesList');
+    box.replaceChildren();
+    state.composeAttachments.forEach((file, idx) => {
+      const chip = mkEl('span', 'chip chip-teal clickable', `${file.name} (${fmtBytes(file.size)}) ×`);
+      chip.title = 'Bấm để gỡ tệp đính kèm này';
+      chip.addEventListener('click', () => {
+        state.composeAttachments.splice(idx, 1);
+        renderComposeAttachments();
+      });
+      box.appendChild(chip);
+    });
+  }
+
+  function applyContactGroupToCompose(group) {
+    if (!group) return;
+    state.composeGroupId = group.id;
+    const members = group.members || [];
+    if (!members.length) {
+      document.getElementById('composeToInput').value = appendUniqueRecipients(
+        document.getElementById('composeToInput').value,
+        [group.group_name]
+      );
+      document.getElementById('composeStatusMsg').textContent =
+        `Nhóm "${group.group_name}" chưa nạp danh sách email thành viên chi tiết. Hãy mở "Nhóm & Quick Step → Nạp chi tiết Thành viên Nhóm từ Outlook" (1 lần) hoặc thêm email cho nhóm.`;
+      return;
+    }
+    const toEmails = members.filter((m) => (m.role || 'to') !== 'cc').map((m) => m.email);
+    const ccEmails = members.filter((m) => m.role === 'cc').map((m) => m.email);
+    if (toEmails.length) {
+      document.getElementById('composeToInput').value = appendUniqueRecipients(
+        document.getElementById('composeToInput').value,
+        toEmails
+      );
+    }
+    if (ccEmails.length) {
+      document.getElementById('composeCcInput').value = appendUniqueRecipients(
+        document.getElementById('composeCcInput').value,
+        ccEmails
+      );
+    }
+    document.getElementById('composeStatusMsg').textContent =
+      `Đã điền Nhóm "${group.group_name}" (${toEmails.length} To${ccEmails.length ? ', ' + ccEmails.length + ' CC' : ''}).`;
+  }
+
+  function applyQuickStepToCompose(qs) {
+    if (!qs) return;
+    if (qs.contact_group_id) {
+      const grp = state.contactGroups.find((g) => g.id === Number(qs.contact_group_id));
+      if (grp) {
+        document.getElementById('composeGroupSelect').value = String(grp.id);
+        applyContactGroupToCompose(grp);
+      }
+    }
+    if ((qs.to_emails || []).length) {
+      document.getElementById('composeToInput').value = appendUniqueRecipients(
+        document.getElementById('composeToInput').value,
+        qs.to_emails
+      );
+    }
+    if ((qs.cc_emails || []).length) {
+      document.getElementById('composeCcInput').value = appendUniqueRecipients(
+        document.getElementById('composeCcInput').value,
+        qs.cc_emails
+      );
+    }
+    if (qs.subject_template) {
+      const curSubj = document.getElementById('composeSubjectInput').value.trim();
+      const baseSubj = state.currentEmail ? (state.currentEmail.subject || '') : curSubj;
+      if (!curSubj || qs.action_type === 'compose') {
+        document.getElementById('composeSubjectInput').value = qs.subject_template.replace(/\{subject\}/gi, baseSubj);
+      }
+    }
+    if (qs.body_template) {
+      const curBody = document.getElementById('composeBodyInput').value;
+      if (!curBody.includes(qs.body_template.trim())) {
+        document.getElementById('composeBodyInput').value = curBody.trim()
+          ? `${qs.body_template.trim()}\n\n${curBody}`
+          : qs.body_template;
+      }
+    }
+  }
+
+  function openComposeModal({
+    mode = 'new',
+    email = null,
+    quickStep = null,
+    contactGroup = null,
+    initialDraft = '',
+  } = {}) {
+    populateComposePickers();
+    state.composeAttachments = [];
+    state.composeReplyEmailId = null;
+    state.composeGroupId = null;
+    document.getElementById('composeFilesInput').value = '';
+    renderComposeAttachments();
+    document.getElementById('composeStatusMsg').textContent = '';
+    document.getElementById('composeGroupSelect').value = '';
+    document.getElementById('composeQuickStepSelect').value = '';
+    document.getElementById('composeToInput').value = '';
+    document.getElementById('composeCcInput').value = '';
+    document.getElementById('composeBccInput').value = '';
+    document.getElementById('composeSubjectInput').value = '';
+    document.getElementById('composeBodyInput').value = initialDraft || '';
+
+    const titleMap = {
+      new: 'Soạn & Gửi Email Trực Tiếp Trên App',
+      reply: 'Trả lời Email (Reply) ngay trên App',
+      reply_all: 'Trả lời Tất cả (Reply All) ngay trên App',
+      forward: 'Chuyển tiếp Email (Forward) ngay trên App',
+    };
+    document.getElementById('composeDialogTitle').textContent = titleMap[mode] || titleMap.new;
+
+    if (email && ['reply', 'reply_all', 'forward'].includes(mode)) {
+      const { toList, ccList, subject } = buildReplyTargets(email, mode);
+      document.getElementById('composeSubjectInput').value = subject;
+      if (mode !== 'forward') {
+        state.composeReplyEmailId = email.id;
+        document.getElementById('composeToInput').value = toList.join('; ');
+        document.getElementById('composeCcInput').value = ccList.join('; ');
+        const quoteHeader = `\n\n--- Thư gốc từ ${email.sender_name || email.sender_email || ''} (${fmtDate(email.received_at)}) ---\n`;
+        const origTxt = String(email.body_text || email.preview_text || '').trim().slice(0, 3500);
+        document.getElementById('composeBodyInput').value = (initialDraft ? initialDraft.trim() : '') + quoteHeader + origTxt;
+      } else {
+        const fwdHeader = [
+          initialDraft ? initialDraft.trim() + '\n' : '',
+          '--- Chuyển tiếp thư (Forwarded message) ---',
+          `Từ: ${email.sender_name || ''} <${email.sender_email || ''}>`,
+          `Thời gian: ${fmtDate(email.received_at)}`,
+          `Tiêu đề: ${email.subject || ''}`,
+          '',
+          String(email.body_text || email.preview_text || '').trim(),
+        ].join('\n');
+        document.getElementById('composeBodyInput').value = fwdHeader;
+      }
+    }
+
+    if (contactGroup) {
+      document.getElementById('composeGroupSelect').value = String(contactGroup.id);
+      applyContactGroupToCompose(contactGroup);
+    }
+    if (quickStep) {
+      document.getElementById('composeQuickStepSelect').value = String(quickStep.id);
+      applyQuickStepToCompose(quickStep);
+    }
+
+    document.getElementById('composeDialog').showModal();
+    if (!document.getElementById('composeToInput').value.trim()) {
+      document.getElementById('composeToInput').focus();
+    } else if (!document.getElementById('composeSubjectInput').value.trim()) {
+      document.getElementById('composeSubjectInput').focus();
+    } else {
+      document.getElementById('composeBodyInput').focus();
+    }
+  }
+
+  document.getElementById('btnComposeNewMail').addEventListener('click', () => {
+    openComposeModal({ mode: 'new' });
+  });
+
+  document.getElementById('composeGroupSelect').addEventListener('change', (e) => {
+    const gid = Number(e.target.value);
+    if (!gid) return;
+    const grp = state.contactGroups.find((g) => g.id === gid);
+    if (grp) applyContactGroupToCompose(grp);
+  });
+
+  document.getElementById('composeQuickStepSelect').addEventListener('change', (e) => {
+    const qid = Number(e.target.value);
+    if (!qid) return;
+    const qs = state.quickSteps.find((q) => q.id === qid);
+    if (qs) applyQuickStepToCompose(qs);
+  });
+
+  document.getElementById('btnPickComposeFiles').addEventListener('click', () => {
+    document.getElementById('composeFilesInput').click();
+  });
+
+  document.getElementById('composeFilesInput').addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const f of files) {
+      state.composeAttachments.push(f);
+    }
+    e.target.value = '';
+    renderComposeAttachments();
+  });
+
+  function wireRecipientAutocomplete(inputId, dropdownId) {
+    const inputEl = document.getElementById(inputId);
+    const dropEl = document.getElementById(dropdownId);
+    if (!inputEl || !dropEl) return;
+
+    const closeSuggest = () => dropEl.classList.add('hidden');
+
+    inputEl.addEventListener('input', () => {
+      const raw = inputEl.value;
+      const parts = raw.split(/[;,]/);
+      const lastTok = (parts[parts.length - 1] || '').trim().toLowerCase();
+      if (!lastTok) {
+        closeSuggest();
+        return;
+      }
+
+      const matches = [];
+      for (const g of state.contactGroups) {
+        if (
+          g.group_name.toLowerCase().includes(lastTok) ||
+          String(g.department || '').toLowerCase().includes(lastTok)
+        ) {
+          matches.push({ kind: 'group', item: g });
+        }
+        if (matches.length >= 4) break;
+      }
+      for (const c of state.contacts) {
+        if (
+          c.email.toLowerCase().includes(lastTok) ||
+          String(c.name || '').toLowerCase().includes(lastTok) ||
+          String(c.company_name || '').toLowerCase().includes(lastTok) ||
+          String(c.department || '').toLowerCase().includes(lastTok)
+        ) {
+          matches.push({ kind: 'contact', item: c });
+        }
+        if (matches.length >= 10) break;
+      }
+
+      if (!matches.length) {
+        closeSuggest();
+        return;
+      }
+
+      dropEl.replaceChildren();
+      for (const m of matches) {
+        const btn = mkEl('button', 'contact-suggest-item');
+        btn.type = 'button';
+        if (m.kind === 'group') {
+          const cnt = (m.item.members || []).length;
+          const left = mkEl('span', '', `[Nhóm] ${m.item.group_name}`);
+          left.style.fontWeight = '700';
+          const right = mkEl('span', 'chip chip-teal', `${cnt} thành viên`);
+          btn.append(left, right);
+          btn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean).join('; ');
+            inputEl.value = prefix;
+            applyContactGroupToCompose(m.item);
+            closeSuggest();
+          });
+        } else {
+          const c = m.item;
+          const disp = c.name && c.name !== c.email ? `${c.name} <${c.email}>` : c.email;
+          const metaParts = [c.company_name, c.department].filter(Boolean).join(' • ');
+          btn.append(
+            mkEl('span', '', disp),
+            mkEl('span', 'helper-text', metaParts || entityTypeLabel(c.entity_type))
+          );
+          btn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            const prefix = parts.slice(0, -1).map((s) => s.trim()).filter(Boolean);
+            inputEl.value = appendUniqueRecipients(prefix.join('; '), [c.email]) + '; ';
+            closeSuggest();
+          });
+        }
+        dropEl.appendChild(btn);
+      }
+      dropEl.classList.remove('hidden');
+    });
+
+    inputEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeSuggest();
+    });
+    inputEl.addEventListener('blur', () => setTimeout(closeSuggest, 160));
+  }
+
+  wireRecipientAutocomplete('composeToInput', 'composeToSuggest');
+  wireRecipientAutocomplete('composeCcInput', 'composeCcSuggest');
+
+  document.getElementById('btnSendComposeMail').addEventListener('click', async () => {
+    const toVal = document.getElementById('composeToInput').value.trim();
+    const ccVal = document.getElementById('composeCcInput').value.trim();
+    const bccVal = document.getElementById('composeBccInput').value.trim();
+    const subjVal = document.getElementById('composeSubjectInput').value.trim();
+    const bodyVal = document.getElementById('composeBodyInput').value;
+    const statusEl = document.getElementById('composeStatusMsg');
+
+    if (!toVal && !state.composeGroupId) {
+      statusEl.textContent = 'Vui lòng nhập ít nhất 1 địa chỉ Email người nhận (To) hoặc chọn Nhóm Contact.';
+      document.getElementById('composeToInput').focus();
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append('to', toVal);
+    fd.append('cc', ccVal);
+    fd.append('bcc', bccVal);
+    fd.append('subject', subjVal);
+    fd.append('body_text', bodyVal);
+    if (state.composeReplyEmailId) fd.append('reply_to_email_id', String(state.composeReplyEmailId));
+    if (state.composeGroupId) fd.append('contact_group_id', String(state.composeGroupId));
+    for (const f of state.composeAttachments) {
+      fd.append('attachments', f);
+    }
+
+    const btn = document.getElementById('btnSendComposeMail');
+    btn.disabled = true;
+    statusEl.textContent = 'Đang kết nối máy chủ gửi Email...';
+    try {
+      const res = await api('/api/mail/send', { method: 'POST', body: fd });
+      const repliedId = state.composeReplyEmailId;
+      document.getElementById('composeDialog').close();
+      updateCounts(res.counts);
+      showToast(`Đã gửi email thành công tới ${(res.to || []).length} người nhận (${res.transport})!`);
+      await loadCustomers();
+      await loadContactsGroupsAndQuickSteps();
+      await refreshCenterPane(true);
+      if (repliedId && state.selectedEmailId === repliedId) {
+        await selectEmail(repliedId, state.detailTab);
+      } else if (res.saved_email_id) {
+        await selectEmail(res.saved_email_id, 'mail');
+      }
+    } catch (err) {
+      statusEl.textContent = `Không gửi được: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // ---------------- Contacts, Contact Groups & Quick Steps Hub Dialog ----------------
+  function setCqsTab(tabName) {
+    state.cqsActiveTab = tabName;
+    for (const b of document.querySelectorAll('#cqsTabsBar [data-cqs-tab]')) {
+      b.classList.toggle('active', b.dataset.cqsTab === tabName);
+    }
+    for (const p of document.querySelectorAll('[data-cqs-panel]')) {
+      p.classList.toggle('hidden', p.dataset.cqsPanel !== tabName);
+    }
+  }
+
+  for (const b of document.querySelectorAll('#cqsTabsBar [data-cqs-tab]')) {
+    b.addEventListener('click', () => setCqsTab(b.dataset.cqsTab));
+  }
+
+  function renderCqsGroupsList() {
+    const box = document.getElementById('cqsGroupsList');
+    box.replaceChildren();
+    if (!state.contactGroups.length) {
+      box.appendChild(
+        mkEl('div', 'helper-text', 'Chưa có Nhóm Contact nào. Bấm "Đồng bộ Nhanh" ở góc trên để nạp toàn bộ Contact Group từ Outlook hoặc tự tạo nhóm mới.')
+      );
+      return;
+    }
+
+    for (const g of state.contactGroups) {
+      const members = g.members || [];
+      const toList = members.filter((m) => (m.role || 'to') !== 'cc').map((m) => m.email);
+      const ccList = members.filter((m) => m.role === 'cc').map((m) => m.email);
+
+      const card = mkEl('div', 'thread-msg-card');
+      const hdr = mkEl('div', 'thread-msg-header');
+      const left = mkEl('div', 'chip-row');
+      left.appendChild(mkEl('strong', '', g.group_name));
+      if (g.department) left.appendChild(mkEl('span', 'chip chip-dept', g.department));
+      if (members.length > 0) {
+        left.appendChild(
+          mkEl('span', 'chip chip-teal', `${toList.length} To${ccList.length ? ' • ' + ccList.length + ' CC' : ''}`)
+        );
+      } else {
+        left.appendChild(mkEl('span', 'chip chip-warn', 'Chưa nạp chi tiết thành viên'));
+      }
+
+      const right = mkEl('div', 'chip-row');
+      const btnSendGrp = mkEl('button', 'btn btn-xs btn-primary', 'Soạn Mail cho Nhóm');
+      btnSendGrp.type = 'button';
+      btnSendGrp.addEventListener('click', () => {
+        document.getElementById('contactsQuickStepsDialog').close();
+        openComposeModal({ mode: 'new', contactGroup: g });
+      });
+
+      const btnEditGrp = mkEl('button', 'btn btn-xs', 'Sửa / Điền Email');
+      btnEditGrp.type = 'button';
+      btnEditGrp.addEventListener('click', () => {
+        document.getElementById('grpEditId').value = String(g.id);
+        document.getElementById('grpNameInput').value = g.group_name;
+        document.getElementById('grpDeptInput').value = g.department || '';
+        document.getElementById('grpToEmailsInput').value = toList.join('; ');
+        document.getElementById('grpCcEmailsInput').value = ccList.join('; ');
+        document.getElementById('grpToEmailsInput').focus();
+      });
+
+      const btnDelGrp = mkEl('button', 'btn btn-xs', 'Xóa');
+      btnDelGrp.type = 'button';
+      btnDelGrp.addEventListener('click', async () => {
+        await api(`/api/contact-groups/${g.id}`, { method: 'DELETE' });
+        await loadContactsGroupsAndQuickSteps();
+        renderCqsGroupsList();
+        showToast(`Đã xóa nhóm "${g.group_name}".`);
+      });
+
+      right.append(btnSendGrp, btnEditGrp, btnDelGrp);
+      hdr.append(left, right);
+      card.appendChild(hdr);
+
+      if (members.length > 0) {
+        const lines = [];
+        if (toList.length) lines.push(`To: ${toList.join('; ')}`);
+        if (ccList.length) lines.push(`CC: ${ccList.join('; ')}`);
+        card.appendChild(mkEl('div', 'helper-text', lines.join('\n')));
+      } else if (g.notes) {
+        card.appendChild(mkEl('div', 'helper-text', g.notes));
+      }
+      box.appendChild(card);
+    }
+  }
+
+  function runQuickStepAction(qs) {
+    const act = qs.action_type || 'compose';
+    if (['reply', 'reply_all', 'forward'].includes(act)) {
+      if (!state.currentEmail) {
+        showToast('Hãy chọn 1 email ở danh sách trước khi chạy Quick Step Trả lời / Chuyển tiếp.');
+        return;
+      }
+      openComposeModal({ mode: act, email: state.currentEmail, quickStep: qs });
+    } else {
+      openComposeModal({ mode: 'new', quickStep: qs });
+    }
+  }
+
+  function renderCqsQuickStepsList() {
+    const box = document.getElementById('cqsQuickStepsList');
+    box.replaceChildren();
+    if (!state.quickSteps.length) {
+      box.appendChild(mkEl('div', 'helper-text', 'Chưa có Quick Step nào.'));
+      return;
+    }
+
+    const actionLabels = {
+      compose: 'Soạn Mail Mới',
+      reply_all: 'Reply All',
+      reply: 'Reply',
+      forward: 'Chuyển tiếp (Forward)',
+    };
+
+    for (const qs of state.quickSteps) {
+      const card = mkEl('div', 'thread-msg-card');
+      const hdr = mkEl('div', 'thread-msg-header');
+      const left = mkEl('div', 'chip-row');
+      left.appendChild(mkEl('strong', '', qs.title));
+      left.appendChild(mkEl('span', 'chip chip-teal', actionLabels[qs.action_type] || qs.action_type));
+      if (qs.contact_group_name) {
+        left.appendChild(mkEl('span', 'chip chip-dept', `Nhóm: ${qs.contact_group_name}`));
+      }
+
+      const right = mkEl('div', 'chip-row');
+      const btnRun = mkEl('button', 'btn btn-xs btn-primary', 'Bấm chạy ngay');
+      btnRun.type = 'button';
+      btnRun.addEventListener('click', () => {
+        document.getElementById('contactsQuickStepsDialog').close();
+        runQuickStepAction(qs);
+      });
+
+      const btnDel = mkEl('button', 'btn btn-xs', 'Xóa');
+      btnDel.type = 'button';
+      btnDel.addEventListener('click', async () => {
+        await api(`/api/quick-steps/${qs.id}`, { method: 'DELETE' });
+        await loadContactsGroupsAndQuickSteps();
+        renderCqsQuickStepsList();
+        showToast(`Đã xóa Quick Step "${qs.title}".`);
+      });
+
+      right.append(btnRun, btnDel);
+      hdr.append(left, right);
+      card.appendChild(hdr);
+
+      const previewParts = [];
+      if ((qs.to_emails || []).length) previewParts.push(`Đến: ${qs.to_emails.join('; ')}`);
+      if (qs.subject_template) previewParts.push(`Tiêu đề: ${qs.subject_template}`);
+      if (qs.body_template) previewParts.push(`Mẫu: ${qs.body_template.slice(0, 140)}`);
+      if (previewParts.length) {
+        card.appendChild(mkEl('div', 'helper-text', previewParts.join(' • ')));
+      }
+      box.appendChild(card);
+    }
+  }
+
+  function renderCqsContactsList() {
+    const q = document.getElementById('cqsContactSearchInput').value.trim().toLowerCase();
+    const etype = document.getElementById('cqsContactTypeFilter').value;
+    const box = document.getElementById('cqsContactsList');
+    box.replaceChildren();
+
+    const filtered = state.contacts.filter((c) => {
+      if (etype && (c.entity_type || 'customer') !== etype) return false;
+      if (!q) return true;
+      return (
+        c.email.toLowerCase().includes(q) ||
+        String(c.name || '').toLowerCase().includes(q) ||
+        String(c.company_name || '').toLowerCase().includes(q) ||
+        String(c.department || '').toLowerCase().includes(q)
+      );
+    });
+
+    if (!filtered.length) {
+      box.appendChild(mkEl('div', 'helper-text', 'Không tìm thấy liên hệ khớp bộ lọc.'));
+      return;
+    }
+
+    for (const c of filtered.slice(0, 150)) {
+      const card = mkEl('div', 'thread-msg-card');
+      const hdr = mkEl('div', 'thread-msg-header');
+      const left = mkEl('div', 'chip-row');
+      const label = c.name && c.name !== c.email ? `${c.name} <${c.email}>` : c.email;
+      left.appendChild(mkEl('strong', '', label));
+      left.appendChild(
+        mkEl(
+          'span',
+          formatEntityBadgeClass(c.entity_type),
+          c.company_name
+            ? formatEntityBadgeText(c.company_name, c.entity_type)
+            : entityTypeLabel(c.entity_type)
+        )
+      );
+      if (c.department) left.appendChild(mkEl('span', 'chip chip-dept', c.department));
+
+      const right = mkEl('div', 'chip-row');
+      const btnMail = mkEl('button', 'btn btn-xs btn-primary', 'Gửi Mail');
+      btnMail.type = 'button';
+      btnMail.addEventListener('click', () => {
+        document.getElementById('contactsQuickStepsDialog').close();
+        openComposeModal({ mode: 'new' });
+        document.getElementById('composeToInput').value = c.email;
+        document.getElementById('composeSubjectInput').focus();
+      });
+
+      const btnRule = mkEl('button', 'btn btn-xs', 'Chia Bộ phận');
+      btnRule.type = 'button';
+      btnRule.addEventListener('click', async () => {
+        document.getElementById('contactsQuickStepsDialog').close();
+        await populateCustomerDialog(c.customer_id || state.customerId);
+        document.getElementById('ruleTypeSelect').value = 'email';
+        document.getElementById('ruleValueInput').value = c.email;
+        document.getElementById('ruleDeptInput').value = c.department || '';
+        document.getElementById('customerDialog').showModal();
+        document.getElementById('ruleDeptInput').focus();
+      });
+
+      right.append(btnMail, btnRule);
+      hdr.append(left, right);
+      card.appendChild(hdr);
+      box.appendChild(card);
+    }
+  }
+
+  function renderAllCqsPanels() {
+    renderCqsGroupsList();
+    renderCqsQuickStepsList();
+    renderCqsContactsList();
+  }
+
+  document.getElementById('btnOpenContactsQuickSteps').addEventListener('click', async () => {
+    await loadContactsGroupsAndQuickSteps();
+    renderAllCqsPanels();
+    document.getElementById('contactsQuickStepsDialog').showModal();
+  });
+
+  document.getElementById('cqsContactSearchInput').addEventListener('input', renderCqsContactsList);
+  document.getElementById('cqsContactTypeFilter').addEventListener('change', renderCqsContactsList);
+
+  document.getElementById('btnSyncOutlookFast').addEventListener('click', async () => {
+    const btn = document.getElementById('btnSyncOutlookFast');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/outlook/sync-contacts-quicksteps', {
+        method: 'POST',
+        json: { read_outlook_members: false },
+      });
+      await loadContactsGroupsAndQuickSteps();
+      renderAllCqsPanels();
+      showToast(
+        `Đã đồng bộ nhanh ${res.outlook_groups_found || 0} Nhóm Contact, ${res.outlook_quick_steps_found || 0} Quick Step & ${res.contacts_count || 0} liên hệ!`
+      );
+    } catch (err) {
+      showToast(`Lỗi đồng bộ: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnSyncOutlookDeepMembers').addEventListener('click', async () => {
+    const btn = document.getElementById('btnSyncOutlookDeepMembers');
+    btn.disabled = true;
+    showToast('Đang nạp thành viên các Contact Group từ Outlook (Nếu Outlook hỏi, hãy chọn Allow access for 1 minute)...');
+    try {
+      const res = await api('/api/outlook/sync-contacts-quicksteps', {
+        method: 'POST',
+        json: { read_outlook_members: true },
+      });
+      await loadContactsGroupsAndQuickSteps();
+      renderAllCqsPanels();
+      showToast(
+        `Đã nạp chi tiết thành viên cho ${res.outlook_groups_with_members || 0}/${res.outlook_groups_found || 0} Nhóm Contact từ Outlook!`
+      );
+    } catch (err) {
+      showToast(`Lỗi đọc thành viên từ Outlook: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnSaveContactGroup').addEventListener('click', async () => {
+    const gname = document.getElementById('grpNameInput').value.trim();
+    const dept = document.getElementById('grpDeptInput').value.trim();
+    const toList = parseEmailTokens(document.getElementById('grpToEmailsInput').value);
+    const ccList = parseEmailTokens(document.getElementById('grpCcEmailsInput').value);
+    const editId = document.getElementById('grpEditId').value.trim();
+    if (!gname) {
+      showToast('Vui lòng nhập Tên Nhóm Contact.');
+      return;
+    }
+    const members = [
+      ...toList.map((e) => ({ email: e, role: 'to' })),
+      ...ccList.map((e) => ({ email: e, role: 'cc' })),
+    ];
+    await api('/api/contact-groups', {
+      method: 'POST',
+      json: {
+        id: editId ? Number(editId) : null,
+        group_name: gname,
+        department: dept,
+        members,
+      },
+    });
+    document.getElementById('grpEditId').value = '';
+    document.getElementById('grpNameInput').value = '';
+    document.getElementById('grpDeptInput').value = '';
+    document.getElementById('grpToEmailsInput').value = '';
+    document.getElementById('grpCcEmailsInput').value = '';
+    await loadContactsGroupsAndQuickSteps();
+    renderCqsGroupsList();
+    showToast(`Đã lưu Nhóm Contact "${gname}" (${members.length} thành viên).`);
+  });
+
+  document.getElementById('btnSaveQuickStep').addEventListener('click', async () => {
+    const title = document.getElementById('qsTitleInput').value.trim();
+    if (!title) {
+      showToast('Vui lòng nhập Tên Quick Step.');
+      return;
+    }
+    const actType = document.getElementById('qsActionTypeSelect').value;
+    const grpVal = document.getElementById('qsGroupSelect').value;
+    const toExtra = parseEmailTokens(document.getElementById('qsToInput').value);
+    const subj = document.getElementById('qsSubjectInput').value.trim();
+    const body = document.getElementById('qsBodyInput').value;
+
+    await api('/api/quick-steps', {
+      method: 'POST',
+      json: {
+        title,
+        action_type: actType,
+        contact_group_id: grpVal ? Number(grpVal) : null,
+        to_emails: toExtra,
+        subject_template: subj,
+        body_template: body,
+      },
+    });
+    document.getElementById('qsTitleInput').value = '';
+    document.getElementById('qsToInput').value = '';
+    document.getElementById('qsSubjectInput').value = '';
+    document.getElementById('qsBodyInput').value = '';
+    await loadContactsGroupsAndQuickSteps();
+    renderCqsQuickStepsList();
+    showToast(`Đã lưu Quick Step "${title}".`);
   });
 
   // Daily Briefing
@@ -1981,6 +3132,7 @@
 
     updateCounts(healthRes.counts);
     await loadCustomers();
+    await loadContactsGroupsAndQuickSteps();
     await refreshCenterPane(preserveSelection);
 
     if (!envRes.onboarding_completed) {

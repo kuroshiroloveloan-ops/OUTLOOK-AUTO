@@ -124,6 +124,8 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 display_name TEXT NOT NULL,
                 primary_domain TEXT NOT NULL DEFAULT '',
+                entity_type TEXT NOT NULL DEFAULT 'customer',
+                default_department TEXT NOT NULL DEFAULT '',
                 is_vip INTEGER NOT NULL DEFAULT 0,
                 ignore_sla INTEGER NOT NULL DEFAULT 0,
                 sla_reply_hours REAL NOT NULL DEFAULT 0,
@@ -138,6 +140,7 @@ class Database:
                 customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
                 match_type TEXT NOT NULL, -- 'email' | 'domain' | 'subject_keyword'
                 match_value TEXT NOT NULL,
+                department TEXT NOT NULL DEFAULT '',
                 UNIQUE(match_type, match_value)
             );
 
@@ -153,6 +156,7 @@ class Database:
                 in_reply_to TEXT NOT NULL DEFAULT '',
                 thread_key TEXT NOT NULL DEFAULT '',
                 customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                department TEXT NOT NULL DEFAULT '',
                 direction TEXT NOT NULL DEFAULT 'inbound',
                 is_direct_to_me INTEGER NOT NULL DEFAULT 1,
                 subject TEXT NOT NULL DEFAULT '',
@@ -235,6 +239,46 @@ class Database:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS contacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL UNIQUE,
+                company_name TEXT NOT NULL DEFAULT '',
+                customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                entity_type TEXT NOT NULL DEFAULT 'customer',
+                department TEXT NOT NULL DEFAULT '',
+                interaction_count INTEGER NOT NULL DEFAULT 1,
+                source TEXT NOT NULL DEFAULT 'email_history',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);
+
+            CREATE TABLE IF NOT EXISTS contact_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_name TEXT NOT NULL UNIQUE,
+                members_json TEXT NOT NULL DEFAULT '[]',
+                customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                department TEXT NOT NULL DEFAULT '',
+                outlook_entry_id TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quick_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'compose',
+                contact_group_id INTEGER REFERENCES contact_groups(id) ON DELETE SET NULL,
+                to_emails_json TEXT NOT NULL DEFAULT '[]',
+                cc_emails_json TEXT NOT NULL DEFAULT '[]',
+                subject_template TEXT NOT NULL DEFAULT '',
+                body_template TEXT NOT NULL DEFAULT '',
+                mark_handled INTEGER NOT NULL DEFAULT 1,
+                department_tag TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TEXT NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
                 subject,
                 sender_name,
@@ -253,6 +297,17 @@ class Database:
         }
         if "ignore_sla" not in cust_cols:
             self._conn.execute("ALTER TABLE customers ADD COLUMN ignore_sla INTEGER NOT NULL DEFAULT 0")
+        if "entity_type" not in cust_cols:
+            self._conn.execute("ALTER TABLE customers ADD COLUMN entity_type TEXT NOT NULL DEFAULT 'customer'")
+        if "default_department" not in cust_cols:
+            self._conn.execute("ALTER TABLE customers ADD COLUMN default_department TEXT NOT NULL DEFAULT ''")
+
+        rule_cols = {
+            str(r["name"]).lower()
+            for r in self._conn.execute("PRAGMA table_info(customer_rules)").fetchall()
+        }
+        if "department" not in rule_cols:
+            self._conn.execute("ALTER TABLE customer_rules ADD COLUMN department TEXT NOT NULL DEFAULT ''")
 
         email_cols = {
             str(r["name"]).lower()
@@ -263,6 +318,9 @@ class Database:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_subject_base ON emails(subject_base, received_at ASC)")
         if "user_handled" not in email_cols:
             self._conn.execute("ALTER TABLE emails ADD COLUMN user_handled INTEGER NOT NULL DEFAULT 0")
+        if "department" not in email_cols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN department TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_department ON emails(department)")
         self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -274,7 +332,52 @@ class Database:
                 [(title, lang, body, now) for title, lang, body in _DEFAULT_TEMPLATES],
             )
             self._conn.commit()
+
+        qs_cnt = self._conn.execute("SELECT COUNT(*) FROM quick_steps").fetchone()[0]
+        if qs_cnt == 0:
+            now = _now_iso()
+            default_qs = [
+                (
+                    "Phản hồi Đã nhận & Đang xử lý",
+                    "reply_all",
+                    "",
+                    "Chào Anh/Chị,\n\nMình đã nhận được thông tin & chứng từ của bên mình, đang tiến hành kiểm tra và sẽ phản hồi kết quả sớm nhất ạ.\n\nTrân trọng,",
+                    1,
+                    "default",
+                    now,
+                ),
+                (
+                    "Chuyển tiếp Nội bộ xử lý",
+                    "forward",
+                    "[Nội bộ] Nhờ kiểm tra xử lý: ",
+                    "Chào Anh/Chị,\n\nNhờ bộ phận mình kiểm tra và hỗ trợ xử lý giúp nội dung email bên dưới nhé.\n\nTrân trọng,",
+                    0,
+                    "default",
+                    now,
+                ),
+                (
+                    "Gửi Bộ chứng từ / Báo giá mới",
+                    "compose",
+                    "[Chứng từ / Báo giá] ",
+                    "Chào Anh/Chị,\n\nMình xin gửi đính kèm bộ chứng từ / báo giá theo kế hoạch. Nhờ Anh/Chị kiểm tra và xác nhận giúp mình nhé.\n\nTrân trọng,",
+                    1,
+                    "default",
+                    now,
+                ),
+            ]
+            self._conn.executemany(
+                """
+                INSERT INTO quick_steps(title, action_type, subject_template, body_template, mark_handled, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                default_qs,
+            )
+            self._conn.commit()
+
         self._repair_legacy_greeting_summaries()
+        c_cnt = self._conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
+        if c_cnt == 0:
+            self.harvest_contacts_from_emails()
 
     def _repair_legacy_greeting_summaries(self) -> None:
         from outlook_assistant.analyzer import _is_greeting_only_line, is_automated_einvoice_or_system_notice
@@ -401,6 +504,9 @@ class Database:
             self._conn.executescript(
                 """
                 DELETE FROM emails_fts;
+                DELETE FROM quick_steps;
+                DELETE FROM contact_groups;
+                DELETE FROM contacts;
                 DELETE FROM tasks;
                 DELETE FROM attachments;
                 DELETE FROM attachment_text_cache;
@@ -612,31 +718,58 @@ class Database:
         sla_reply_hours: float = 0.0,
         notes: str = "",
         color_tag: str = "#0D9488",
+        entity_type: str = "customer",
+        default_department: str = "",
     ) -> int:
         dom = primary_domain.strip().lower()
-        clean_name = display_name.strip() or dom or "Khách hàng chưa đặt tên"
+        etype = entity_type.strip().lower() if entity_type in {"customer", "supplier", "internal"} else "customer"
+        dept = default_department.strip()
+        clean_name = display_name.strip() or dom or "Đơn vị chưa đặt tên"
         with self._lock:
+            existing = None
             if dom:
                 existing = self._conn.execute(
-                    "SELECT id FROM customers WHERE lower(primary_domain) = ?", (dom,)
+                    "SELECT id, entity_type, default_department FROM customers WHERE lower(primary_domain) = ?",
+                    (dom,),
                 ).fetchone()
-                if existing:
-                    return int(existing["id"])
-            existing_name = self._conn.execute(
-                "SELECT id FROM customers WHERE lower(display_name) = ?", (clean_name.lower(),)
-            ).fetchone()
-            if existing_name:
-                return int(existing_name["id"])
+            if not existing:
+                existing = self._conn.execute(
+                    "SELECT id, entity_type, default_department FROM customers WHERE lower(display_name) = ?",
+                    (clean_name.lower(),),
+                ).fetchone()
+            if existing:
+                cid = int(existing["id"])
+                if etype != "customer" or dept:
+                    self._conn.execute(
+                        "UPDATE customers SET entity_type = ?, default_department = COALESCE(NULLIF(?, ''), default_department) WHERE id = ?",
+                        (etype if etype != "customer" else existing["entity_type"], dept, cid),
+                    )
+                    self._conn.commit()
+                return cid
 
             cur = self._conn.execute(
                 """
-                INSERT INTO customers(display_name, primary_domain, is_vip, sla_reply_hours, notes, color_tag, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO customers(
+                    display_name, primary_domain, entity_type, default_department,
+                    is_vip, sla_reply_hours, notes, color_tag, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_name, dom, int(is_vip), float(sla_reply_hours), notes, color_tag, _now_iso()),
+                (clean_name, dom, etype, dept, int(is_vip), float(sla_reply_hours), notes, color_tag, _now_iso()),
             )
+            cid = int(cur.lastrowid)
+            if dom:
+                self._conn.execute(
+                    """
+                    INSERT INTO customer_rules(customer_id, match_type, match_value, department)
+                    VALUES (?, 'domain', ?, ?)
+                    ON CONFLICT(match_type, match_value) DO UPDATE SET
+                        customer_id = excluded.customer_id,
+                        department = COALESCE(NULLIF(excluded.department, ''), customer_rules.department)
+                    """,
+                    (cid, dom, dept),
+                )
             self._conn.commit()
-            return int(cur.lastrowid)
+            return cid
 
     def get_customer(self, customer_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -661,20 +794,33 @@ class Database:
         sla_reply_hours: float | None = None,
         notes: str | None = None,
         color_tag: str | None = None,
+        entity_type: str | None = None,
+        default_department: str | None = None,
     ) -> None:
         with self._lock:
             cur_row = self._conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
             if not cur_row:
                 return
+            next_etype = (
+                entity_type.strip().lower()
+                if (entity_type is not None and entity_type.strip().lower() in {"customer", "supplier", "internal"})
+                else str(cur_row["entity_type"] or "customer")
+            )
+            next_dept = default_department.strip() if default_department is not None else str(cur_row["default_department"] or "")
             next_ignore = int(ignore_sla) if ignore_sla is not None else int(cur_row["ignore_sla"])
+            if next_etype == "internal" and ignore_sla is None:
+                next_ignore = 1
             self._conn.execute(
                 """
                 UPDATE customers
-                SET display_name = ?, is_vip = ?, ignore_sla = ?, sla_reply_hours = ?, notes = ?, color_tag = ?
+                SET display_name = ?, entity_type = ?, default_department = ?,
+                    is_vip = ?, ignore_sla = ?, sla_reply_hours = ?, notes = ?, color_tag = ?
                 WHERE id = ?
                 """,
                 (
                     display_name.strip() if display_name is not None else cur_row["display_name"],
+                    next_etype,
+                    next_dept,
                     int(is_vip) if is_vip is not None else cur_row["is_vip"],
                     next_ignore,
                     float(sla_reply_hours) if sla_reply_hours is not None else cur_row["sla_reply_hours"],
@@ -683,7 +829,12 @@ class Database:
                     customer_id,
                 ),
             )
-            if next_ignore:
+            if next_etype == "internal":
+                self._conn.execute(
+                    "UPDATE emails SET direction = 'internal', reply_state = 'none' WHERE customer_id = ?",
+                    (customer_id,),
+                )
+            if next_ignore or next_etype == "internal":
                 now_ts = _now_iso()
                 self._conn.execute(
                     "UPDATE emails SET reply_state = 'none' WHERE customer_id = ? AND reply_state = 'unreplied'",
@@ -789,16 +940,19 @@ class Database:
             self._conn.commit()
         return domains
 
-    def add_customer_rule(self, customer_id: int, match_type: str, match_value: str) -> int:
+    def add_customer_rule(self, customer_id: int, match_type: str, match_value: str, department: str = "") -> int:
         val_norm = match_value.strip().lower().lstrip("@") if match_type == "domain" else match_value.strip().lower()
+        dept_clean = department.strip()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO customer_rules(customer_id, match_type, match_value)
-                VALUES (?, ?, ?)
-                ON CONFLICT(match_type, match_value) DO UPDATE SET customer_id = excluded.customer_id
+                INSERT INTO customer_rules(customer_id, match_type, match_value, department)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(match_type, match_value) DO UPDATE SET
+                    customer_id = excluded.customer_id,
+                    department = excluded.department
                 """,
-                (customer_id, match_type, val_norm),
+                (customer_id, match_type, val_norm, dept_clean),
             )
             row = self._conn.execute(
                 "SELECT id FROM customer_rules WHERE match_type = ? AND match_value = ?",
@@ -814,7 +968,16 @@ class Database:
 
     def list_customer_rules(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM customer_rules ORDER BY id ASC").fetchall()
+            rows = self._conn.execute(
+                """
+                SELECT r.*, c.display_name AS customer_name,
+                       c.entity_type AS entity_type,
+                       c.default_department AS customer_default_department
+                FROM customer_rules r
+                JOIN customers c ON c.id = r.customer_id
+                ORDER BY r.id ASC
+                """
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def find_customer_by_domain(self, domain: str) -> int | None:
@@ -843,7 +1006,38 @@ class Database:
                 ORDER BY c.is_vip DESC, unreplied_count DESC, last_email_at DESC, c.display_name ASC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            dept_rows = self._conn.execute(
+                """
+                SELECT customer_id, department, COUNT(*) AS cnt
+                FROM emails
+                WHERE customer_id IS NOT NULL AND department != ''
+                GROUP BY customer_id, department
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
+            rule_depts = self._conn.execute(
+                "SELECT DISTINCT customer_id, department FROM customer_rules WHERE department != ''"
+            ).fetchall()
+            dept_map: dict[int, list[dict[str, Any]]] = {}
+            seen_d: dict[int, set[str]] = {}
+            for dr in dept_rows:
+                cid = int(dr["customer_id"])
+                dname = str(dr["department"])
+                dept_map.setdefault(cid, []).append({"name": dname, "count": int(dr["cnt"])})
+                seen_d.setdefault(cid, set()).add(dname)
+            for rr in rule_depts:
+                cid = int(rr["customer_id"])
+                dname = str(rr["department"])
+                if dname not in seen_d.get(cid, set()):
+                    dept_map.setdefault(cid, []).append({"name": dname, "count": 0})
+                    seen_d.setdefault(cid, set()).add(dname)
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["departments"] = dept_map.get(int(d["id"]), [])
+                out.append(d)
+            return out
 
     # ---------------- Emails, Attachments & FTS5 ----------------
     def _refresh_email_fts(self, email_id: int) -> None:
@@ -886,6 +1080,7 @@ class Database:
         direction: str,
         is_direct_to_me: bool,
         thread_key: str,
+        department: str = "",
     ) -> int:
         recipients_payload = json.dumps(
             {"to": header.to_recipients, "cc": header.cc_recipients},
@@ -903,7 +1098,7 @@ class Database:
                 existing = self._conn.execute(
                     """
                     SELECT id, account_id, message_uid, connector_type, store_id, body_status,
-                           customer_id, direction, is_direct_to_me, thread_key, recipients_json
+                           customer_id, department, direction, is_direct_to_me, thread_key, recipients_json
                     FROM emails
                     WHERE message_uid = ? OR internet_msg_id = ?
                     ORDER BY CASE WHEN message_uid = ? THEN 0 ELSE 1 END ASC
@@ -915,7 +1110,7 @@ class Database:
                 existing = self._conn.execute(
                     """
                     SELECT id, account_id, message_uid, connector_type, store_id, body_status,
-                           customer_id, direction, is_direct_to_me, thread_key, recipients_json
+                           customer_id, department, direction, is_direct_to_me, thread_key, recipients_json
                     FROM emails
                     WHERE message_uid = ?
                     """,
@@ -926,6 +1121,7 @@ class Database:
                 eid = int(existing["id"])
                 is_hydrated = existing["body_status"] == "hydrated"
                 keep_cust = existing["customer_id"] if (is_hydrated and existing["customer_id"] is not None) else (customer_id if customer_id is not None else existing["customer_id"])
+                keep_dept = existing["department"] if (is_hydrated and existing["department"]) else (department or existing["department"] or "")
                 keep_dir = existing["direction"] if is_hydrated else direction
                 keep_direct = int(existing["is_direct_to_me"]) if is_hydrated else int(is_direct_to_me)
                 keep_tkey = existing["thread_key"] if (is_hydrated and existing["thread_key"]) else thread_key
@@ -951,7 +1147,7 @@ class Database:
                     SET account_id = ?, message_uid = ?, connector_type = ?, store_id = ?,
                         folder_id = ?, entry_id = ?, body_status = ?, subject_base = ?,
                         is_unread = ?, importance = ?, has_attachments = ?,
-                        customer_id = ?, direction = ?, is_direct_to_me = ?, thread_key = ?, recipients_json = ?
+                        customer_id = ?, department = ?, direction = ?, is_direct_to_me = ?, thread_key = ?, recipients_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -967,6 +1163,7 @@ class Database:
                         int(header.importance),
                         int(header.has_attachments),
                         keep_cust,
+                        keep_dept,
                         keep_dir,
                         keep_direct,
                         keep_tkey,
@@ -982,11 +1179,11 @@ class Database:
                 """
                 INSERT INTO emails(
                     account_id, message_uid, connector_type, store_id, folder_id, entry_id,
-                    internet_msg_id, in_reply_to, thread_key, customer_id, direction, is_direct_to_me,
+                    internet_msg_id, in_reply_to, thread_key, customer_id, department, direction, is_direct_to_me,
                     subject, subject_base, sender_name, sender_email, recipients_json, received_at,
                     is_unread, importance, has_attachments, preview_text, body_text,
                     body_status, ai_status, raw_meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preview_only', 'pending', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preview_only', 'pending', ?)
                 """,
                 (
                     account_id,
@@ -999,6 +1196,7 @@ class Database:
                     header.in_reply_to,
                     thread_key,
                     customer_id,
+                    department,
                     direction,
                     int(is_direct_to_me),
                     header.subject,
@@ -1035,6 +1233,7 @@ class Database:
         direction: str | None = None,
         is_direct_to_me: bool | None = None,
         thread_key: str | None = None,
+        department: str | None = None,
     ) -> None:
         clean_html = sanitize_email_html(detail.body_html) if detail.body_html else ""
         real_att_count = sum(1 for a in detail.attachments if not a.is_inline_noise)
@@ -1059,7 +1258,7 @@ class Database:
                     sender_email = COALESCE(NULLIF(?, ''), sender_email),
                     internet_msg_id = COALESCE(NULLIF(?, ''), internet_msg_id),
                     in_reply_to = COALESCE(NULLIF(?, ''), in_reply_to),
-                    customer_id = ?, direction = ?, is_direct_to_me = ?, thread_key = ?
+                    customer_id = ?, department = ?, direction = ?, is_direct_to_me = ?, thread_key = ?
                 WHERE id = ?
                 """,
                 (
@@ -1074,6 +1273,7 @@ class Database:
                     detail.header.internet_msg_id,
                     detail.header.in_reply_to,
                     customer_id if customer_id is not None else cur_row["customer_id"],
+                    department if (department is not None and department != "") else (cur_row["department"] or ""),
                     direction if direction is not None else cur_row["direction"],
                     int(is_direct_to_me) if is_direct_to_me is not None else cur_row["is_direct_to_me"],
                     thread_key if thread_key is not None else cur_row["thread_key"],
@@ -1180,7 +1380,9 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+                       c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
+                       c.default_department AS customer_default_department
                 FROM emails e
                 LEFT JOIN customers c ON c.id = e.customer_id
                 WHERE e.id = ?
@@ -1208,6 +1410,9 @@ class Database:
         d = dict(row)
         d["recipients"] = json.loads(d.get("recipients_json") or '{"to":[],"cc":[]}')
         d["extracted_refs"] = json.loads(d.get("extracted_refs_json") or "[]")
+        d["department"] = str(d.get("department") or d.get("customer_default_department") or "")
+        if not d.get("customer_entity_type"):
+            d["customer_entity_type"] = "internal" if d.get("direction") == "internal" else "customer"
         return d
 
     def search_emails_fts(
@@ -1219,7 +1424,9 @@ class Database:
             return self.list_emails(customer_id=customer_id, limit=limit)
         fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
         sql = """
-            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+                   c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
+                   c.default_department AS customer_default_department
             FROM emails_fts f
             JOIN emails e ON e.id = f.rowid
             LEFT JOIN customers c ON c.id = e.customer_id
@@ -1286,7 +1493,9 @@ class Database:
                 params.extend([reply_to, reply_to])
 
             sql = f"""
-                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+                SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+                       c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
+                       c.default_department AS customer_default_department
                 FROM emails e
                 LEFT JOIN customers c ON c.id = e.customer_id
                 WHERE {' OR '.join(conds)}
@@ -1377,11 +1586,15 @@ class Database:
         limit: int = 150,
         offset: int = 0,
         group_threads: bool = False,
+        entity_type: str = "",
+        department: str = "",
     ) -> list[dict[str, Any]]:
         fetch_limit = limit * 3 if group_threads else limit
         if search_query.strip():
             results = self.search_emails_fts(search_query, customer_id=customer_id, limit=fetch_limit)
-            filtered = self._filter_emails_in_memory(results, view=view, date_from=date_from, date_to=date_to)
+            filtered = self._filter_emails_in_memory(
+                results, view=view, date_from=date_from, date_to=date_to, entity_type=entity_type, department=department
+            )
             return self._attach_thread_counts_and_group(filtered, group_threads=group_threads, limit=limit)
 
         clauses: list[str] = []
@@ -1389,6 +1602,16 @@ class Database:
         if customer_id is not None:
             clauses.append("e.customer_id = ?")
             params.append(customer_id)
+        if entity_type:
+            et = entity_type.strip().lower()
+            if et == "internal":
+                clauses.append("(e.direction = 'internal' OR c.entity_type = 'internal')")
+            else:
+                clauses.append("c.entity_type = ?")
+                params.append(et)
+        if department.strip():
+            clauses.append("(lower(e.department) = lower(?) OR (e.department = '' AND lower(COALESCE(c.default_department, '')) = lower(?)))")
+            params.extend([department.strip(), department.strip()])
         if view == "unreplied":
             clauses.append("e.reply_state = 'unreplied'")
         elif view == "waiting_reply":
@@ -1415,7 +1638,9 @@ class Database:
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip, c.color_tag AS customer_color
+            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+                   c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
+                   c.default_department AS customer_default_department
             FROM emails e
             LEFT JOIN customers c ON c.id = e.customer_id
             {where}
@@ -1429,14 +1654,28 @@ class Database:
         return self._attach_thread_counts_and_group(items, group_threads=group_threads, limit=limit)
 
     def _filter_emails_in_memory(
-        self, items: list[dict[str, Any]], view: str, date_from: str, date_to: str
+        self,
+        items: list[dict[str, Any]],
+        view: str,
+        date_from: str,
+        date_to: str,
+        entity_type: str = "",
+        department: str = "",
     ) -> list[dict[str, Any]]:
         out = []
         today_s, today_e = _local_day_bounds_utc(datetime.now().strftime("%Y-%m-%d"))
         s_from = (_local_day_bounds_utc(date_from)[0] if len(date_from) == 10 else normalize_iso_utc(date_from)) if date_from else ""
         s_to = (_local_day_bounds_utc(date_to)[1] if len(date_to) == 10 else normalize_iso_utc(date_to)) if date_to else ""
+        et_low = entity_type.strip().lower()
+        dept_low = department.strip().lower()
         for it in items:
             rec = str(it.get("received_at", ""))
+            if et_low:
+                it_et = str(it.get("customer_entity_type") or ("internal" if it.get("direction") == "internal" else "customer")).lower()
+                if it_et != et_low:
+                    continue
+            if dept_low and str(it.get("department") or "").strip().lower() != dept_low:
+                continue
             if view == "unreplied" and it.get("reply_state") != "unreplied":
                 continue
             if view == "waiting_reply" and it.get("reply_state") != "waiting_reply":
@@ -1905,6 +2144,408 @@ class Database:
     def delete_reply_template(self, template_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM reply_templates WHERE id = ?", (template_id,))
+            self._conn.commit()
+
+    # ---------------- Contacts, Contact Groups & Quick Steps ----------------
+    def harvest_contacts_from_emails(self, my_emails: list[str] | None = None) -> int:
+        my_set = {str(e).strip().lower() for e in (my_emails or []) if str(e).strip()}
+        now_ts = _now_iso()
+        with self._lock:
+            email_rule_depts = {
+                str(r["match_value"]).lower(): (int(r["customer_id"]), str(r["department"] or ""))
+                for r in self._conn.execute(
+                    "SELECT customer_id, match_value, department FROM customer_rules WHERE match_type = 'email'"
+                ).fetchall()
+            }
+            cust_meta = {
+                int(r["id"]): (
+                    str(r["display_name"] or ""),
+                    str(r["entity_type"] or "customer"),
+                    str(r["default_department"] or ""),
+                    str(r["primary_domain"] or "").lower(),
+                )
+                for r in self._conn.execute("SELECT id, display_name, entity_type, default_department, primary_domain FROM customers").fetchall()
+            }
+            dom_to_cust = {meta[3]: cid for cid, meta in cust_meta.items() if meta[3]}
+
+            rows = self._conn.execute(
+                "SELECT sender_name, sender_email, recipients_json, customer_id, department, direction FROM emails"
+            ).fetchall()
+
+            agg: dict[str, dict[str, Any]] = {}
+
+            def _record(addr_raw: str, name_raw: str, hint_cid: int | None, hint_dept: str, hint_dir: str) -> None:
+                addr = (addr_raw or "").strip().lower()
+                if not addr or "@" not in addr or addr in my_set:
+                    return
+                entry = agg.get(addr)
+                if entry is None:
+                    entry = {"name": "", "count": 0, "cid": None, "dept": "", "etype": ""}
+                    agg[addr] = entry
+                entry["count"] += 1
+                clean_n = (name_raw or "").strip().strip("'\"")
+                if clean_n and clean_n.lower() != addr and len(clean_n) > len(entry["name"]):
+                    entry["name"] = clean_n
+                if addr in email_rule_depts:
+                    rcid, rdept = email_rule_depts[addr]
+                    entry["cid"] = rcid
+                    if rdept:
+                        entry["dept"] = rdept
+                else:
+                    dom = addr.split("@", 1)[1]
+                    if dom in dom_to_cust:
+                        entry["cid"] = dom_to_cust[dom]
+                    elif hint_cid and entry["cid"] is None and hint_dir == "inbound":
+                        entry["cid"] = hint_cid
+                if hint_dept and not entry["dept"] and hint_dir in ("inbound", "internal"):
+                    entry["dept"] = hint_dept
+                if hint_dir == "internal" and not entry["etype"]:
+                    entry["etype"] = "internal"
+
+            for r in rows:
+                s_em = str(r["sender_email"] or "").strip().lower()
+                s_nm = str(r["sender_name"] or "")
+                rcid = int(r["customer_id"]) if r["customer_id"] is not None else None
+                rdept = str(r["department"] or "")
+                rdir = str(r["direction"] or "inbound")
+                if s_em:
+                    _record(s_em, s_nm, rcid, rdept, rdir)
+                try:
+                    recips = json.loads(r["recipients_json"] or "{}")
+                except Exception:
+                    recips = {}
+                for bucket in ("to", "cc"):
+                    for p in recips.get(bucket) or []:
+                        _record(str(p.get("email") or ""), str(p.get("name") or ""), None, "", "")
+
+            upserted = 0
+            for addr, info in agg.items():
+                cid = info["cid"]
+                comp_name, etype, def_dept = ("", info["etype"] or "customer", "")
+                if cid and cid in cust_meta:
+                    comp_name, etype, def_dept, _ = cust_meta[cid]
+                dept = info["dept"] or def_dept
+                disp_name = info["name"] or addr.split("@", 1)[0]
+                self._conn.execute(
+                    """
+                    INSERT INTO contacts(name, email, company_name, customer_id, entity_type, department, interaction_count, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'email_history', ?)
+                    ON CONFLICT(email) DO UPDATE SET
+                        name = CASE WHEN contacts.source = 'manual' AND contacts.name != '' THEN contacts.name ELSE excluded.name END,
+                        company_name = COALESCE(NULLIF(excluded.company_name, ''), contacts.company_name),
+                        customer_id = COALESCE(excluded.customer_id, contacts.customer_id),
+                        entity_type = CASE WHEN contacts.source = 'manual' THEN contacts.entity_type ELSE excluded.entity_type END,
+                        department = COALESCE(NULLIF(excluded.department, ''), contacts.department),
+                        interaction_count = excluded.interaction_count,
+                        updated_at = excluded.updated_at
+                    """,
+                    (disp_name, addr, comp_name, cid, etype, dept, int(info["count"]), now_ts),
+                )
+                upserted += 1
+            self._conn.commit()
+            return upserted
+
+    def upsert_contact(
+        self,
+        email: str,
+        name: str = "",
+        company_name: str = "",
+        customer_id: int | None = None,
+        entity_type: str = "customer",
+        department: str = "",
+        source: str = "manual",
+    ) -> int:
+        addr = email.strip().lower()
+        if not addr or "@" not in addr:
+            raise ValueError("Địa chỉ email liên hệ không hợp lệ.")
+        now_ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contacts(name, email, company_name, customer_id, entity_type, department, interaction_count, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
+                    company_name = COALESCE(NULLIF(excluded.company_name, ''), contacts.company_name),
+                    customer_id = COALESCE(excluded.customer_id, contacts.customer_id),
+                    entity_type = excluded.entity_type,
+                    department = COALESCE(NULLIF(excluded.department, ''), contacts.department),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (name.strip() or addr.split("@", 1)[0], addr, company_name.strip(), customer_id, entity_type, department.strip(), source, now_ts),
+            )
+            row = self._conn.execute("SELECT id FROM contacts WHERE email = ?", (addr,)).fetchone()
+            self._conn.commit()
+            return int(row["id"])
+
+    def list_contacts(
+        self,
+        q: str = "",
+        entity_type: str = "",
+        customer_id: int | None = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append("(ct.name LIKE ? OR ct.email LIKE ? OR ct.company_name LIKE ? OR ct.department LIKE ?)")
+            params.extend([like, like, like, like])
+        if entity_type.strip():
+            clauses.append("ct.entity_type = ?")
+            params.append(entity_type.strip().lower())
+        if customer_id is not None:
+            clauses.append("ct.customer_id = ?")
+            params.append(customer_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT ct.*, COALESCE(c.display_name, ct.company_name) AS resolved_company
+                FROM contacts ct
+                LEFT JOIN customers c ON c.id = ct.customer_id
+                {where}
+                ORDER BY ct.interaction_count DESC, ct.name ASC
+                LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_contact(self, contact_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM contacts WHERE id = ?", (contact_id,))
+            self._conn.commit()
+
+    def upsert_contact_group(
+        self,
+        group_name: str,
+        members: list[dict[str, str]] | None = None,
+        customer_id: int | None = None,
+        department: str = "",
+        outlook_entry_id: str = "",
+        notes: str = "",
+        group_id: int | None = None,
+    ) -> int:
+        gname = group_name.strip()
+        if not gname:
+            raise ValueError("Tên Nhóm liên hệ không được để trống.")
+        norm_members: list[dict[str, str]] = []
+        seen_m: set[tuple[str, str]] = set()
+        for m in members or []:
+            em = str(m.get("email") or "").strip().lower()
+            nm = str(m.get("name") or "").strip()
+            role = "cc" if str(m.get("role") or "to").lower() == "cc" else "to"
+            if em and (em, role) not in seen_m:
+                seen_m.add((em, role))
+                norm_members.append({"name": nm or em.split("@", 1)[0], "email": em, "role": role})
+        m_json = json.dumps(norm_members, ensure_ascii=False)
+        now_ts = _now_iso()
+
+        with self._lock:
+            if group_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE contact_groups
+                    SET group_name = ?, members_json = ?, customer_id = ?, department = ?, notes = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (gname, m_json, customer_id, department.strip(), notes.strip(), now_ts, group_id),
+                )
+                self._conn.commit()
+                return group_id
+
+            existing = self._conn.execute(
+                "SELECT id, members_json FROM contact_groups WHERE lower(group_name) = lower(?)",
+                (gname,),
+            ).fetchone()
+            if existing:
+                gid = int(existing["id"])
+                keep_json = m_json if norm_members else str(existing["members_json"] or "[]")
+                self._conn.execute(
+                    """
+                    UPDATE contact_groups
+                    SET group_name = ?, members_json = ?,
+                        customer_id = COALESCE(?, customer_id),
+                        department = COALESCE(NULLIF(?, ''), department),
+                        outlook_entry_id = COALESCE(NULLIF(?, ''), outlook_entry_id),
+                        notes = COALESCE(NULLIF(?, ''), notes),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (gname, keep_json, customer_id, department.strip(), outlook_entry_id, notes.strip(), now_ts, gid),
+                )
+                self._conn.commit()
+                return gid
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO contact_groups(group_name, members_json, customer_id, department, outlook_entry_id, notes, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (gname, m_json, customer_id, department.strip(), outlook_entry_id, notes.strip(), now_ts),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_contact_groups(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT g.*, COALESCE(c.display_name, '') AS customer_name
+                FROM contact_groups g
+                LEFT JOIN customers c ON c.id = g.customer_id
+                ORDER BY g.group_name ASC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["members"] = json.loads(d.get("members_json") or "[]")
+                out.append(d)
+            return out
+
+    def get_contact_group(self, group_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM contact_groups WHERE id = ?", (group_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["members"] = json.loads(d.get("members_json") or "[]")
+            return d
+
+    def delete_contact_group(self, group_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM contact_groups WHERE id = ?", (group_id,))
+            self._conn.commit()
+
+    def upsert_quick_step(
+        self,
+        title: str,
+        action_type: str = "compose",
+        contact_group_id: int | None = None,
+        to_emails: list[str] | None = None,
+        cc_emails: list[str] | None = None,
+        subject_template: str = "",
+        body_template: str = "",
+        mark_handled: bool = True,
+        department_tag: str = "",
+        source: str = "manual",
+        quick_step_id: int | None = None,
+    ) -> int:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Tên Quick Step không được để trống.")
+        to_json = json.dumps([e.strip().lower() for e in (to_emails or []) if e.strip()], ensure_ascii=False)
+        cc_json = json.dumps([e.strip().lower() for e in (cc_emails or []) if e.strip()], ensure_ascii=False)
+        with self._lock:
+            if quick_step_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE quick_steps
+                    SET title = ?, action_type = ?, contact_group_id = ?,
+                        to_emails_json = ?, cc_emails_json = ?,
+                        subject_template = ?, body_template = ?,
+                        mark_handled = ?, department_tag = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_title,
+                        action_type,
+                        contact_group_id,
+                        to_json,
+                        cc_json,
+                        subject_template,
+                        body_template,
+                        int(mark_handled),
+                        department_tag.strip(),
+                        quick_step_id,
+                    ),
+                )
+                self._conn.commit()
+                return quick_step_id
+
+            existing = self._conn.execute(
+                "SELECT id FROM quick_steps WHERE lower(title) = lower(?)",
+                (clean_title,),
+            ).fetchone()
+            if existing:
+                qid = int(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE quick_steps
+                    SET action_type = ?, contact_group_id = COALESCE(?, contact_group_id),
+                        to_emails_json = CASE WHEN ? != '[]' THEN ? ELSE to_emails_json END,
+                        cc_emails_json = CASE WHEN ? != '[]' THEN ? ELSE cc_emails_json END,
+                        subject_template = COALESCE(NULLIF(?, ''), subject_template),
+                        body_template = COALESCE(NULLIF(?, ''), body_template),
+                        mark_handled = ?, department_tag = COALESCE(NULLIF(?, ''), department_tag)
+                    WHERE id = ?
+                    """,
+                    (
+                        action_type,
+                        contact_group_id,
+                        to_json,
+                        to_json,
+                        cc_json,
+                        cc_json,
+                        subject_template,
+                        body_template,
+                        int(mark_handled),
+                        department_tag.strip(),
+                        qid,
+                    ),
+                )
+                self._conn.commit()
+                return qid
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO quick_steps(
+                    title, action_type, contact_group_id, to_emails_json, cc_emails_json,
+                    subject_template, body_template, mark_handled, department_tag, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_title,
+                    action_type,
+                    contact_group_id,
+                    to_json,
+                    cc_json,
+                    subject_template,
+                    body_template,
+                    int(mark_handled),
+                    department_tag.strip(),
+                    source,
+                    _now_iso(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_quick_steps(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT q.*, g.group_name AS contact_group_name, g.members_json AS group_members_json
+                FROM quick_steps q
+                LEFT JOIN contact_groups g ON g.id = q.contact_group_id
+                ORDER BY q.id ASC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["to_emails"] = json.loads(d.get("to_emails_json") or "[]")
+                d["cc_emails"] = json.loads(d.get("cc_emails_json") or "[]")
+                d["group_members"] = json.loads(d.get("group_members_json") or "[]")
+                out.append(d)
+            return out
+
+    def delete_quick_step(self, quick_step_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM quick_steps WHERE id = ?", (quick_step_id,))
             self._conn.commit()
 
     def get_dashboard_counts(self, now_iso: str | None = None) -> dict[str, int]:

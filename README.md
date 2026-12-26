@@ -18,9 +18,13 @@ Thiết kế **tổng quát 100% cho nhiều người dùng và nhiều phiên b
    - Chạy tốt cả khi **có gắn API AI** (`Google Gemini` tự dò model mạnh nhất còn hạn mức, hoặc `OpenAI-Compatible` / `Ollama` / `FreeLLMAPI`) **lẫn khi không có API Key** (nhờ bộ phân tích ngôn ngữ Tiếng Việt + Tiếng Anh Offline tích hợp sẵn).
    - Tự phát hiện **Mail khách hỏi chưa trả lời** (tự động gỡ cảnh báo ngay khi bạn hoặc đồng nghiệp cùng công ty đã phản hồi, đếm hạn theo khung Giờ làm việc hành chính) và **Mail đã gửi đang chờ khách phản hồi (Follow-up)**.
    - Thu gọn xuống **Khay hệ thống (System Tray)** khi bấm `X`, tự bật **Cửa sổ Popup Nhắc việc Nổi (Always-on-top) + Chuông báo** góc màn hình Windows, nhắc lặp định kỳ nếu việc quá hạn chưa bấm Hoàn thành, kèm nút **1-click đẩy vào Outlook Calendar / Task (hoặc xuất `.ICS`)**.
-4. **Phân chia Hồ sơ Khách hàng thông minh:**
-   - Tự gom cả mail đến và mail đi theo tên miền doanh nghiệp khách hàng (tách riêng từng địa chỉ `@gmail.com` / `@yahoo.com` cá nhân để không gộp nhầm; tách riêng mail `Nội bộ công ty`), cho phép đặt quy tắc từ khóa tiêu đề (gom cả mail Forwarder về đúng khách) và gộp nhiều hồ sơ khách hàng làm một.
-5. **Bấm chọn tay để Tải File & Tải Mail hàng loạt:**
+4. **Phân chia Đơn vị (`Khách hàng` • `Nhà cung cấp` • `Nội bộ`) & `Bộ phận` thông minh:**
+   - Hỗ trợ phân loại theo 3 nhóm đối tượng (**Khách hàng**, **Nhà cung cấp / Forwarder**, **Nội bộ công ty**) và chia nhỏ tới từng **Bộ phận** (`BP Mua hàng`, `BP Kinh doanh`, `BP Chứng từ / XNK`, `BP Kế toán`, `BP Kho / Giao nhận`, `BP Kỹ thuật / QA`, `BP Sản xuất`, hoặc tùy chỉnh) theo địa chỉ email, tên miền hoặc từ khóa tiêu đề.
+   - Gom luồng hội thoại đầy đủ (xem xuyên suốt tất cả email cũ & mới trong cùng một tiêu đề/luồng mail) và hiển thị trực tiếp ảnh nhúng (`cid:`) ngay trên App.
+5. **Soạn & Gửi Mail Trực Tiếp + Đồng bộ Nhóm Contact (`Group`) & `Quick Steps` từ Outlook:**
+   - Soạn mail mới, `Reply`, `Reply All`, `Forward` kèm tệp đính kèm và gửi trực tiếp ngay trên App qua kết nối SMTP trực tiếp (tự lưu bản sao vào `Sent` và tự đánh dấu hoàn thành đầu việc liên quan mà không bật bảng xác nhận Outlook COM).
+   - Tự động đồng bộ **Danh bạ email**, **Nhóm Contact (`IPM.DistList`)** và **Quick Steps** từ Outlook để chọn nhanh người nhận `To` / `CC` và mẫu thao tác chỉ bằng 1 cú bấm.
+6. **Bấm chọn tay để Tải File & Tải Mail hàng loạt:**
    - Tích chọn 1 hoặc nhiều file/email để tải vào thư mục tùy chọn, tự lọc bỏ ảnh logo chữ ký nhỏ (`< 15 KB`) và tự xếp gọn vào thư mục con `<Tên Khách Hàng>` chống trùng tên file.
    - Xuất lưu email ra chuẩn **`.EML`** (mở nguyên bản trên mọi bản Outlook), **`.MSG`** (trên máy có Outlook Classic), **`.HTML`** (đọc/in nhanh), và xuất báo cáo tổng hợp **Excel `.XLSX`**.
 

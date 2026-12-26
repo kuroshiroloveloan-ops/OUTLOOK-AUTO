@@ -193,6 +193,7 @@ class SyncService:
                             direction=ident.direction,
                             is_direct_to_me=ident.is_direct_to_me,
                             thread_key=tkey,
+                            department=ident.department,
                         )
                         headers_synced += 1
                     # Subtract 15 minutes overlap so clock skew never drops an email
@@ -238,8 +239,10 @@ class SyncService:
                 latest_settings.ai_model = settings.ai_model
                 save_settings(self.data_dir, latest_settings)
 
-            # Step 4: Bidirectional SLA & Follow-up Tracker
+            # Step 4: Bidirectional SLA & Follow-up Tracker + Auto-harvest Contacts
             sla_stats = recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
+            if headers_synced > 0 or details_hydrated > 0:
+                self.db.harvest_contacts_from_emails(settings.my_emails)
 
             self.last_sync_at = now.isoformat(timespec="seconds")
             self.last_sync_error = "; ".join(errors)
@@ -279,6 +282,7 @@ class SyncService:
             direction=ident.direction,
             is_direct_to_me=ident.is_direct_to_me,
             thread_key=tkey,
+            department=ident.department,
         )
 
     def _extract_attachments_text_for_email(

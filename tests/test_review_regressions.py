@@ -1364,6 +1364,280 @@ def test_inline_cid_images_render_as_safe_base64_and_object_replacement_char_not
     assert "cid:image005.png" not in healed["body_html"]
 
 
+def test_entity_types_customer_supplier_internal_and_department_rules(tmp_path: Path) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(onboarding_completed=True, my_emails=["me@firm.vn"], internal_domains=["firm.vn"]),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    acc_id = db.upsert_account("IMAP", "imap_direct", "me@firm.vn", {"host": "mail.firm.vn", "port": 993}, "pw")
+
+    # Pre-existing emails before department & supplier rules are configured
+    e_buyer = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="dept-1",
+            connector_type="imap_direct",
+            store_id="me@firm.vn",
+            folder_id="INBOX",
+            entry_id="1",
+            internet_msg_id="<d1@estec.com>",
+            in_reply_to="",
+            conversation_topic="PO-101",
+            subject="PO-101 Order",
+            sender_name="Kim Buyer",
+            sender_email="buyer@estec.com",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso="2026-12-25T02:00:00Z",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:po-101 order",
+    )
+    e_acc = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="dept-2",
+            connector_type="imap_direct",
+            store_id="me@firm.vn",
+            folder_id="INBOX",
+            entry_id="2",
+            internet_msg_id="<d2@estec.com>",
+            in_reply_to="",
+            conversation_topic="Payment statement",
+            subject="Payment statement",
+            sender_name="Park Accounting",
+            sender_email="acc@estec.com",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso="2026-12-25T03:00:00Z",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:payment statement",
+    )
+    e_sup = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="dept-3",
+            connector_type="imap_direct",
+            store_id="me@firm.vn",
+            folder_id="INBOX",
+            entry_id="3",
+            internet_msg_id="<d3@dhslogistics.vn>",
+            in_reply_to="",
+            conversation_topic="Booking BKG-900",
+            subject="Booking BKG-900",
+            sender_name="Trans Docs",
+            sender_email="docs@dhslogistics.vn",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso="2026-12-25T04:00:00Z",
+        ),
+        None,
+        "inbound",
+        True,
+        "cust:0:booking bkg-900",
+    )
+    e_int = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="dept-4",
+            connector_type="imap_direct",
+            store_id="me@firm.vn",
+            folder_id="INBOX",
+            entry_id="4",
+            internet_msg_id="<d4@firm.vn>",
+            in_reply_to="",
+            conversation_topic="Stock check",
+            subject="Stock check",
+            sender_name="Colleague Sales1",
+            sender_email="sales1@firm.vn",
+            to_recipients=[{"name": "Me", "email": "me@firm.vn"}],
+            received_at_iso="2026-12-25T05:00:00Z",
+        ),
+        None,
+        "internal",
+        True,
+        "cust:0:stock check",
+    )
+
+    # 1. Create Customer profile + 2 distinct Department rules
+    c_estec = client.post(
+        "/api/customers",
+        json={"display_name": "ESTECVINA", "primary_domain": "estec.com", "entity_type": "customer"},
+    ).json()["customer_id"]
+    client.post(
+        f"/api/customers/{c_estec}/rules",
+        json={"match_type": "email", "match_value": "buyer@estec.com", "department": "BP Mua hàng"},
+    )
+    client.post(
+        f"/api/customers/{c_estec}/rules",
+        json={"match_type": "email", "match_value": "acc@estec.com", "department": "BP Kế toán"},
+    )
+
+    # 2. Create Supplier profile + Department rule
+    c_sup = client.post(
+        "/api/customers",
+        json={
+            "display_name": "DHSLOGISTICS",
+            "primary_domain": "dhslogistics.vn",
+            "entity_type": "supplier",
+            "default_department": "BP Xuất nhập khẩu",
+        },
+    ).json()["customer_id"]
+    client.post(
+        f"/api/customers/{c_sup}/rules",
+        json={"match_type": "email", "match_value": "docs@dhslogistics.vn", "department": "BP Chứng từ"},
+    )
+
+    # 3. Create Internal profile + Department rule (must stay direction='internal' so no external SLA false alarm!)
+    c_int = client.post(
+        "/api/customers",
+        json={"display_name": "FIRM NỘI BỘ", "primary_domain": "firm.vn", "entity_type": "internal"},
+    ).json()["customer_id"]
+    r_apply = client.post(
+        f"/api/customers/{c_int}/rules",
+        json={"match_type": "email", "match_value": "sales1@firm.vn", "department": "BP Kinh doanh", "reapply": True},
+    )
+    assert r_apply.status_code == 200
+
+    assert db.get_email(e_buyer)["department"] == "BP Mua hàng"
+    assert db.get_email(e_buyer)["customer_entity_type"] == "customer"
+    assert db.get_email(e_acc)["department"] == "BP Kế toán"
+    assert db.get_email(e_sup)["department"] == "BP Chứng từ"
+    assert db.get_email(e_sup)["customer_entity_type"] == "supplier"
+    assert db.get_email(e_int)["department"] == "BP Kinh doanh"
+    assert db.get_email(e_int)["direction"] == "internal"
+    assert db.get_email(e_int)["customer_id"] == c_int
+
+    # Filter API by entity_type and department
+    sup_mails = client.get("/api/emails?entity_type=supplier&group_threads=false").json()["emails"]
+    assert [m["id"] for m in sup_mails] == [e_sup]
+
+    purch_mails = client.get(f"/api/emails?customer_id={c_estec}&department=BP Mua hàng&group_threads=false").json()["emails"]
+    assert [m["id"] for m in purch_mails] == [e_buyer]
+
+
+def test_in_app_smtp_send_contacts_groups_and_quick_steps_sync(tmp_path: Path, monkeypatch) -> None:
+    save_settings(
+        tmp_path,
+        AppSettings(onboarding_completed=True, my_emails=["sales3@firm.vn"], internal_domains=["firm.vn"]),
+    )
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    html_txt = client.get("/").text
+    assert 'id="composeDialog"' in html_txt
+    assert 'id="contactsQuickStepsDialog"' in html_txt
+    assert 'id="directoryTypeTabs"' in html_txt
+    assert 'id="btnComposeNewMail"' in html_txt
+
+    acc_id = db.upsert_account(
+        "IMAP Trực tiếp",
+        "imap_direct",
+        "sales3@firm.vn",
+        {"host": "mail.firm.vn", "port": 993, "smtp_host": "mail.firm.vn", "smtp_port": 587},
+        "secret-pw",
+    )
+    c_tpv = db.upsert_customer("INTL PIONEER", primary_domain="pioneer.example.com")
+    e_in = db.upsert_email_header(
+        acc_id,
+        RawMailHeader(
+            message_uid="send-reply-1",
+            connector_type="imap_direct",
+            store_id="sales3@firm.vn",
+            folder_id="INBOX",
+            entry_id="88",
+            internet_msg_id="<in88@pioneer.example.com>",
+            in_reply_to="",
+            conversation_topic="TPV shipment docs",
+            subject="TPV shipment docs",
+            sender_name="Ken TPV",
+            sender_email="ken@pioneer.example.com",
+            to_recipients=[{"name": "Sales3", "email": "sales3@firm.vn"}],
+            received_at_iso="2026-12-25T01:00:00Z",
+        ),
+        c_tpv,
+        "inbound",
+        True,
+        normalize_thread_key("TPV shipment docs", c_tpv),
+    )
+    db.save_email_analysis(e_in, "analyzed", "Cần gửi chứng từ TPV", "shipping_docs", "high", [], "", needs_user_reply=True)
+    recompute_thread_states_and_sla_tasks(db, AppSettings(my_emails=["sales3@firm.vn"]))
+    assert db.get_email(e_in)["reply_state"] == "unreplied"
+
+    # 1. Contacts are auto-harvested from synced email history
+    contacts = client.get("/api/contacts").json()["contacts"]
+    assert any(c["email"] == "ken@pioneer.example.com" for c in contacts)
+
+    # 2. Create / sync Contact Group (e.g. "CHỨNG TỪ + TKTQ TPV") and Quick Step
+    r_grp = client.post(
+        "/api/contact-groups",
+        json={
+            "group_name": "CHỨNG TỪ + TKTQ TPV",
+            "members": [
+                {"name": "Ken TPV", "email": "ken@pioneer.example.com", "role": "to"},
+                {"name": "Docs Team", "email": "docs@firm.vn", "role": "cc"},
+            ],
+            "department": "BP Chứng từ",
+        },
+    )
+    assert r_grp.status_code == 200
+    grp_id = r_grp.json()["group_id"]
+
+    r_qs = client.post(
+        "/api/quick-steps",
+        json={
+            "title": "Gửi chứng từ TPV",
+            "action_type": "compose",
+            "contact_group_id": grp_id,
+            "subject_template": "[TPV] Bộ chứng từ xuất hàng",
+            "body_template": "Chào Anh/Chị,\nEm gửi bộ chứng từ lô hàng hôm nay ạ.",
+        },
+    )
+    assert r_qs.status_code == 200
+    assert any(q["title"] == "Gửi chứng từ TPV" for q in client.get("/api/quick-steps").json()["quick_steps"])
+
+    # 3. Send Reply directly from App with attachment via SMTP (intercepted in test)
+    sent_captures: list[dict] = []
+
+    import outlook_assistant.mail_sender as smod
+
+    def fake_smtp_transport(smtp_cfg: dict, mime_bytes: bytes, from_addr: str, rcpt_addrs: list[str]) -> None:
+        sent_captures.append({"cfg": smtp_cfg, "raw": mime_bytes, "from": from_addr, "rcpts": rcpt_addrs})
+
+    monkeypatch.setattr(smod, "_deliver_via_smtp", fake_smtp_transport)
+    monkeypatch.setattr(smod, "_try_append_to_imap_sent", lambda *_a, **_kw: True)
+
+    r_send = client.post(
+        "/api/mail/send",
+        data={
+            "to": "ken@pioneer.example.com",
+            "cc": "docs@firm.vn",
+            "subject": "RE: TPV shipment docs",
+            "body_text": "Dear Ken,\nPlease find attached Invoice & Packing List.\nBest regards,",
+            "reply_to_email_id": str(e_in),
+        },
+        files=[("attachments", ("Invoice_TPV.pdf", b"%PDF-1.4-TEST", "application/pdf"))],
+    )
+    assert r_send.status_code == 200
+    assert r_send.json()["ok"] is True
+    assert len(sent_captures) == 1
+    assert set(sent_captures[0]["rcpts"]) == {"ken@pioneer.example.com", "docs@firm.vn"}
+    assert b"Invoice_TPV.pdf" in sent_captures[0]["raw"]
+    assert b"<in88@pioneer.example.com>" in sent_captures[0]["raw"]
+
+    # Replied inbound email is immediately marked handled/replied and outbound sent mail is indexed locally!
+    assert db.get_email(e_in)["reply_state"] == "replied"
+    assert db.get_email(e_in)["user_handled"] == 1
+    assert client.get("/api/tasks?status=open").json()["tasks"] == []
+
+
 
 
 

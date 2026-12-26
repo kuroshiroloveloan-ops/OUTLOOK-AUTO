@@ -28,9 +28,19 @@
       </div>
 
       <div class="topbar-actions">
-        <button type="button" class="btn btn-primary" id="btnSyncNow" title="Đồng bộ & phân tích mail mới ngay">
+        <button type="button" class="btn btn-primary" id="btnComposeNewMail" title="Soạn và gửi email mới ngay trên App (Ctrl+N)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          <span>Soạn Mail</span>
+        </button>
+
+        <button type="button" class="btn" id="btnSyncNow" title="Đồng bộ & phân tích mail mới ngay">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
           <span>Quét ngay</span>
+        </button>
+
+        <button type="button" class="btn" id="btnOpenContactsQuickSteps" title="Đồng bộ & sử dụng Danh bạ, Nhóm Contact (Group) và Quick Steps từ Outlook">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span>Nhóm &amp; Quick Step</span>
         </button>
 
         <button type="button" class="btn" id="btnLocalArchive" title="Đồng bộ mail cũ đã xóa trên Outlook nhưng lưu trên ổ cứng (.PST, thư mục .MSG / .EML)">
@@ -136,12 +146,18 @@
 
         <div class="sidebar-section" style="padding-bottom: 4px;">
           <div class="sidebar-heading">
-            <span>Khách Hàng (<span id="cntCustomers">0</span>)</span>
-            <button type="button" class="btn btn-sm" id="btnManageCustomer" style="height:22px;padding:0 6px;font-size:11px;">+ Quy tắc / Gộp</button>
+            <span>Đơn Vị &amp; Bộ Phận (<span id="cntCustomers">0</span>)</span>
+            <button type="button" class="btn btn-sm" id="btnManageCustomer" style="height:22px;padding:0 6px;font-size:11px;">+ Quy tắc / BP</button>
+          </div>
+          <div class="dir-type-tabs" id="directoryTypeTabs" role="tablist" aria-label="Phân nhóm Khách hàng, Nhà cung cấp và Nội bộ">
+            <button type="button" class="dir-type-tab active" data-dir-type="all">Tất cả</button>
+            <button type="button" class="dir-type-tab" data-dir-type="customer">Khách</button>
+            <button type="button" class="dir-type-tab" data-dir-type="supplier">NCC</button>
+            <button type="button" class="dir-type-tab" data-dir-type="internal">Nội bộ</button>
           </div>
         </div>
         <div class="customer-filter-wrap">
-          <input type="search" id="customerFilterInput" placeholder="Lọc nhanh tên khách hàng..." aria-label="Lọc tên khách hàng">
+          <input type="search" id="customerFilterInput" placeholder="Lọc tên Khách / NCC / Bộ phận..." aria-label="Lọc tên đơn vị hoặc bộ phận">
         </div>
         <div class="customer-list" id="customerList"></div>
       </aside>
@@ -157,15 +173,22 @@
             </label>
           </div>
 
-          <!-- Quick Customer Noise / CRM Action Bar (visible when a customer is selected) -->
+          <!-- Quick Organization, Entity Type & Department Filter Bar (visible when an organization is selected) -->
           <div class="customer-context-bar hidden" id="customerContextBar">
             <div class="customer-context-meta" id="customerContextMeta"></div>
             <div class="customer-context-actions">
-              <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu khách hàng quan trọng (VIP)">VIP</button>
-              <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc khách này">Đã xử lý xong</button>
-              <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động (VD: Hóa đơn điện tử)">Tắt nhắc SLA</button>
-              <button type="button" class="btn btn-xs" id="btnMoveCustInternal" title="Chuyển tên miền này vào danh sách Nội bộ công ty (không tính là khách ngoài)">Chuyển Nội bộ</button>
+              <select id="ctxEntityTypeSelect" class="ctx-type-select" aria-label="Đổi phân loại Đơn vị">
+                <option value="customer">Khách hàng</option>
+                <option value="supplier">Nhà cung cấp</option>
+                <option value="internal">Nội bộ công ty</option>
+              </select>
+              <button type="button" class="btn btn-xs" id="btnToggleCustVip" title="Đánh dấu đơn vị quan trọng (VIP)">VIP</button>
+              <button type="button" class="btn btn-xs" id="btnMarkCustReplied" title="Xóa cảnh báo Chưa trả lời của các mail cũ thuộc đơn vị này">Xóa báo Chưa rep</button>
+              <button type="button" class="btn btn-xs" id="btnToggleCustMuteSla" title="Tắt tự động nhắc Chưa trả lời cho nguồn mail thông báo tự động">Tắt nhắc SLA</button>
+              <button type="button" class="btn btn-xs btn-primary" id="btnOpenDeptRuleForCust" title="Phân chia email của đơn vị này theo từng Bộ phận">+ Chia Bộ phận</button>
+              <button type="button" class="btn btn-xs hidden" id="btnMoveCustInternal">Chuyển Nội bộ</button>
             </div>
+            <div class="dept-pills-row hidden" id="ctxDepartmentPills"></div>
           </div>
 
           <div class="filter-bar" id="emailFilterBar">
@@ -226,11 +249,15 @@
             <div class="detail-header-top">
               <div class="chip-row" id="detailBadges"></div>
               <div class="detail-header-actions">
-                <button type="button" class="btn btn-xs" id="btnMarkEmailHandled" title="Đánh dấu công việc của email này đã xong để không hiện nhắc lại nữa">✓ Đã xử lý xong</button>
-                <button type="button" class="btn btn-xs btn-primary" id="btnJumpToWorkTab" title="Mở khung soạn nháp trả lời & nhắc việc">
+                <button type="button" class="btn btn-xs btn-primary" id="btnComposeReply" title="Trả lời trực tiếp email này ngay trên App">
                   <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
-                  <span>Trả lời / Nhắc việc</span>
+                  <span>Trả lời</span>
                 </button>
+                <button type="button" class="btn btn-xs" id="btnComposeReplyAll" title="Trả lời tất cả (Reply All) ngay trên App">Reply All</button>
+                <button type="button" class="btn btn-xs" id="btnComposeForward" title="Chuyển tiếp (Forward) email này sang người/bộ phận khác">Chuyển tiếp</button>
+                <button type="button" class="btn btn-xs" id="btnQuickClassifySender" title="Gắn quy tắc Khách hàng / Nhà cung cấp / Nội bộ & Bộ phận cho người gửi này">Phân loại / BP</button>
+                <button type="button" class="btn btn-xs" id="btnMarkEmailHandled" title="Đánh dấu công việc của email này đã xong để không hiện nhắc lại nữa">✓ Đã xử lý xong</button>
+                <button type="button" class="btn btn-xs hidden" id="btnJumpToWorkTab">Nhắc việc</button>
                 <button type="button" class="btn btn-xs" id="btnOpenOriginalOutlook" title="Mở cửa sổ email gốc trên Outlook">Mở Outlook</button>
                 <button type="button" class="btn btn-xs" id="btnExportSingleMail" title="Xuất lưu email này ra file">Tải Mail</button>
                 <button type="button" class="btn btn-xs" id="btnReanalyzeSingle" title="Chạy phân tích lại nội dung & file đính kèm">Phân tích lại</button>
@@ -365,8 +392,10 @@
                 </div>
                 <textarea id="replyDraftInput" class="draft-textarea" placeholder="Nội dung nháp trả lời gợi ý..."></textarea>
                 <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-primary btn-sm" id="btnOpenReplyOutlook">Mở Reply trên Outlook (Điền sẵn nháp)</button>
-                  <button type="button" class="btn btn-sm" id="btnOpenReplyAllOutlook">Mở Reply All</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnSendInlineReplyNow">Gửi Reply All ngay trên App</button>
+                  <button type="button" class="btn btn-sm" id="btnOpenFullComposeWithDraft">Mở khung soạn đầy đủ (Đính kèm / Nhóm CC)</button>
+                  <button type="button" class="btn btn-sm" id="btnOpenReplyOutlook">Mở Reply trên Outlook</button>
+                  <button type="button" class="btn btn-sm hidden" id="btnOpenReplyAllOutlook">Mở Reply All Outlook</button>
                   <button type="button" class="btn btn-sm" id="btnCopyDraft">Copy nháp</button>
                 </div>
               </div>
@@ -622,54 +651,87 @@
     </div>
   </dialog>
 
-  <!-- 4. Customer Rules & Merge Dialog -->
+  <!-- 4. Organization (Customer / Supplier / Internal), Department Rules & Merge Dialog -->
   <dialog id="customerDialog" closedby="any" aria-labelledby="customerDialogTitle">
     <div class="dialog-header">
-      <h1 id="customerDialogTitle">Quản Lý Phân Nhóm & Gộp Hồ Sơ Khách Hàng</h1>
+      <h1 id="customerDialogTitle">Quy Tắc Phân Loại Khách Hàng • Nhà Cung Cấp • Nội Bộ &amp; Bộ Phận</h1>
       <button type="button" class="btn btn-sm" data-close-dialog="customerDialog">Đóng</button>
     </div>
     <div class="dialog-body">
       <div class="form-grid">
         <div class="card">
-          <h3 class="card-title" style="margin-bottom:8px;">Tạo khách hàng mới hoặc gắn quy tắc nhận diện tự động</h3>
+          <h3 class="card-title" style="margin-bottom:8px;">1. Chọn hoặc Tạo mới Đơn vị (Khách hàng / Nhà cung cấp / Nội bộ)</h3>
           <div class="form-row">
             <div class="field">
-              <label for="custTargetSelect">Chọn Khách hàng</label>
+              <label for="custTargetSelect">Đơn vị đang chọn</label>
               <select id="custTargetSelect"></select>
+              <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
+                <span class="helper-text">Loại đơn vị này:</span>
+                <select id="editSelectedCustType" style="height:26px;padding:0 6px;font-size:12px;border-radius:5px;border:1px solid var(--color-border);">
+                  <option value="customer">Khách hàng</option>
+                  <option value="supplier">Nhà cung cấp / Forwarder</option>
+                  <option value="internal">Nội bộ công ty</option>
+                </select>
+              </div>
             </div>
             <div class="field">
-              <label for="newCustNameInput">Hoặc tạo tên Khách hàng mới</label>
-              <div style="display:flex;gap:6px;">
-                <input type="text" id="newCustNameInput" placeholder="VD: PIONEER TPV" style="flex:1;">
-                <button type="button" class="btn btn-sm btn-primary" id="btnCreateCustomer">Tạo</button>
+              <label for="newCustNameInput">Hoặc tạo Đơn vị mới</label>
+              <div style="display:flex;gap:5px;margin-bottom:5px;">
+                <select id="newCustTypeSelect" style="width:132px;padding:6px;">
+                  <option value="customer">Khách hàng</option>
+                  <option value="supplier">Nhà cung cấp</option>
+                  <option value="internal">Nội bộ công ty</option>
+                </select>
+                <input type="text" id="newCustNameInput" placeholder="Tên đơn vị (VD: DHSLOGISTICS)" style="flex:1;">
+              </div>
+              <div style="display:flex;gap:5px;">
+                <input type="text" id="newCustDomainInput" placeholder="Tên miền @ (tùy chọn, VD: dhslogistics.vn)" style="flex:1;">
+                <button type="button" class="btn btn-sm btn-primary" id="btnCreateCustomer">Tạo đơn vị</button>
               </div>
             </div>
           </div>
-          <div class="form-row" style="margin-top:8px;">
+
+          <h3 class="card-title" style="margin:14px 0 6px;">2. Gắn Quy tắc nhận diện Email thuộc Đơn vị &amp; Bộ phận nào</h3>
+          <div class="form-row">
             <div class="field">
-              <label for="ruleTypeSelect">Loại quy tắc gom mail</label>
+              <label for="ruleTypeSelect">Cách nhận diện Mail</label>
               <select id="ruleTypeSelect">
+                <option value="email">Theo địa chỉ Email cụ thể (Phân đúng người / bộ phận)</option>
                 <option value="domain">Theo tên miền (@abc.com)</option>
-                <option value="email">Theo địa chỉ email cụ thể</option>
-                <option value="subject_keyword">Theo từ khóa / mã khách trên Tiêu đề (gom cả mail Forwarder)</option>
+                <option value="subject_keyword">Theo từ khóa trên Tiêu đề (Mã khách / Dự án / Chứng từ)</option>
               </select>
             </div>
             <div class="field">
-              <label for="ruleValueInput">Giá trị khớp</label>
-              <div style="display:flex;gap:6px;">
-                <input type="text" id="ruleValueInput" placeholder="VD: dhl-pioneer hoặc buyer@gmail.com" style="flex:1;">
-                <button type="button" class="btn btn-sm btn-primary" id="btnAddCustRule">Thêm quy tắc</button>
-              </div>
+              <label for="ruleValueInput">Giá trị khớp (Email / Tên miền / Từ khóa)</label>
+              <input type="text" id="ruleValueInput" placeholder="VD: buyer@estec.com hoặc dhslogistics.vn">
             </div>
           </div>
-          <div id="custRulesList" style="margin-top:10px;font-size:12.5px;"></div>
+
+          <div class="field" style="margin-top:8px;">
+            <label for="ruleDeptInput">Thuộc Bộ phận nào của Đơn vị trên? (Bấm chọn nhanh hoặc tự gõ)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="ruleDeptInput" placeholder="VD: BP Mua hàng, BP Chứng từ XNK, BP Kế toán..." style="flex:1;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddCustRule">Lưu quy tắc &amp; Áp dụng</button>
+            </div>
+            <div class="chip-row" id="deptPresetChips" style="margin-top:6px;">
+              <button type="button" class="chip clickable" data-dept-preset="BP Mua hàng">BP Mua hàng</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Kinh doanh">BP Kinh doanh</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Chứng từ / XNK">BP Chứng từ / XNK</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Kế toán">BP Kế toán</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Kho / Giao nhận">BP Kho / Giao nhận</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Kỹ thuật / QA">BP Kỹ thuật / QA</button>
+              <button type="button" class="chip clickable" data-dept-preset="BP Sản xuất">BP Sản xuất</button>
+            </div>
+          </div>
+
+          <div id="custRulesList" style="margin-top:10px;font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px;"></div>
         </div>
 
         <div class="card">
-          <h3 class="card-title" style="margin-bottom:8px;">Gộp 2 Khách hàng làm một</h3>
+          <h3 class="card-title" style="margin-bottom:8px;">3. Gộp 2 Đơn vị bị tách rời về chung 1 Hồ sơ</h3>
           <div class="form-row">
             <div class="field">
-              <label for="mergeSourceSelect">Chuyển toàn bộ mail & việc từ</label>
+              <label for="mergeSourceSelect">Chuyển toàn bộ mail &amp; việc từ</label>
               <select id="mergeSourceSelect"></select>
             </div>
             <div class="field">
@@ -678,7 +740,7 @@
             </div>
           </div>
           <div style="margin-top:10px;">
-            <button type="button" class="btn btn-sm btn-accent" id="btnExecuteMerge">Gộp Hồ sơ Khách hàng</button>
+            <button type="button" class="btn btn-sm btn-accent" id="btnExecuteMerge">Gộp Hồ sơ Đơn vị</button>
           </div>
         </div>
       </div>
@@ -898,6 +960,198 @@
     <div class="dialog-footer">
       <button type="button" class="btn" id="btnKeepSilentClassicMode">Để sau (Giữ chế độ Êm hiện tại)</button>
       <button type="button" class="btn btn-primary" id="btnConfirmQuickImap">Kết nối &amp; Tắt hỏi Outlook vĩnh viễn</button>
+    </div>
+  </dialog>
+
+  <!-- 9. In-App Rich Mail Compose & Direct Send Dialog -->
+  <dialog id="composeDialog" closedby="any" aria-labelledby="composeDialogTitle" style="max-width:820px;">
+    <div class="dialog-header">
+      <h1 id="composeDialogTitle">Soạn &amp; Gửi Email Trực Tiếp Trên App</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="composeDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="form-row" style="background:var(--color-primary-soft);padding:8px 10px;border-radius:8px;border:1px solid var(--color-primary-border);">
+          <div class="field">
+            <label for="composeGroupSelect">Điền nhanh Nhóm Contact (Group đồng bộ)</label>
+            <select id="composeGroupSelect">
+              <option value="">-- Chọn Nhóm người nhận (Group Contact) --</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="composeQuickStepSelect">Hoặc áp dụng Quick Step / Mẫu thao tác nhanh</label>
+            <select id="composeQuickStepSelect">
+              <option value="">-- Chọn Quick Step / Mẫu câu --</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" style="position:relative;">
+          <label for="composeToInput">Đến (To) — Gõ tên, email, bộ phận hoặc tên Nhóm Contact để gợi ý tự động</label>
+          <input type="text" id="composeToInput" placeholder="VD: buyer@client.com; sales1@congty.com" autocomplete="off">
+          <div id="composeToSuggest" class="contact-suggest-dropdown hidden"></div>
+        </div>
+
+        <div class="form-row">
+          <div class="field" style="position:relative;">
+            <label for="composeCcInput">CC (Đồng kính gửi)</label>
+            <input type="text" id="composeCcInput" placeholder="VD: manager@congty.com; docs@congty.com" autocomplete="off">
+            <div id="composeCcSuggest" class="contact-suggest-dropdown hidden"></div>
+          </div>
+          <div class="field">
+            <label for="composeBccInput">BCC (Ẩn danh sách - tùy chọn)</label>
+            <input type="text" id="composeBccInput" placeholder="Tùy chọn">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="composeSubjectInput">Tiêu đề Email (Subject)</label>
+          <input type="text" id="composeSubjectInput" placeholder="Nhập tiêu đề email...">
+        </div>
+
+        <div class="field">
+          <label for="composeBodyInput">Nội dung Email</label>
+          <textarea id="composeBodyInput" rows="8" style="resize:vertical;line-height:1.55;" placeholder="Nhập nội dung email cần gửi..."></textarea>
+        </div>
+
+        <div class="field">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <label style="margin:0;">Tệp đính kèm gửi đi</label>
+            <button type="button" class="btn btn-sm" id="btnPickComposeFiles">+ Đính kèm File từ máy tính</button>
+            <input type="file" id="composeFilesInput" multiple class="hidden">
+          </div>
+          <div id="composeFilesList" class="chip-row" style="margin-top:6px;"></div>
+        </div>
+
+        <div id="composeStatusMsg" style="font-size:12.5px;font-weight:600;color:var(--color-primary);"></div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="composeDialog">Hủy</button>
+      <button type="button" class="btn btn-primary" id="btnSendComposeMail">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        <span>Gửi Mail Ngay</span>
+      </button>
+    </div>
+  </dialog>
+
+  <!-- 10. Contacts, Contact Groups (gr contact) & Quick Steps Hub Dialog -->
+  <dialog id="contactsQuickStepsDialog" closedby="any" aria-labelledby="cqsDialogTitle" style="max-width:860px;">
+    <div class="dialog-header">
+      <h1 id="cqsDialogTitle">Danh Bạ Email • Nhóm Contact (Group) &amp; Quick Steps Đồng Bộ</h1>
+      <button type="button" class="btn btn-sm" data-close-dialog="contactsQuickStepsDialog">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding:8px 12px;background:var(--color-primary-soft);border:1px solid var(--color-primary-border);border-radius:8px;">
+        <div style="font-size:12.5px;">
+          <strong>Đồng bộ từ Outlook &amp; Lịch sử Mail:</strong> Đưa toàn bộ Nhóm Contact (<code>DistList</code>), Quick Steps và Email khách/nội bộ sang App để bấm gửi trực tiếp.
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-xs btn-primary" id="btnSyncOutlookFast">Đồng bộ Nhanh (Không hỏi Outlook)</button>
+          <button type="button" class="btn btn-xs" id="btnSyncOutlookDeepMembers" title="Đọc chi tiết danh sách thành viên bên trong các Contact Group của Outlook (chỉ cần bấm Allow 1 lần trên Outlook nếu được hỏi)">Nạp chi tiết Thành viên Nhóm từ Outlook</button>
+        </div>
+      </div>
+
+      <div class="detail-tabs" id="cqsTabsBar" style="margin-bottom:12px;">
+        <button type="button" class="detail-tab active" data-cqs-tab="groups">Nhóm Contact / Group (<span id="cntCqsGroups">0</span>)</button>
+        <button type="button" class="detail-tab" data-cqs-tab="quicksteps">Quick Steps — Bấm gửi nhanh (<span id="cntCqsQuickSteps">0</span>)</button>
+        <button type="button" class="detail-tab" data-cqs-tab="contacts">Danh bạ Khách / NCC / Nội bộ (<span id="cntCqsContacts">0</span>)</button>
+      </div>
+
+      <!-- Panel A: Contact Groups -->
+      <div data-cqs-panel="groups">
+        <div class="card" style="margin-bottom:10px;">
+          <h3 class="card-title" style="margin-bottom:8px;">Tạo hoặc Cập nhật Nhóm Contact (Điền sẵn To &amp; CC khi gửi mail)</h3>
+          <input type="hidden" id="grpEditId" value="">
+          <div class="form-row">
+            <div class="field">
+              <label for="grpNameInput">Tên Nhóm Contact (VD: CHỨNG TỪ + TKTQ TPV)</label>
+              <input type="text" id="grpNameInput" placeholder="Nhập tên nhóm...">
+            </div>
+            <div class="field">
+              <label for="grpDeptInput">Gắn Bộ phận / Ghi chú (tùy chọn)</label>
+              <input type="text" id="grpDeptInput" placeholder="VD: BP Chứng từ XNK">
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <div class="field">
+              <label for="grpToEmailsInput">Danh sách Email nhận chính (To — cách nhau dấu phẩy / chấm phẩy)</label>
+              <input type="text" id="grpToEmailsInput" placeholder="khach1@abc.com; khach2@abc.com">
+            </div>
+            <div class="field">
+              <label for="grpCcEmailsInput">Danh sách Email CC cố định của nhóm</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="grpCcEmailsInput" placeholder="quanly@congty.com; xnk@congty.com" style="flex:1;">
+                <button type="button" class="btn btn-sm btn-primary" id="btnSaveContactGroup">Lưu Nhóm</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="cqsGroupsList" class="thread-cards-list"></div>
+      </div>
+
+      <!-- Panel B: Quick Steps -->
+      <div data-cqs-panel="quicksteps" class="hidden">
+        <div class="card" style="margin-bottom:10px;">
+          <h3 class="card-title" style="margin-bottom:8px;">Tạo hoặc Tùy chỉnh Quick Step (1 chạm mở sẵn người nhận, tiêu đề &amp; nội dung mẫu)</h3>
+          <div class="form-row">
+            <div class="field">
+              <label for="qsTitleInput">Tên Quick Step</label>
+              <input type="text" id="qsTitleInput" placeholder="VD: Gửi chứng từ xuất hàng TPV">
+            </div>
+            <div class="field">
+              <label for="qsActionTypeSelect">Loại thao tác</label>
+              <select id="qsActionTypeSelect">
+                <option value="compose">Soạn Mail Mới tới Nhóm / Người nhận</option>
+                <option value="reply_all">Trả lời Tất cả (Reply All) mail đang mở</option>
+                <option value="reply">Trả lời Người gửi (Reply) mail đang mở</option>
+                <option value="forward">Chuyển tiếp (Forward) mail đang mở sang Nhóm / Bộ phận</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <div class="field">
+              <label for="qsGroupSelect">Nhóm Contact nhận (hoặc nhập Email lẻ bên phải)</label>
+              <select id="qsGroupSelect">
+                <option value="">-- Không chọn nhóm --</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="qsToInput">Email To / CC thêm (phân cách dấu chấm phẩy)</label>
+              <input type="text" id="qsToInput" placeholder="Tùy chọn thêm email...">
+            </div>
+          </div>
+          <div class="field" style="margin-top:8px;">
+            <label for="qsSubjectInput">Tiêu đề mẫu (Khi Soạn mới / Chuyển tiếp)</label>
+            <input type="text" id="qsSubjectInput" placeholder="VD: [TPV] Bộ chứng từ lô hàng ngày...">
+          </div>
+          <div class="field" style="margin-top:8px;">
+            <label for="qsBodyInput">Nội dung mẫu điền sẵn</label>
+            <div style="display:flex;gap:8px;align-items:flex-end;">
+              <textarea id="qsBodyInput" rows="2" style="flex:1;" placeholder="Nội dung lời chào / mẫu câu..."></textarea>
+              <button type="button" class="btn btn-sm btn-primary" id="btnSaveQuickStep">Lưu Quick Step</button>
+            </div>
+          </div>
+        </div>
+        <div id="cqsQuickStepsList" class="thread-cards-list"></div>
+      </div>
+
+      <!-- Panel C: Contacts Directory -->
+      <div data-cqs-panel="contacts" class="hidden">
+        <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <input type="search" id="cqsContactSearchInput" placeholder="Tìm tên, email, công ty, bộ phận..." style="flex:1;height:32px;padding:0 10px;border:1px solid var(--color-border);border-radius:6px;">
+          <select id="cqsContactTypeFilter" style="height:32px;padding:0 8px;border:1px solid var(--color-border);border-radius:6px;">
+            <option value="">Tất cả đối tượng</option>
+            <option value="customer">Khách hàng</option>
+            <option value="supplier">Nhà cung cấp</option>
+            <option value="internal">Nội bộ công ty</option>
+          </select>
+        </div>
+        <div id="cqsContactsList" class="thread-cards-list"></div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" data-close-dialog="contactsQuickStepsDialog">Đóng</button>
     </div>
   </dialog>
 
