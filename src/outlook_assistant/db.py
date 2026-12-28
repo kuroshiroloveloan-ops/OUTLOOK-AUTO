@@ -2786,10 +2786,17 @@ class Database:
         elif af == "starred":
             clauses.append("COALESCE(e.is_starred, 0) = 1")
 
-        if view == "sent":
+        if view == "sent" and df not in (
+            "user_received",
+            "received",
+            "inbound",
+            "direct_to_me",
+            "cc_only",
+            "outbound_teammate",
+        ):
             clauses.append(user_sent_sql)
             params.extend(user_sent_params)
-        elif view == "received":
+        elif view == "received" and df not in ("user_sent", "sent", "outbound"):
             clauses.append(f"NOT {user_sent_sql}")
             params.extend(user_sent_params)
         elif view == "unreplied":

@@ -181,7 +181,11 @@ function openOrFocusReminderPopup() {
   popupWindow.on('closed', () => {
     popupWindow = null;
   });
-  popupWindow.loadURL(`http://127.0.0.1:${backendPort}/popup`).catch(() => {});
+  popupWindow
+    .loadURL(`http://127.0.0.1:${backendPort}/popup?t=${Date.now()}`, {
+      extraHeaders: 'pragma: no-cache\nCache-Control: no-cache\n',
+    })
+    .catch(() => {});
 }
 
 function startLocalElectronBridge() {
@@ -276,7 +280,7 @@ function buildLoadingSplashDataUrl() {
   </style></head><body>
     <div class="spin"></div>
     <div class="t">Trợ Lý Outlook AI</div>
-    <div class="s">Đang khởi tạo hộp thư &amp; công cụ chống sót việc...</div>
+    <div class="s">Đang khởi tạo hộp thư...</div>
   </body></html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
@@ -473,7 +477,11 @@ app.whenReady().then(async () => {
 
     const health = await waitForBackendHealth(backendPort, 35000);
     setupSystemTray();
-    await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
+    await mainWindow.webContents.session.clearCache().catch(() => {});
+    const verParam = encodeURIComponent((health && health.app_version) || String(Date.now()));
+    await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/?v=${verParam}`, {
+      extraHeaders: 'pragma: no-cache\nCache-Control: no-cache\n',
+    });
 
     if (isSmokeTest) {
       mainWindow.setContentSize(1366, 740);

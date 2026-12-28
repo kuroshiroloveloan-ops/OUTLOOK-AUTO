@@ -2,7 +2,7 @@
   'use strict';
 
   const state = {
-    view: 'all',
+    view: 'received',
     customerId: null,
     customerName: '',
     searchQuery: '',
@@ -289,7 +289,6 @@
 
   function updateCounts(counts) {
     if (!counts) return;
-    setBadgeCount('cntAll', counts.total_emails);
     setBadgeCount('cntReceived', counts.received_emails);
     setBadgeCount('cntSent', counts.sent_emails);
     setBadgeCount('cntStarred', counts.starred);
@@ -439,7 +438,7 @@
         state.customerId = c.id;
         state.customerName = c.display_name;
         state.departmentFilter = '';
-        if (state.view === 'internal' && cType !== 'internal') state.view = 'all';
+        if (state.view === 'internal' && cType !== 'internal') state.view = 'received';
         refreshNavigationHighlight();
         refreshCenterPane();
       });
@@ -605,23 +604,6 @@
     }
   }
 
-  function getActiveMailboxSplitValue() {
-    if (state.customerId === null) {
-      if (state.view === 'received') return 'user_received';
-      if (state.view === 'sent') return 'user_sent';
-    }
-    if (state.filterDirection === 'user_received' || state.filterDirection === 'received') return 'user_received';
-    if (state.filterDirection === 'user_sent' || state.filterDirection === 'sent' || state.filterDirection === 'outbound') return 'user_sent';
-    return '';
-  }
-
-  function syncMailboxSplitButtonsHighlight() {
-    const curSplit = getActiveMailboxSplitValue();
-    for (const btn of document.querySelectorAll('#mailboxSplitBar [data-mailbox-split]')) {
-      btn.classList.toggle('active', (btn.dataset.mailboxSplit || '') === curSplit);
-    }
-  }
-
   function refreshNavigationHighlight() {
     for (const item of document.querySelectorAll('#smartNavList .nav-item')) {
       const isMatch = state.customerId === null && item.dataset.view === state.view;
@@ -630,7 +612,6 @@
     for (const tab of document.querySelectorAll('#directoryTypeTabs [data-dir-type]')) {
       tab.classList.toggle('active', tab.dataset.dirType === state.entityTypeFilter);
     }
-    syncMailboxSplitButtonsHighlight();
     renderCustomerSidebar();
   }
 
@@ -658,7 +639,6 @@
     updateUnrepliedQuickBarLabels();
 
     const titles = {
-      all: 'Tất cả Email',
       received: 'Mail Nhận (Hộp Thư Đến)',
       sent: 'Mail Đã Gửi',
       starred: 'Mail Quan Trọng (Đã Gắn Sao)',
@@ -669,7 +649,6 @@
       attachments_gallery: 'Kho File Đính Kèm',
       internal: 'Email Nội Bộ Công Ty',
     };
-    syncMailboxSplitButtonsHighlight();
     const baseTitle = titles[state.view] || 'Danh sách Email';
     let fullTitle = baseTitle;
     if (state.customerId) {
@@ -1457,7 +1436,7 @@
         state.searchQuery = refCode;
         state.customerId = null;
         state.customerName = '';
-        state.view = 'all';
+        if (!['received', 'sent'].includes(state.view)) state.view = 'received';
         refreshNavigationHighlight();
         refreshCenterPane();
       });
@@ -1944,7 +1923,7 @@
       state.customerId = null;
       state.customerName = '';
       state.departmentFilter = '';
-      if (['all', 'received', 'sent'].includes(state.view) && ['user_received', 'user_sent'].includes(state.filterDirection)) {
+      if (['received', 'sent'].includes(state.view) && ['user_received', 'user_sent'].includes(state.filterDirection)) {
         state.filterDirection = '';
         const dirSel = document.getElementById('filterDirectionSelect');
         if (dirSel) dirSel.value = '';
@@ -1957,25 +1936,6 @@
     });
   }
 
-  for (const splitBtn of document.querySelectorAll('#mailboxSplitBar [data-mailbox-split]')) {
-    splitBtn.addEventListener('click', () => {
-      const targetSplit = splitBtn.dataset.mailboxSplit || '';
-      if (state.customerId === null && ['all', 'received', 'sent'].includes(state.view)) {
-        state.filterDirection = '';
-        const dirSel = document.getElementById('filterDirectionSelect');
-        if (dirSel) dirSel.value = '';
-        state.view = targetSplit === 'user_received' ? 'received' : (targetSplit === 'user_sent' ? 'sent' : 'all');
-      } else {
-        state.filterDirection = targetSplit;
-        const dirSel = document.getElementById('filterDirectionSelect');
-        if (dirSel) dirSel.value = targetSplit;
-      }
-      refreshNavigationHighlight();
-      updateAdvFilterIndicator();
-      refreshCenterPane();
-    });
-  }
-
   for (const tab of document.querySelectorAll('#directoryTypeTabs [data-dir-type]')) {
     tab.addEventListener('click', () => {
       state.entityTypeFilter = tab.dataset.dirType || 'all';
@@ -1983,7 +1943,7 @@
       state.customerName = '';
       state.departmentFilter = '';
       if (['tasks_board', 'appointments', 'attachments_gallery', 'internal'].includes(state.view)) {
-        state.view = 'all';
+        state.view = 'received';
       }
       refreshNavigationHighlight();
       refreshCenterPane();
@@ -2410,7 +2370,6 @@
 
   document.getElementById('filterDirectionSelect').addEventListener('change', (e) => {
     state.filterDirection = e.target.value || '';
-    syncMailboxSplitButtonsHighlight();
     updateAdvFilterIndicator();
     refreshCenterPane();
   });

@@ -157,7 +157,13 @@ def create_app(
                 ref_host = (urlparse(referer).hostname or "").lower()
                 if ref_host and ref_host not in _ALLOWED_LOCAL_HOSTS:
                     return JSONResponse({"ok": False, "error": "Blocked untrusted Referer"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        req_path = request.url.path
+        if req_path in {"/", "/popup"} or req_path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
 
     if start_background_scheduler:
         scheduler.start()

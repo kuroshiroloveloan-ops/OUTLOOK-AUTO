@@ -367,13 +367,32 @@ def test_universal_multi_user_sent_and_received_views_and_org_split(tmp_path: Pa
             "2-Colleague-To-Customer",
         }, label
 
-    # Verify UI markup exposes dedicated Mail Nhận & Mail Đã Gửi views + center split pills
+        # Explicit direction_filter overrides received/sent base view without A AND NOT A conflict
+        override_sent = client.get(
+            f"/api/emails?view=received&customer_id={cid}&direction_filter=user_sent&group_threads=false"
+        ).json()["emails"]
+        assert [m["subject"] for m in override_sent] == ["3-User-Sent-To-Customer"], label
+
+    # Verify UI markup only shows Mail Nhận & Mail Đã Gửi (no redundant Tất cả Email or inner mailboxSplitBar)
     html = client_a.get("/").text
     assert 'data-view="received"' in html
     assert 'data-view="sent"' in html
     assert 'id="cntReceived"' in html
     assert 'id="cntSent"' in html
-    assert "data-mailbox-split" in html
+    assert 'class="nav-item active" data-view="received"' in html
+    assert 'data-view="all"' not in html
+    assert 'id="cntAll"' not in html
+    assert "Tất cả Email" not in html
+    assert "Chống Sót Việc" not in html
+    assert "no-cache" in client_a.get("/").headers.get("cache-control", "")
+    assert "no-cache" in client_a.get("/static/app.js").headers.get("cache-control", "")
+    assert "mailboxSplitBar" not in html
+    assert "data-mailbox-split" not in html
+
+    js_txt = client_a.get("/static/app.js").text
+    assert "view: 'received'" in js_txt
+    assert "mailboxSplitBar" not in js_txt
+    assert "data-mailbox-split" not in js_txt
 
 
 def test_lazy_msg_rtf_html_loads_and_caches_on_first_viewer_request(tmp_path: Path, monkeypatch) -> None:

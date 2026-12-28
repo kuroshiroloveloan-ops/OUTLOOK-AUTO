@@ -1063,39 +1063,6 @@ dialog::backdrop {
   overflow: hidden;
 }
 
-.mailbox-split-group {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  background: var(--color-surface-alt);
-  padding: 1px;
-  flex-shrink: 0;
-}
-
-.mailbox-split-btn {
-  border: none;
-  background: transparent;
-  color: var(--color-fg-secondary);
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
-.mailbox-split-btn:hover {
-  color: var(--color-fg);
-}
-
-.mailbox-split-btn.active {
-  background: var(--color-primary);
-  color: #ffffff;
-}
-
 .badge-sent {
   background: rgba(14, 116, 144, 0.12);
   color: #0e7490;
