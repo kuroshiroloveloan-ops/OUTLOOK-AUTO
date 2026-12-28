@@ -127,31 +127,39 @@ def _build_search_snippet(
         return ""
     if existing_preview and _matches_all_word_tokens(existing_preview, tokens):
         return ""
-    sources = [
-        ("", re.sub(r"\s+", " ", body_text or "").strip()),
-        ("[Trong file] ", re.sub(r"\s+", " ", f"{att_names or ''} {att_texts or ''}").strip()),
-    ]
-    for prefix, src in sources:
-        if not src:
+    for prefix, raw_src in (
+        ("", body_text or ""),
+        ("[Trong file] ", f"{att_names or ''} {att_texts or ''}"),
+    ):
+        src = raw_src[:65000]
+        if not src or not src.strip():
             continue
         src_low = src.lower()
-        src_fold = _fold_vi_text(src_low)
+        src_fold: str | None = None
         best_idx = -1
         for tok in tokens:
             t_low = tok.lower()
             t_fold = _fold_vi_text(t_low)
-            idx = src_low.find(t_low) if t_low != t_fold else src_fold.find(t_fold)
+            if t_low != t_fold:
+                idx = src_low.find(t_low)
+            else:
+                idx = src_low.find(t_low)
+                if idx < 0:
+                    if src_fold is None:
+                        src_fold = _fold_vi_text(src_low)
+                    idx = src_fold.find(t_fold)
             if idx >= 0:
                 best_idx = idx
                 break
         if best_idx >= 0:
-            # Map approximate character offset safely (folded len <= src len)
             approx = min(max(0, best_idx), max(0, len(src) - 1))
-            start = max(0, approx - 42)
-            end = min(len(src), approx + 98)
-            prefix_dots = "…" if start > 0 else ""
-            suffix_dots = "…" if end < len(src) else ""
-            return f"{prefix}{prefix_dots}{src[start:end].strip()}{suffix_dots}"
+            win_start = max(0, approx - 52)
+            win_end = min(len(src), approx + 115)
+            window = re.sub(r"\s+", " ", src[win_start:win_end]).strip()
+            if window:
+                prefix_dots = "…" if win_start > 0 else ""
+                suffix_dots = "…" if win_end < len(raw_src.rstrip()) else ""
+                return f"{prefix}{prefix_dots}{window[:145].strip()}{suffix_dots}"
     return ""
 
 
@@ -207,17 +215,56 @@ class Database:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._read_local = threading.local()
+        self._read_conns_lock = threading.Lock()
+        self._read_conns: list[sqlite3.Connection] = []
+        self._closed = False
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA cache_size=-65536;")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._init_schema()
             self._seed_defaults()
+            self._light_email_cols = ", ".join(
+                f"e.{r[1]}"
+                for r in self._conn.execute("PRAGMA table_info(emails)").fetchall()
+                if r[1] not in ("body_text", "body_html", "raw_meta_json")
+            )
+
+    def _get_read_conn(self) -> sqlite3.Connection:
+        if self._closed or str(self.db_path) == ":memory:":
+            return self._conn
+        conn = getattr(self._read_local, "conn", None)
+        if conn is not None:
+            return conn
+        with self._read_conns_lock:
+            if self._closed:
+                return self._conn
+            c = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA query_only=ON;")
+            c.execute("PRAGMA cache_size=-65536;")
+            c.execute("PRAGMA temp_store=MEMORY;")
+            c.execute("PRAGMA busy_timeout=5000;")
+            self._read_conns.append(c)
+            self._read_local.conn = c
+            return c
 
     def close(self) -> None:
+        with self._read_conns_lock:
+            self._closed = True
+            for rc in self._read_conns:
+                try:
+                    rc.close()
+                except Exception:
+                    pass
+            self._read_conns.clear()
+            self._read_local.__dict__.clear()
         with self._lock:
             self._conn.close()
 
@@ -2056,7 +2103,11 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_active_user_emails(self, explicit_my_emails: list[str] | None = None) -> list[str]:
+    def get_active_user_emails(
+        self,
+        explicit_my_emails: list[str] | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> list[str]:
         """Resolve all email addresses belonging to the active user on this machine (multi-user safe, zero hardcoding)."""
         email_re = re.compile(r"([a-zA-Z0-9_.+\-]+@[a-zA-Z0-9\-]+\.[a-zA-Z0-9.\-]+)")
         collected: list[str] = []
@@ -2083,8 +2134,8 @@ class Database:
                 except Exception:
                     pass
 
-        with self._lock:
-            acc_rows = self._conn.execute(
+        def _query_accounts(conn_obj: sqlite3.Connection) -> None:
+            acc_rows = conn_obj.execute(
                 "SELECT email_address, enabled FROM accounts WHERE email_address != '' ORDER BY enabled DESC, id ASC"
             ).fetchall()
             has_enabled_email = any(int(r["enabled"] or 0) == 1 for r in acc_rows)
@@ -2094,7 +2145,7 @@ class Database:
                 _push(str(r["email_address"] or ""))
 
             if not collected:
-                top_sent = self._conn.execute(
+                top_sent = conn_obj.execute(
                     """
                     SELECT lower(sender_email) AS se, COUNT(*) AS cnt
                     FROM emails
@@ -2108,9 +2159,23 @@ class Database:
                 if top_sent and top_sent["se"]:
                     _push(str(top_sent["se"]))
 
+        if _conn is not None:
+            _query_accounts(_conn)
+        else:
+            with self._lock:
+                _query_accounts(self._conn)
+
         return collected
 
-    def _get_sent_monitored_folder_pairs(self) -> set[tuple[int, str]]:
+    def _get_sent_monitored_folder_pairs(
+        self,
+        _conn: sqlite3.Connection | None = None,
+    ) -> set[tuple[int, str]]:
+        if _conn is not None:
+            rows = _conn.execute(
+                "SELECT account_id, folder_id FROM monitored_folders WHERE folder_role = 'sent'"
+            ).fetchall()
+            return {(int(r["account_id"]), str(r["folder_id"])) for r in rows}
         with self._lock:
             rows = self._conn.execute(
                 "SELECT account_id, folder_id FROM monitored_folders WHERE folder_role = 'sent'"
@@ -2646,6 +2711,7 @@ class Database:
         items: list[dict[str, Any]],
         group_threads: bool = False,
         limit: int = 150,
+        _conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         if not items:
             return []
@@ -2662,19 +2728,25 @@ class Database:
 
         sb_counts: dict[str, int] = {}
         tk_counts: dict[str, int] = {}
-        with self._lock:
-            if sb_keys:
-                ph = ",".join("?" for _ in sb_keys)
-                for r in self._conn.execute(
+        qconn = _conn if _conn is not None else self._get_read_conn()
+        if sb_keys:
+            sb_list = list(sb_keys)
+            for i in range(0, len(sb_list), 450):
+                chunk = sb_list[i : i + 450]
+                ph = ",".join("?" for _ in chunk)
+                for r in qconn.execute(
                     f"SELECT subject_base, COUNT(*) AS cnt FROM emails WHERE subject_base IN ({ph}) GROUP BY subject_base",
-                    list(sb_keys),
+                    chunk,
                 ).fetchall():
                     sb_counts[str(r["subject_base"])] = int(r["cnt"])
-            if tk_keys:
-                ph = ",".join("?" for _ in tk_keys)
-                for r in self._conn.execute(
+        if tk_keys:
+            tk_list = list(tk_keys)
+            for i in range(0, len(tk_list), 450):
+                chunk = tk_list[i : i + 450]
+                ph = ",".join("?" for _ in chunk)
+                for r in qconn.execute(
                     f"SELECT thread_key, COUNT(*) AS cnt FROM emails WHERE thread_key IN ({ph}) GROUP BY thread_key",
-                    list(tk_keys),
+                    chunk,
                 ).fetchall():
                     tk_counts[str(r["thread_key"])] = int(r["cnt"])
 
@@ -2727,8 +2799,27 @@ class Database:
         attachment_filter: str = "",
         search_scope: str = "all",
     ) -> list[dict[str, Any]]:
-        has_text_or_person_filter = bool(search_query.strip() or sender.strip() or recipient.strip())
-        fetch_limit = (limit * 3 if group_threads else limit) if not has_text_or_person_filter else 5000
+        rconn = self._get_read_conn()
+        scope = (search_scope or "all").strip().lower()
+        word_tokens = _parse_search_tokens(search_query) if search_query.strip() else []
+        has_person_filter = bool(sender.strip() or recipient.strip())
+        has_text_or_person_filter = bool(word_tokens or has_person_filter)
+
+        has_explicit_diacritic_tokens = any(t.lower() != _fold_vi_text(t.lower()) for t in word_tokens)
+        has_json_key_overlap = scope == "all" and any(
+            _fold_vi_text(t) in '{"to":[],"cc":[],"name":"","email":""}' for t in word_tokens if _fold_vi_text(t)
+        )
+        needs_python_token_verify = bool(
+            word_tokens and (has_explicit_diacritic_tokens or has_json_key_overlap)
+        )
+
+        base_target = (limit * 3 if group_threads else limit) + offset
+        if not has_text_or_person_filter:
+            fetch_limit = limit * 3 if group_threads else limit
+        elif not has_person_filter and not needs_python_token_verify:
+            fetch_limit = min(5000, max(base_target + 60, 450))
+        else:
+            fetch_limit = min(5000, max(base_target * 4, 2200))
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -2746,9 +2837,9 @@ class Database:
             clauses.append("(lower(e.department) = lower(?) OR (e.department = '' AND lower(COALESCE(c.default_department, '')) = lower(?)))")
             params.extend([department.strip(), department.strip()])
 
-        active_user_emails = self.get_active_user_emails()
+        active_user_emails = self.get_active_user_emails(_conn=rconn)
         active_user_set = set(active_user_emails)
-        sent_folder_pairs = self._get_sent_monitored_folder_pairs()
+        sent_folder_pairs = self._get_sent_monitored_folder_pairs(_conn=rconn)
         user_sent_sql, user_sent_params = self._build_user_sent_sql_predicate("e", active_user_emails)
 
         df = direction_filter.strip().lower()
@@ -2825,11 +2916,11 @@ class Database:
             clauses.append("e.received_at <= ?")
             params.append(s_to)
 
-        scope = (search_scope or "all").strip().lower()
-        word_tokens = _parse_search_tokens(search_query) if search_query.strip() else []
         esi_join = ""
+        esi_flag_col = ""
         if word_tokens:
             esi_join = "LEFT JOIN email_search_index esi ON esi.email_id = e.id"
+            esi_flag_col = ", (esi.email_id IS NOT NULL) AS _has_esi"
             esi_col = {
                 "subject": "esi.fold_subject",
                 "body": "esi.fold_body",
@@ -2851,49 +2942,69 @@ class Database:
                     params.append(like_pat)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        need_att_text = bool(word_tokens) and scope in ("all", "attachment")
-        att_cols = ", att_agg._att_names, att_agg._att_texts" if need_att_text else ""
-        att_join = (
-            """
-            LEFT JOIN (
-                SELECT email_id,
-                       GROUP_CONCAT(CASE WHEN is_inline_noise = 0 THEN filename ELSE NULL END, ' ') AS _att_names,
-                       GROUP_CONCAT(NULLIF(extracted_text, ''), char(10)) AS _att_texts
-                FROM attachments
-                GROUP BY email_id
-            ) att_agg ON att_agg.email_id = e.id
-            """
-            if need_att_text
-            else ""
-        )
-
         sql = f"""
-            SELECT e.*, c.display_name AS customer_name, c.is_vip AS customer_is_vip,
+            SELECT {self._light_email_cols},
+                   c.display_name AS customer_name, c.is_vip AS customer_is_vip,
                    c.color_tag AS customer_color, c.entity_type AS customer_entity_type,
-                   c.default_department AS customer_default_department{att_cols}
+                   c.default_department AS customer_default_department{esi_flag_col}
             FROM emails e
             LEFT JOIN customers c ON c.id = e.customer_id
             {esi_join}
-            {att_join}
             {where}
             ORDER BY e.received_at DESC
             LIMIT ? OFFSET ?
         """
         params.extend([fetch_limit, 0 if has_text_or_person_filter else offset])
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-            items = []
-            for r in rows:
-                d = self._email_row_to_dict(r)
-                d["is_user_sent"] = self._is_row_user_sent(d, active_user_set, sent_folder_pairs)
-                d.pop("body_html", None)
-                items.append(d)
+        rows = rconn.execute(sql, params).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            d = self._email_row_to_dict(r)
+            d["is_user_sent"] = self._is_row_user_sent(d, active_user_set, sent_folder_pairs)
+            d.pop("body_html", None)
+            items.append(d)
+
+        body_cache: dict[int, str] = {}
+        att_cache: dict[int, tuple[str, str]] = {}
+
+        def _fetch_deep_text_for_ids(target_ids: list[int], want_body: bool, want_att: bool) -> None:
+            if not target_ids:
+                return
+            if want_body:
+                missing_b = [eid for eid in target_ids if eid not in body_cache]
+                for i in range(0, len(missing_b), 450):
+                    chunk = missing_b[i : i + 450]
+                    ph = ",".join("?" for _ in chunk)
+                    for br in rconn.execute(f"SELECT id, body_text FROM emails WHERE id IN ({ph})", chunk).fetchall():
+                        body_cache[int(br["id"])] = str(br["body_text"] or "")
+                    for eid in chunk:
+                        body_cache.setdefault(eid, "")
+            if want_att:
+                missing_a = [eid for eid in target_ids if eid not in att_cache]
+                for i in range(0, len(missing_a), 450):
+                    chunk = missing_a[i : i + 450]
+                    ph = ",".join("?" for _ in chunk)
+                    for ar in rconn.execute(
+                        f"""
+                        SELECT email_id,
+                               GROUP_CONCAT(CASE WHEN is_inline_noise = 0 THEN filename ELSE NULL END, ' ') AS _att_names,
+                               GROUP_CONCAT(NULLIF(extracted_text, ''), char(10)) AS _att_texts
+                        FROM attachments
+                        WHERE email_id IN ({ph})
+                        GROUP BY email_id
+                        """,
+                        chunk,
+                    ).fetchall():
+                        att_cache[int(ar["email_id"])] = (
+                            str(ar["_att_names"] or ""),
+                            str(ar["_att_texts"] or ""),
+                        )
+                    for eid in chunk:
+                        att_cache.setdefault(eid, ("", ""))
 
         if has_text_or_person_filter:
-            word_tokens = _parse_search_tokens(search_query)
             sender_q = sender.strip()
             recip_q = recipient.strip()
-            matched_items: list[dict[str, Any]] = []
+            person_passed: list[dict[str, Any]] = []
             for it in items:
                 if sender_q:
                     s_hay = f"{it.get('sender_name') or ''} {it.get('sender_email') or ''}"
@@ -2908,13 +3019,28 @@ class Database:
                             r_parts.append(str(p.get("email") or ""))
                     if not _matches_any_contact_token(" ".join(r_parts), recip_q):
                         continue
-                if word_tokens:
+                person_passed.append(it)
+
+            if not word_tokens:
+                items = person_passed[offset:]
+            else:
+                need_deep_verify: list[dict[str, Any]] = []
+                verified_ids: set[int] = set()
+                for it in person_passed:
+                    has_esi = bool(it.pop("_has_esi", 1))
+                    if has_esi and not needs_python_token_verify:
+                        verified_ids.add(int(it["id"]))
+                        continue
                     if scope == "subject":
-                        hay = str(it.get("subject") or "")
+                        if _matches_all_word_tokens(str(it.get("subject") or ""), word_tokens):
+                            verified_ids.add(int(it["id"]))
                     elif scope == "body":
-                        hay = f"{it.get('body_text') or ''}\n{it.get('preview_text') or ''}"
+                        if _matches_all_word_tokens(str(it.get("preview_text") or ""), word_tokens):
+                            verified_ids.add(int(it["id"]))
+                        else:
+                            need_deep_verify.append(it)
                     elif scope == "attachment":
-                        hay = f"{it.get('_att_names') or ''}\n{it.get('_att_texts') or ''}"
+                        need_deep_verify.append(it)
                     else:
                         rec_obj = it.get("recipients") or {}
                         rec_flat = " ".join(
@@ -2922,10 +3048,9 @@ class Database:
                             for b in ("to", "cc")
                             for p in (rec_obj.get(b) or [])
                         )
-                        hay = "\n".join(
+                        fast_hay = "\n".join(
                             [
                                 str(it.get("subject") or ""),
-                                str(it.get("body_text") or ""),
                                 str(it.get("preview_text") or ""),
                                 str(it.get("ai_summary") or ""),
                                 str(it.get("sender_name") or ""),
@@ -2933,27 +3058,93 @@ class Database:
                                 rec_flat,
                                 str(it.get("customer_name") or ""),
                                 str(it.get("department") or ""),
-                                str(it.get("_att_names") or ""),
-                                str(it.get("_att_texts") or ""),
                             ]
                         )
-                    if not _matches_all_word_tokens(hay, word_tokens):
+                        if _matches_all_word_tokens(fast_hay, word_tokens):
+                            verified_ids.add(int(it["id"]))
+                        else:
+                            need_deep_verify.append(it)
+
+                if need_deep_verify:
+                    deep_ids = [int(it["id"]) for it in need_deep_verify]
+                    _fetch_deep_text_for_ids(
+                        deep_ids,
+                        want_body=scope in ("all", "body"),
+                        want_att=scope in ("all", "attachment"),
+                    )
+                    for it in need_deep_verify:
+                        eid = int(it["id"])
+                        b_txt = body_cache.get(eid, "")
+                        a_names, a_texts = att_cache.get(eid, ("", ""))
+                        if scope == "body":
+                            hay = f"{b_txt}\n{it.get('preview_text') or ''}"
+                        elif scope == "attachment":
+                            hay = f"{a_names}\n{a_texts}"
+                        else:
+                            rec_obj = it.get("recipients") or {}
+                            rec_flat = " ".join(
+                                f"{p.get('name') or ''} {p.get('email') or ''}"
+                                for b in ("to", "cc")
+                                for p in (rec_obj.get(b) or [])
+                            )
+                            hay = "\n".join(
+                                [
+                                    str(it.get("subject") or ""),
+                                    b_txt,
+                                    str(it.get("preview_text") or ""),
+                                    str(it.get("ai_summary") or ""),
+                                    str(it.get("sender_name") or ""),
+                                    str(it.get("sender_email") or ""),
+                                    rec_flat,
+                                    str(it.get("customer_name") or ""),
+                                    str(it.get("department") or ""),
+                                    a_names,
+                                    a_texts,
+                                ]
+                            )
+                        if _matches_all_word_tokens(hay, word_tokens):
+                            verified_ids.add(eid)
+
+                items = [it for it in person_passed if int(it["id"]) in verified_ids][offset:]
+
+        final_items = self._attach_thread_counts_and_group(
+            items,
+            group_threads=group_threads,
+            limit=limit,
+            _conn=rconn,
+        )
+
+        if word_tokens and final_items and scope != "subject":
+            snip_candidates = [
+                int(it["id"])
+                for it in final_items
+                if not _matches_all_word_tokens(
+                    str(it.get("ai_summary") or it.get("preview_text") or ""),
+                    word_tokens,
+                )
+            ]
+            if snip_candidates:
+                _fetch_deep_text_for_ids(
+                    snip_candidates,
+                    want_body=scope in ("all", "body"),
+                    want_att=scope in ("all", "attachment"),
+                )
+                for it in final_items:
+                    eid = int(it["id"])
+                    if eid not in body_cache and eid not in att_cache:
                         continue
+                    a_names, a_texts = att_cache.get(eid, ("", ""))
                     snippet = _build_search_snippet(
-                        str(it.get("body_text") or ""),
-                        str(it.get("_att_names") or ""),
-                        str(it.get("_att_texts") or ""),
+                        body_cache.get(eid, "") if scope in ("all", "body") else "",
+                        a_names if scope in ("all", "attachment") else "",
+                        a_texts if scope in ("all", "attachment") else "",
                         word_tokens,
                         str(it.get("ai_summary") or it.get("preview_text") or ""),
                     )
                     if snippet:
                         it["search_snippet"] = snippet
-                it.pop("_att_names", None)
-                it.pop("_att_texts", None)
-                matched_items.append(it)
-            items = matched_items[offset:]
 
-        return self._attach_thread_counts_and_group(items, group_threads=group_threads, limit=limit)
+        return final_items
 
     def _filter_emails_in_memory(
         self,
@@ -3068,15 +3259,27 @@ class Database:
             placeholders = ",".join("?" for _ in exts)
             clauses.append(f"lower(a.ext) IN ({placeholders})")
             params.extend(exts)
-        if search_query.strip():
-            q = f"%{search_query.strip()}%"
-            clauses.append("(a.filename LIKE ? OR e.subject LIKE ? OR c.display_name LIKE ?)")
-            params.extend([q, q, q])
+        att_tokens = _parse_search_tokens(search_query) if search_query.strip() else []
+        esi_join = ""
+        if att_tokens:
+            esi_join = "LEFT JOIN email_search_index esi ON esi.email_id = e.id"
+            for tok in att_tokens:
+                tf = _fold_vi_text(tok)
+                if not tf:
+                    continue
+                esc = tf.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                lp = f"%{esc}%"
+                clauses.append(
+                    "(esi.email_id IS NULL OR esi.fold_all LIKE ? ESCAPE '\\' OR lower(a.filename) LIKE ? ESCAPE '\\' OR lower(COALESCE(c.display_name, '')) LIKE ? ESCAPE '\\')"
+                )
+                params.extend([lp, lp, lp])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        att_ext_txt_col = ", a.extracted_text" if att_tokens else ""
         sql = f"""
             SELECT
-                a.*,
+                a.id, a.email_id, a.att_index, a.filename, a.ext, a.size_bytes,
+                a.content_id, a.is_inline_noise, a.sha256{att_ext_txt_col},
                 e.subject AS email_subject,
                 e.received_at AS email_received_at,
                 e.sender_name AS sender_name,
@@ -3092,14 +3295,26 @@ class Database:
             FROM attachments a
             JOIN emails e ON e.id = a.email_id
             LEFT JOIN customers c ON c.id = e.customer_id
+            {esi_join}
             {where}
             ORDER BY e.received_at DESC, a.att_index ASC
             LIMIT ?
         """
-        params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+        params.append(limit * 4 if att_tokens else limit)
+        rconn = self._get_read_conn()
+        rows = rconn.execute(sql, params).fetchall()
+        if not att_tokens:
             return [dict(r) for r in rows]
+        out_atts: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            ext_txt = str(d.pop("extracted_text", "") or "")
+            hay = f"{d.get('filename') or ''}\n{d.get('email_subject') or ''}\n{d.get('customer_name') or ''}\n{ext_txt}"
+            if _matches_all_word_tokens(hay, att_tokens):
+                out_atts.append(d)
+                if len(out_atts) >= limit:
+                    break
+        return out_atts
 
     def get_attachments_by_ids(self, attachment_ids: list[int]) -> list[dict[str, Any]]:
         if not attachment_ids:
@@ -3269,9 +3484,9 @@ class Database:
             LIMIT ?
         """
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
+        rconn = self._get_read_conn()
+        rows = rconn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
 
     def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
         now_utc = normalize_iso_utc(now_iso)
@@ -3898,54 +4113,55 @@ class Database:
         ts_utc = normalize_iso_utc(now_iso) if now_iso else _now_iso()
         local_day = datetime.now().strftime("%Y-%m-%d")
         today_s, today_e = _local_day_bounds_utc(local_day)
-        with self._lock:
-            total_emails = self._conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
-            today_emails = self._conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE received_at >= ? AND received_at <= ?",
-                (today_s, today_e),
-            ).fetchone()[0]
-            unreplied = self._conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE reply_state = 'unreplied'"
-            ).fetchone()[0]
-            waiting_reply = self._conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE reply_state = 'waiting_reply'"
-            ).fetchone()[0]
-            open_tasks = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed')"
-            ).fetchone()[0]
-            overdue_tasks = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND due_at != '' AND due_at < ?",
-                (ts_utc,),
-            ).fetchone()[0]
-            appointments = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND task_type = 'appointment'"
-            ).fetchone()[0]
-            attachments_cnt = self._conn.execute(
-                "SELECT COUNT(*) FROM attachments WHERE is_inline_noise = 0"
-            ).fetchone()[0]
-            starred_cnt = self._conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE COALESCE(is_starred, 0) = 1"
-            ).fetchone()[0]
-            customers_cnt = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
-            sent_sql, sent_params = self._build_user_sent_sql_predicate("e")
-            sent_cnt = self._conn.execute(
-                f"SELECT COUNT(*) FROM emails e WHERE {sent_sql}",
-                sent_params,
-            ).fetchone()[0]
-            total_int = int(total_emails)
-            sent_int = int(sent_cnt)
-            received_int = max(0, total_int - sent_int)
-            return {
-                "total_emails": total_int,
-                "received_emails": received_int,
-                "sent_emails": sent_int,
-                "today_emails": int(today_emails),
-                "starred": int(starred_cnt),
-                "unreplied": int(unreplied),
-                "waiting_reply": int(waiting_reply),
-                "open_tasks": int(open_tasks),
-                "overdue_tasks": int(overdue_tasks),
-                "appointments": int(appointments),
-                "attachments": int(attachments_cnt),
-                "customers": int(customers_cnt),
-            }
+        rconn = self._get_read_conn()
+        total_emails = rconn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
+        today_emails = rconn.execute(
+            "SELECT COUNT(*) FROM emails WHERE received_at >= ? AND received_at <= ?",
+            (today_s, today_e),
+        ).fetchone()[0]
+        unreplied = rconn.execute(
+            "SELECT COUNT(*) FROM emails WHERE reply_state = 'unreplied'"
+        ).fetchone()[0]
+        waiting_reply = rconn.execute(
+            "SELECT COUNT(*) FROM emails WHERE reply_state = 'waiting_reply'"
+        ).fetchone()[0]
+        open_tasks = rconn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed')"
+        ).fetchone()[0]
+        overdue_tasks = rconn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND due_at != '' AND due_at < ?",
+            (ts_utc,),
+        ).fetchone()[0]
+        appointments = rconn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'snoozed') AND task_type = 'appointment'"
+        ).fetchone()[0]
+        attachments_cnt = rconn.execute(
+            "SELECT COUNT(*) FROM attachments WHERE is_inline_noise = 0"
+        ).fetchone()[0]
+        starred_cnt = rconn.execute(
+            "SELECT COUNT(*) FROM emails WHERE COALESCE(is_starred, 0) = 1"
+        ).fetchone()[0]
+        customers_cnt = rconn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+        active_emails = self.get_active_user_emails(_conn=rconn)
+        sent_sql, sent_params = self._build_user_sent_sql_predicate("e", active_emails)
+        sent_cnt = rconn.execute(
+            f"SELECT COUNT(*) FROM emails e WHERE {sent_sql}",
+            sent_params,
+        ).fetchone()[0]
+        total_int = int(total_emails)
+        sent_int = int(sent_cnt)
+        received_int = max(0, total_int - sent_int)
+        return {
+            "total_emails": total_int,
+            "received_emails": received_int,
+            "sent_emails": sent_int,
+            "today_emails": int(today_emails),
+            "starred": int(starred_cnt),
+            "unreplied": int(unreplied),
+            "waiting_reply": int(waiting_reply),
+            "open_tasks": int(open_tasks),
+            "overdue_tasks": int(overdue_tasks),
+            "appointments": int(appointments),
+            "attachments": int(attachments_cnt),
+            "customers": int(customers_cnt),
+        }

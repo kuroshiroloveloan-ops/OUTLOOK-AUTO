@@ -23,15 +23,21 @@
         </div>
       </div>
 
-      <div class="search-box">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="search" id="globalSearchInput" placeholder="Tìm theo từng từ trong mail, mã PO, chữ trong PDF/Excel... (Ctrl+K)" aria-label="Tìm kiếm theo từng từ trong mail">
+      <div class="search-box" id="globalSearchBox" role="search">
+        <svg class="icon search-lead-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="search" id="globalSearchInput" placeholder="Tìm từ trong mail, mã PO, PDF/Excel... (Enter / Ctrl+K)" aria-label="Tìm kiếm theo từng từ trong mail">
+        <button type="button" class="search-clear-btn hidden" id="btnClearSearchInput" title="Xóa từ khóa tìm kiếm (Esc)" aria-label="Xóa từ khóa tìm kiếm">×</button>
         <select id="filterSearchScopeSelect" class="search-scope-select" aria-label="Phạm vi tìm kiếm" title="Chọn vùng tìm kiếm từ khóa">
           <option value="all">Mọi nơi</option>
           <option value="body">Thân mail</option>
           <option value="subject">Tiêu đề</option>
           <option value="attachment">Trong File</option>
         </select>
+        <button type="button" class="search-submit-btn" id="btnRunSearch" title="Bấm để tìm kiếm ngay (Enter)" aria-label="Tìm kiếm ngay">
+          <svg class="icon icon-sm search-submit-icon" id="searchBtnIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span class="search-spinner hidden" id="searchBtnSpinner" aria-hidden="true"></span>
+          <span id="searchBtnLabel">Tìm</span>
+        </button>
       </div>
 
       <div class="topbar-actions">
@@ -194,7 +200,10 @@
       <section class="center-pane" aria-label="Danh sách chính">
         <div class="pane-header">
           <div class="pane-title-row">
-            <h2 class="pane-title" id="centerPaneTitle">Mail Nhận (Hộp Thư Đến)</h2>
+            <div class="pane-title-left">
+              <h2 class="pane-title" id="centerPaneTitle">Mail Nhận (Hộp Thư Đến)</h2>
+              <span class="search-status-pill hidden" id="searchStatusBadge" role="status" aria-live="polite"></span>
+            </div>
             <label id="selectAllWrap" class="clickable select-all-label">
               <input type="checkbox" id="chkSelectAll">
               <span>Chọn hết</span>

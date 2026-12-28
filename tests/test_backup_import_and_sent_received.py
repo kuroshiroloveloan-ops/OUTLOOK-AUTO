@@ -485,3 +485,102 @@ def test_lazy_msg_rtf_html_loads_and_caches_on_first_viewer_request(tmp_path: Pa
     assert "Rich Decompressed RTF Table Cell" in r_view2.text
     assert html_calls["n"] == 1
 
+
+def test_fast_search_button_ui_status_and_lock_free_wal_search(tmp_path: Path) -> None:
+    import threading
+    import time
+    from outlook_assistant.models import RawAttachmentMeta, RawMailDetail
+
+    app_data = tmp_path / "app_data"
+    save_settings(
+        app_data,
+        AppSettings(onboarding_completed=True, my_emails=["sales1@vonmax.com.vn"], ai_provider="offline"),
+    )
+    app = create_app(data_dir=app_data)
+    client = TestClient(app)
+    db: Database = app.state.db
+
+    # 1. Verify Search Bar has explicit Search button, Clear button, Spinner & Result Status pill
+    html = client.get("/").text
+    assert 'id="btnRunSearch"' in html
+    assert 'id="btnClearSearchInput"' in html
+    assert 'id="searchBtnSpinner"' in html
+    assert 'id="searchStatusBadge"' in html
+
+    js_txt = client.get("/static/app.js").text
+    assert "runGlobalSearchNow" in js_txt
+    assert "setSearchUiStatus" in js_txt
+    assert "AbortController" in js_txt
+
+    # 2. Populate test emails with deep body text + attachment text + recipients_json
+    acc_id = db.upsert_account("IMAP", "imap_direct", "sales1@vonmax.com.vn", {}, "")
+    hdr1 = RawMailHeader(
+        message_uid="srch-1",
+        connector_type="imap_direct",
+        store_id="s1",
+        folder_id="INBOX",
+        entry_id="1",
+        internet_msg_id="<srch1@test>",
+        in_reply_to="",
+        conversation_topic="Lô hàng BTP",
+        subject="RE: Lô hàng BTP + vỏ thùng nhựa tím nhập khẩu",
+        sender_name="Toan",
+        sender_email="sales1@vonmax.com.vn",
+        to_recipients=[{"name": "PMC Team", "email": "pmc@vonmax.com.vn"}],
+        received_at_iso="2026-12-28T02:17:00Z",
+        preview_text="Dear All, Chứng từ lô hàng mới",
+    )
+    e1 = db.upsert_email_header(acc_id, hdr1, None, "internal", True, "tk:btp1")
+    db.save_email_detail(
+        e1,
+        RawMailDetail(
+            header=hdr1,
+            body_text="Dear All\n" + ("Nội dung dài. " * 200) + "Mã đơn đặc biệt PO-998877-VN nằm ở cuối thân mail.",
+            body_html="<p>Body</p>",
+            body_status="hydrated",
+            attachments=[
+                RawAttachmentMeta(att_index=1, filename="Packing_Spec_2027.xlsx", ext=".xlsx", size_bytes=12000)
+            ],
+        ),
+    )
+    db.update_attachment_extracted_text(e1, 1, "Chi tiết khuôn nhựa ABS mã KHUON-7766-TÍM số lượng 5000 pcs")
+
+    # Search deep body keyword (not in preview_text) returns email + windowed snippet
+    res_deep = client.get("/api/emails", params={"q": "PO-998877-VN", "group_threads": "false"}).json()["emails"]
+    assert [m["id"] for m in res_deep] == [e1]
+    assert "PO-998877-VN" in (res_deep[0].get("search_snippet") or "")
+
+    # Search attachment extracted text (unaccented & accented) returns "[Trong file]" snippet
+    res_att = client.get("/api/emails", params={"q": "khuon 7766 tim", "group_threads": "false"}).json()["emails"]
+    assert [m["id"] for m in res_att] == [e1]
+    assert "[Trong file]" in (res_att[0].get("search_snippet") or "")
+
+    # Searching JSON key word "name" must NOT false-positive match recipients_json structure
+    res_json_key = client.get("/api/emails", params={"q": "name", "group_threads": "false"}).json()["emails"]
+    assert res_json_key == []
+
+    # 3. Verify WAL read concurrency: search does NOT block even while background sync holds db._lock!
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _simulated_background_writer() -> None:
+        with db._lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=3.0)
+
+    writer_thread = threading.Thread(target=_simulated_background_writer, daemon=True)
+    writer_thread.start()
+    assert lock_acquired.wait(timeout=1.0)
+    try:
+        t0 = time.perf_counter()
+        concurrent_res = client.get("/api/emails", params={"q": "thung nhua", "group_threads": "true"}).json()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert concurrent_res["ok"] is True
+        assert [m["id"] for m in concurrent_res["emails"]] == [e1]
+        assert elapsed_ms < 500.0
+    finally:
+        release_lock.set()
+        writer_thread.join(timeout=1.0)
+        db.close()
+
+

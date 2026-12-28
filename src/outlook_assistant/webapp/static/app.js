@@ -71,6 +71,9 @@
     latestReleaseInfo: null,
     updatePollTimer: null,
     importPollTimer: null,
+    listReqSeq: 0,
+    listAbortCtrl: null,
+    isSearching: false,
   };
 
   // Modern Web Guidance: Coordinate-based light-dismiss fallback when closedby="any" is unsupported
@@ -662,9 +665,47 @@
     if (isAttGallery) {
       await loadAndRenderAttachmentsGallery();
     } else if (isTaskBoard) {
+      setSearchUiStatus({ loading: false, query: '' });
       await loadAndRenderTasksBoard();
     } else {
       await loadAndRenderEmails();
+    }
+  }
+
+  function syncSearchClearBtnUi() {
+    const inp = document.getElementById('globalSearchInput');
+    const clr = document.getElementById('btnClearSearchInput');
+    if (!inp || !clr) return;
+    const hasText = Boolean(inp.value.trim() || state.searchQuery);
+    clr.classList.toggle('hidden', !hasText);
+  }
+
+  function setSearchUiStatus({ loading = false, query = '', count = null, unit = 'mail' } = {}) {
+    state.isSearching = Boolean(loading);
+    const box = document.getElementById('globalSearchBox');
+    const icon = document.getElementById('searchBtnIcon');
+    const spin = document.getElementById('searchBtnSpinner');
+    const lbl = document.getElementById('searchBtnLabel');
+    const badge = document.getElementById('searchStatusBadge');
+    const listBox = document.getElementById('centerListContainer');
+
+    const showBusyOnBar = Boolean(loading && query);
+    if (box) box.classList.toggle('is-searching', showBusyOnBar);
+    if (icon) icon.classList.toggle('hidden', showBusyOnBar);
+    if (spin) spin.classList.toggle('hidden', !showBusyOnBar);
+    if (lbl) lbl.textContent = showBusyOnBar ? 'Đang tìm...' : 'Tìm';
+    if (listBox) listBox.classList.toggle('is-searching-list', showBusyOnBar);
+
+    if (!badge) return;
+    if (showBusyOnBar) {
+      badge.textContent = 'Đang tìm...';
+      badge.className = 'search-status-pill is-loading';
+    } else if (query && count !== null && count !== undefined) {
+      badge.textContent = count > 0 ? `${count} ${unit}` : '0 kết quả';
+      badge.className = 'search-status-pill' + (count === 0 ? ' is-empty' : '');
+    } else {
+      badge.textContent = '';
+      badge.className = 'search-status-pill hidden';
     }
   }
 
@@ -694,11 +735,37 @@
     if (state.dateTo) params.set('date_to', state.dateTo + 'T23:59:59');
     updateAdvFilterIndicator();
 
-    const data = await api(`/api/emails?${params.toString()}`);
+    if (state.listAbortCtrl) {
+      state.listAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    state.listAbortCtrl = ctrl;
+    const reqSeq = ++state.listReqSeq;
+    const activeQ = state.searchQuery;
+    setSearchUiStatus({ loading: Boolean(activeQ), query: activeQ });
+
+    let data;
+    try {
+      data = await api(`/api/emails?${params.toString()}`, { signal: ctrl.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (reqSeq === state.listReqSeq) {
+        setSearchUiStatus({ loading: false, query: activeQ, count: 0 });
+      }
+      throw err;
+    }
+    if (reqSeq !== state.listReqSeq) return;
+
     state.emails = data.emails || [];
     updateCounts(data.counts);
     renderEmailList();
     updateUnrepliedQuickBarLabels();
+    setSearchUiStatus({
+      loading: false,
+      query: activeQ,
+      count: activeQ ? state.emails.length : null,
+      unit: useGroupedThreads ? 'kết quả' : 'mail',
+    });
   }
 
   function formatSentRowRecipientLabel(em) {
@@ -1044,8 +1111,34 @@
     });
     if (state.customerId) params.set('customer_id', String(state.customerId));
 
-    const data = await api(`/api/attachments?${params.toString()}`);
+    if (state.listAbortCtrl) {
+      state.listAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    state.listAbortCtrl = ctrl;
+    const reqSeq = ++state.listReqSeq;
+    const activeQ = state.searchQuery;
+    setSearchUiStatus({ loading: Boolean(activeQ), query: activeQ });
+
+    let data;
+    try {
+      data = await api(`/api/attachments?${params.toString()}`, { signal: ctrl.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (reqSeq === state.listReqSeq) {
+        setSearchUiStatus({ loading: false, query: activeQ, count: 0, unit: 'tệp' });
+      }
+      throw err;
+    }
+    if (reqSeq !== state.listReqSeq) return;
+
     state.attachmentsGallery = data.attachments || [];
+    setSearchUiStatus({
+      loading: false,
+      query: activeQ,
+      count: activeQ ? state.attachmentsGallery.length : null,
+      unit: 'tệp',
+    });
     const box = document.getElementById('centerListContainer');
     box.replaceChildren();
 
@@ -1434,6 +1527,7 @@
       chip.addEventListener('click', () => {
         document.getElementById('globalSearchInput').value = refCode;
         state.searchQuery = refCode;
+        syncSearchClearBtnUi();
         state.customerId = null;
         state.customerName = '';
         if (!['received', 'sent'].includes(state.view)) state.view = 'received';
@@ -2269,22 +2363,79 @@
   }
 
   let searchTimer = null;
-  document.getElementById('globalSearchInput').addEventListener('input', (e) => {
+
+  async function runGlobalSearchNow({ explicitSubmit = false } = {}) {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(async () => {
-      state.searchQuery = e.target.value.trim();
-      updateAdvFilterIndicator();
-      await refreshCenterPane();
-      if (state.selectedEmailId && state.currentEmail) {
-        selectEmail(state.selectedEmailId, state.detailTab);
+    searchTimer = null;
+    const inp = document.getElementById('globalSearchInput');
+    const nextQ = (inp ? inp.value : '').trim();
+    const changed = nextQ !== state.searchQuery;
+    state.searchQuery = nextQ;
+    syncSearchClearBtnUi();
+    updateAdvFilterIndicator();
+
+    if (explicitSubmit && nextQ && (state.view === 'tasks_board' || state.view === 'appointments')) {
+      state.view = 'received';
+      refreshNavigationHighlight();
+    }
+
+    if (!changed && !explicitSubmit) return;
+
+    await refreshCenterPane();
+    if (state.selectedEmailId && state.currentEmail) {
+      paintEmailHeaderAndMetaDom(state.currentEmail);
+      const frame = document.getElementById('emailBodyFrame');
+      if (frame) {
+        frame.src = buildEmailBodyHtmlUrl(state.selectedEmailId);
       }
-    }, 240);
+    }
+  }
+
+  document.getElementById('globalSearchInput').addEventListener('input', () => {
+    syncSearchClearBtnUi();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      runGlobalSearchNow({ explicitSubmit: false });
+    }, 180);
+  });
+
+  document.getElementById('globalSearchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runGlobalSearchNow({ explicitSubmit: true });
+    } else if (e.key === 'Escape') {
+      const inp = e.currentTarget;
+      if (inp.value || state.searchQuery) {
+        e.preventDefault();
+        e.stopPropagation();
+        inp.value = '';
+        runGlobalSearchNow({ explicitSubmit: true });
+      }
+    }
+  });
+
+  document.getElementById('btnRunSearch').addEventListener('click', () => {
+    const inp = document.getElementById('globalSearchInput');
+    if (inp && !inp.value.trim() && !state.searchQuery) {
+      inp.focus();
+      return;
+    }
+    runGlobalSearchNow({ explicitSubmit: true });
+  });
+
+  document.getElementById('btnClearSearchInput').addEventListener('click', () => {
+    const inp = document.getElementById('globalSearchInput');
+    if (inp) inp.value = '';
+    runGlobalSearchNow({ explicitSubmit: true });
+    if (inp) inp.focus();
   });
 
   document.getElementById('filterSearchScopeSelect').addEventListener('change', (e) => {
     state.searchScope = e.target.value || 'all';
     updateAdvFilterIndicator();
-    if (state.searchQuery) refreshCenterPane();
+    if (state.searchQuery || document.getElementById('globalSearchInput').value.trim()) {
+      runGlobalSearchNow({ explicitSubmit: true });
+    }
   });
 
   document.getElementById('btnToggleAdvFilters').addEventListener('click', () => {
@@ -2613,6 +2764,7 @@
     document.getElementById('filterAttachmentSelect').value = '';
     document.getElementById('globalSearchInput').value = '';
     document.getElementById('filterSearchScopeSelect').value = 'all';
+    syncSearchClearBtnUi();
     const subjInp = document.getElementById('starredSubjectFilterInput');
     if (subjInp) subjInp.value = '';
     updateAdvFilterIndicator();
@@ -5316,6 +5468,28 @@
     es.addEventListener('sync_completed', async (e) => {
       const d = JSON.parse(e.data || '{}');
       if (d.oom_guarded && !state.dismissedOomBanner) document.getElementById('oomGuardBanner').classList.remove('hidden');
+      const changed = (d.headers_synced || 0) > 0 || (d.details_hydrated || 0) > 0 || (d.analyzed_count || 0) > 0;
+      if (state.isSearching || searchTimer !== null) {
+        if (d.synced_at) {
+          const curTxt = document.getElementById('connectionStatusText').textContent || '';
+          const baseName = curTxt.includes('•') ? curTxt.split('•')[0].trim() : 'Đã đồng bộ';
+          document.getElementById('connectionStatusText').textContent = `${baseName} • ${fmtDate(d.synced_at)}`;
+        }
+        return;
+      }
+      if (!changed) {
+        try {
+          const h = await api('/api/health');
+          updateCounts(h.counts);
+          if (h.last_sync_at) {
+            const curTxt = document.getElementById('connectionStatusText').textContent || '';
+            if (curTxt.startsWith('Đang đồng bộ')) {
+              await refreshAll(true);
+            }
+          }
+        } catch (_err) {}
+        return;
+      }
       const hasChecked = state.checkedEmailIds.size > 0 || state.checkedGalleryAttIds.size > 0;
       await refreshAll(hasChecked);
     });

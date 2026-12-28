@@ -234,8 +234,8 @@ dialog::backdrop {
 
 .search-box {
   flex: 1 1 280px;
-  max-width: 490px;
-  min-width: 190px;
+  max-width: 540px;
+  min-width: 210px;
   height: 32px;
   position: relative;
   display: flex;
@@ -243,17 +243,23 @@ dialog::backdrop {
   border-radius: var(--radius-md);
   border: 1px solid var(--color-border);
   background: var(--color-surface-alt);
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  overflow: hidden;
+  transition: border-color var(--transition-fast), background var(--transition-fast), box-shadow var(--transition-fast);
 }
 
-.search-box:focus-within {
+.search-box:focus-within,
+.search-box.is-searching {
   background: var(--color-surface);
   border-color: var(--color-primary);
 }
 
-.search-box .icon {
+.search-box.is-searching {
+  box-shadow: 0 0 0 2px var(--color-primary-soft);
+}
+
+.search-box .search-lead-icon {
   position: absolute;
-  left: 10px;
+  left: 9px;
   color: var(--color-muted);
   pointer-events: none;
 }
@@ -262,22 +268,54 @@ dialog::backdrop {
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 8px 0 32px;
+  padding: 0 4px 0 30px;
   border: none;
   background: transparent;
   font-size: 12.5px;
+}
+
+.search-box input::-webkit-search-cancel-button,
+.search-box input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .search-box input:focus {
   outline: none;
 }
 
+.search-clear-btn {
+  width: 20px;
+  height: 20px;
+  margin-right: 3px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(100, 116, 139, 0.16);
+  color: var(--color-fg-secondary);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.search-clear-btn:hover {
+  background: var(--color-destructive);
+  color: #ffffff;
+}
+
 .search-scope-select {
   height: 100%;
-  padding: 0 7px;
+  padding: 0 6px;
   border: none;
   border-left: 1px solid var(--color-border);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  border-radius: 0;
   background: transparent;
   color: var(--color-fg-secondary);
   font-size: 11.5px;
@@ -289,6 +327,106 @@ dialog::backdrop {
 .search-scope-select:focus {
   outline: none;
   color: var(--color-primary);
+}
+
+.search-submit-btn {
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  border-left: 1px solid var(--color-primary-border);
+  background: var(--color-primary);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter var(--transition-fast), background var(--transition-fast);
+}
+
+.search-submit-btn:hover {
+  filter: brightness(1.07);
+}
+
+.search-submit-btn:active {
+  filter: brightness(0.95);
+}
+
+.search-submit-btn .search-submit-icon {
+  position: static;
+  color: #ffffff;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.search-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: owaSearchSpin 0.65s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes owaSearchSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.pane-title-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pane-title-left .pane-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.search-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  border: 1px solid var(--color-primary-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.search-status-pill.is-loading {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  border-color: rgba(234, 88, 12, 0.35);
+}
+
+.search-status-pill.is-empty {
+  background: var(--color-surface-alt);
+  color: var(--color-muted);
+  border-color: var(--color-border);
+}
+
+.list-scroll.is-searching-list {
+  opacity: 0.58;
+  transition: opacity 120ms ease;
 }
 
 .topbar-actions {
