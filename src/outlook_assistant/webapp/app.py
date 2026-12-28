@@ -20,7 +20,7 @@ from outlook_assistant.analyzer import detect_best_gemini_model
 from outlook_assistant.config import AppSettings, load_settings, save_settings
 from outlook_assistant.connectors.base import detect_outlook_environment, open_file_or_url_on_windows
 from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
-from outlook_assistant.connectors.file_importer import has_unresolved_cid_src
+from outlook_assistant.connectors.file_importer import has_garbled_mail_text, has_unresolved_cid_src
 from outlook_assistant.connectors.graph_oauth import (
     GraphOAuthConnector,
     exchange_microsoft_device_code,
@@ -167,6 +167,7 @@ def create_app(
 
     if start_background_scheduler:
         scheduler.start()
+        sync_service.start_background_encoding_repair()
 
     app.mount("/static", StaticFiles(directory=str(resolved_static)), name="static")
 
@@ -741,6 +742,15 @@ def create_app(
         if hydrate and em.get("body_status") in ("preview_only", "oom_guarded"):
             em = sync_service.hydrate_email_on_demand(email_id, force_com_prompt=force_com_prompt) or em
             did_hydrate_or_heal = True
+        if hydrate and (
+            has_garbled_mail_text(str(em.get("subject") or ""))
+            or has_garbled_mail_text(str(em.get("sender_name") or ""))
+            or has_garbled_mail_text(str(em.get("preview_text") or ""))
+            or has_garbled_mail_text(str(em.get("body_html") or ""), check_qmark=False)
+        ):
+            sync_service.ensure_local_backup_html_loaded(email_id)
+            em = db.get_email(email_id) or em
+            did_hydrate_or_heal = True
         if hydrate and has_unresolved_cid_src(str(em.get("body_html") or "")):
             em = sync_service.heal_inline_cid_images(email_id) or em
             did_hydrate_or_heal = True
@@ -762,7 +772,8 @@ def create_app(
         row = db.get_email_body_for_viewer(email_id)
         if not row:
             raise HTTPException(404, "Không tìm thấy email.")
-        if not str(row.get("body_html") or "").strip():
+        cur_viewer_html = str(row.get("body_html") or "").strip()
+        if not cur_viewer_html or has_garbled_mail_text(cur_viewer_html, check_qmark=False):
             lazy_html = sync_service.ensure_local_backup_html_loaded(email_id)
             if lazy_html:
                 row["body_html"] = lazy_html

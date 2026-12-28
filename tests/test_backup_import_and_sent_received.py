@@ -584,3 +584,160 @@ def test_fast_search_button_ui_status_and_lock_free_wal_search(tmp_path: Path) -
         db.close()
 
 
+def test_msg_rtf_fcharset_cp1258_gb18030_and_auto_db_encoding_repair(tmp_path: Path, monkeypatch) -> None:
+    import compressed_rtf
+    import json
+    import sys
+
+    # 1. [MS-OXRTFEX] RTF with \ansicpg1252 + \f4 (\fcharset163 CP1258 Vietnamese) + \f6 (\fcharset134 GB18030 Chinese)
+    sample_rtf = (
+        b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 \\deff0{\\fonttbl"
+        b"{\\f0\\fswiss\\fcharset0 Arial;}"
+        b"{\\f4\\fswiss\\fcharset163 Arial;}"
+        b"{\\f6\\fswiss\\fcharset134 DengXian;}}"
+        b"\\uc1\\pard\\plain\\f0\\fs24 "
+        b"{\\*\\htmltag96 <div>}"
+        b"\\htmlrtf{\\f4\\fs24\\htmlrtf0 Dear Ms Tha\\'d2o, Anh g\\'fd\\'d2i th\\'f4ng tin \\'f0a\\'de giao ha\\'ccng ta\\'f2i Estec nh\\'fd hi\\'ccnh file. Ca\\'d2m \\'f5n!\\htmlrtf\\f0}\\htmlrtf0"
+        b"{\\*\\htmltag104 </div>}"
+        b"{\\*\\htmltag96 <div>}"
+        b"\\htmlrtf{\\f4\\fs24\\htmlrtf0 L\\u7883 ?ch 23.Dec c\\'f3 \\'f0\\'fd\\u7907 ?c kh\\'f4ng \\u7841 ??\\htmlrtf\\f0}\\htmlrtf0 "
+        b"\\htmlrtf{\\f6\\fs24\\htmlrtf0 \\'b0\\'a2\\'bb\\'d4\\htmlrtf\\f0}\\htmlrtf0"
+        b"{\\*\\htmltag104 </div>}}"
+    )
+    html_out, plain_out = file_importer.decode_rtf_stream(sample_rtf)
+    assert plain_out == ""
+    assert "Dear Ms Thảo, Anh gửi thông tin đã giao hàng tại Estec như hình file. Cảm ơn!" in html_out
+    assert "Lịch 23.Dec có được không ạ?" in html_out
+    assert "阿辉" in html_out
+    assert not file_importer.has_garbled_mail_text(html_out, check_qmark=False)
+
+    # 2. GB2312-declared GBK/Traditional header + C1 CP1252 + Non-question-mark ANSI filename subject recovery
+    assert file_importer.decode_rfc2047_robust("=?GB2312?B?nKudTdPx?=") == "湯滿玉"
+    assert (
+        file_importer.recover_unicode_subject_from_backup_filename(
+            "Ðon khách hàng 22.Dec",
+            "2026-12-22_14-43-39_SENT_Đơn khách hàng 22.Dec.msg",
+        )
+        == "Đơn khách hàng 22.Dec"
+    )
+    assert (
+        file_importer.recover_unicode_subject_from_backup_filename(
+            "RE: Ðon khách hàng 13.Oct",
+            "2026-10-13_09-00-00_SENT_RE_ Đơn khách hàng 13.Oct.msg",
+        )
+        == "RE: Đơn khách hàng 13.Oct"
+    )
+    assert (
+        file_importer.recover_unicode_subject_from_backup_filename(
+            "EIP-VM  \x96 Thông báo quy cách dóng gói",
+            "2026-11-21_14-27-11_SENT_EIP-VM  – Thông báo quy cách đóng gói.msg",
+        )
+        == "EIP-VM  – Thông báo quy cách đóng gói"
+    )
+
+    # 3. Verify ANSI .msg with defer_rtf_html=True still recovers clean Unicode body_text + transport headers
+    comp_bytes = compressed_rtf.compress(sample_rtf)
+    transport_hdr = (
+        b"From: =?GB2312?B?nKudTdPx?= <lulu@vonmax.com.cn>\r\n"
+        b"To: =?utf-8?B?J0hvw6BuZyBUaOG7iyBQaMawxqFuZyBUaMO6eSc=?= <xnk1@estecphutho.com>\r\n"
+        b"Subject: =?utf-8?B?xJDGoW4ga2jDoWNoIGjDoG5nIDIyLkRlYw==?=\r\n\r\n"
+    )
+    msg_path = tmp_path / "RECEIVED" / "2026-12-22_14-43-39_RECEIVED_Đơn khách hàng 22.Dec.msg"
+    msg_path.parent.mkdir(parents=True)
+    msg_path.write_bytes(b"FAKE_ANSI_MSG")
+
+    class FakeAnsiMsg:
+        areStringsUnicode = False
+        subject = "Ðon khách hàng 22.Dec"
+        sender = "=?GB2312?B?nKudTdPx?= <lulu@vonmax.com.cn>"
+        senderEmail = "lulu@vonmax.com.cn"
+        to = "'Hoàng Th? Phuong Thúy' <xnk1@estecphutho.com>"
+        cc = ""
+        date = None
+        body = "Dear Ms Tha?o, Anh gu?i thông tin da~ giao ha`ng ta?i Estec. L?ch 23.Dec có du?c không ??"
+        attachments = []
+        messageId = "<ansi-fix-1@vonmax.com.cn>"
+        inReplyTo = ""
+        recipients = [SimpleNamespace(name="Hoàng Th? Phuong Thúy", email="xnk1@estecphutho.com", type=1)]
+
+        def exists(self, name: str) -> bool:
+            return name in ("__substg1.0_10090102", "__substg1.0_007D001E")
+
+        def getStream(self, name: str) -> bytes:
+            if name == "__substg1.0_10090102":
+                return comp_bytes
+            if name == "__substg1.0_007D001E":
+                return transport_hdr
+            return b""
+
+        @property
+        def htmlBody(self) -> bytes:
+            # Simulate upstream RTFDE bug where CP1258 was mis-decoded as Latin-1
+            return b"<div>Dear Ms Tha\xc3\x92o, c\xc3\xb3 \xc3\xb0\xc3\xbd\xe1\xbb\xa3c kh\xc3\xb4ng? Ca\xc3\x92m \xc3\xb5n!</div>"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "extract_msg", SimpleNamespace(openMsg=lambda *_a, **_kw: FakeAnsiMsg()))
+
+    det_deferred = file_importer.parse_msg_file(msg_path, message_uid="localfile:ansi1", pre_sanitize_html=True, defer_rtf_html=True)
+    assert det_deferred.header.subject == "Đơn khách hàng 22.Dec"
+    assert det_deferred.header.sender_name == "湯滿玉"
+    assert det_deferred.header.to_recipients[0]["name"] == "Hoàng Thị Phương Thúy"
+    assert "Dear Ms Thảo, Anh gửi thông tin đã giao hàng tại Estec như hình file. Cảm ơn!" in det_deferred.body_text
+    assert "có được không ạ?" in det_deferred.body_text
+    assert det_deferred.body_html == ""
+
+    # 4. Pre-existing garbled SQLite row + cached garbled RTFDE HTML heals automatically on viewer request!
+    app_data = tmp_path / "app_data"
+    save_settings(app_data, AppSettings(onboarding_completed=True, my_emails=["xnk1@estecphutho.com"], ai_provider="offline"))
+    app = create_app(data_dir=app_data)
+    client = TestClient(app)
+    db: Database = app.state.db
+    acc_id = db.upsert_account("Kho Mail", "file_import", "", {}, "")
+
+    broken_hdr = RawMailHeader(
+        message_uid="localfile:broken1",
+        connector_type="file_import",
+        store_id="local",
+        folder_id="local_inbox",
+        entry_id=str(msg_path),
+        internet_msg_id="<broken1@test>",
+        in_reply_to="",
+        conversation_topic="Ðon khách hàng 22.Dec",
+        subject="Ðon khách hàng 22.Dec",
+        sender_name="=?GB2312?B?nKudTdPx?=",
+        sender_email="lulu@vonmax.com.cn",
+        to_recipients=[{"name": "Hoàng Th? Phuong Thúy", "email": "xnk1@estecphutho.com"}],
+        received_at_iso="2026-12-22T07:43:39Z",
+        preview_text="Dear Ms Tha?o, Anh gu?i thông tin da~ giao ha`ng",
+        raw_meta={"source_path": str(msg_path)},
+    )
+    eid = db.upsert_email_header(acc_id, broken_hdr, None, "inbound", True, "tk:broken1")
+    with db._lock:
+        db._conn.execute(
+            "UPDATE emails SET body_text = ?, ai_summary = ? WHERE id = ?",
+            ("Dear Ms Tha?o, Anh gu?i thông tin", "Anh gu?i thông tin", eid),
+        )
+        db._conn.execute(
+            "INSERT OR REPLACE INTO email_bodies(email_id, body_html) VALUES (?, ?)",
+            (eid, "<div>Dear Ms ThaÒo, có ðýợc không ạ? CaÒm õn!</div>"),
+        )
+        db._conn.commit()
+
+    r_html = client.get(f"/api/emails/{eid}/body-html")
+    assert r_html.status_code == 200
+    assert "Dear Ms Thảo, Anh gửi thông tin đã giao hàng tại Estec như hình file. Cảm ơn!" in r_html.text
+    assert "ThaÒo" not in r_html.text
+    assert "ðýợc" not in r_html.text
+
+    healed_em = db.get_email(eid)
+    assert healed_em["subject"] == "Đơn khách hàng 22.Dec"
+    assert healed_em["sender_name"] == "湯滿玉"
+    assert healed_em["recipients"]["to"][0]["name"] == "Hoàng Thị Phương Thúy"
+    assert "Anh gửi thông tin đã giao hàng tại Estec" in healed_em["preview_text"]
+    assert not file_importer.has_garbled_mail_text(healed_em["ai_summary"])
+    db.close()
+
+
+

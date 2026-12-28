@@ -16,12 +16,17 @@ from outlook_assistant.connectors.base import MailConnector, detect_outlook_envi
 from outlook_assistant.connectors.classic_com import ClassicOutlookComConnector
 from outlook_assistant.connectors.file_importer import (
     _EXT_TO_RASTER_MIME,
+    _upgrade_recipient_names_from_transport,
     build_cid_data_uri_map,
+    decode_rfc2047_robust,
     detect_local_mail_folder_role,
+    extract_msg_unicode_repair_fast,
+    has_garbled_mail_text,
     has_unresolved_cid_src,
     neutralize_orphan_cid_sources,
     parse_eml_bytes,
     parse_msg_file,
+    repair_c1_cp1252_chars,
     replace_cid_sources_in_html,
     save_attachment_from_eml,
     save_attachment_from_msg,
@@ -517,16 +522,23 @@ class SyncService:
         return self.db.get_email(email_id)
 
     def ensure_local_backup_html_loaded(self, email_id: int) -> str:
-        """Lazily decompress rich RTF-encapsulated HTML & inline cid: images from local .msg/.eml on first click."""
-        if email_id in self._local_html_attempted:
-            return ""
-        self._local_html_attempted.add(email_id)
+        """Lazily decompress rich RTF-encapsulated HTML & heal garbled CP1258/ANSI fields from local .msg/.eml on click."""
         em = self.db.get_email(email_id)
         if not em:
             return ""
         existing_html = str(em.get("body_html") or "").strip()
-        if existing_html:
+        html_is_garbled = bool(existing_html and has_garbled_mail_text(existing_html, check_qmark=False))
+        meta_is_garbled = bool(
+            has_garbled_mail_text(str(em.get("subject") or ""))
+            or has_garbled_mail_text(str(em.get("sender_name") or ""))
+            or has_garbled_mail_text(str(em.get("preview_text") or ""))
+            or has_garbled_mail_text(str(em.get("body_text") or ""))
+        )
+        if existing_html and not html_is_garbled and not meta_is_garbled:
             return existing_html
+        if email_id in self._local_html_attempted:
+            return existing_html
+        self._local_html_attempted.add(email_id)
         try:
             raw_meta = json.loads(em.get("raw_meta_json") or "{}")
         except Exception:
@@ -548,21 +560,276 @@ class SyncService:
                     det = parse_eml_bytes(sp.read_bytes(), message_uid=str(em["message_uid"]), source_path=str(sp), pre_sanitize_html=True)
                 else:
                     continue
-                if det.body_html and det.body_html.strip():
-                    with self.db._lock:
+                new_html = (det.body_html or "").strip() or existing_html
+                with self.db._lock:
+                    if new_html:
                         self.db._conn.execute(
                             """
                             INSERT INTO email_bodies(email_id, body_html)
                             VALUES (?, ?)
                             ON CONFLICT(email_id) DO UPDATE SET body_html = excluded.body_html
                             """,
-                            (email_id, det.body_html),
+                            (email_id, new_html),
                         )
-                        self.db._conn.commit()
-                    return det.body_html
+                    if meta_is_garbled:
+                        next_subj = det.header.subject or str(em.get("subject") or "")
+                        next_sbase = normalize_subject_base(next_subj)
+                        next_sname = det.header.sender_name or decode_rfc2047_robust(str(em.get("sender_name") or ""))
+                        next_btxt = det.body_text or str(em.get("body_text") or "")
+                        next_prev = next_btxt[:255] if next_btxt else str(em.get("preview_text") or "")
+                        next_recips = json.dumps(
+                            {"to": det.header.to_recipients, "cc": det.header.cc_recipients},
+                            ensure_ascii=False,
+                        )
+                        next_sum = str(em.get("ai_summary") or "")
+                        if not next_sum or has_garbled_mail_text(next_sum):
+                            off_cfg = AppSettings(ai_provider="offline", ai_enabled=False)
+                            next_sum = analyze_email(
+                                off_cfg,
+                                {
+                                    "subject": next_subj,
+                                    "sender_name": next_sname,
+                                    "sender_email": str(em.get("sender_email") or ""),
+                                    "direction": str(em.get("direction") or "inbound"),
+                                    "body_text": next_btxt,
+                                },
+                            ).summary
+                        self.db._conn.execute(
+                            """
+                            UPDATE emails
+                            SET subject = ?, subject_base = ?, sender_name = ?, recipients_json = ?,
+                                body_text = ?, preview_text = ?, ai_summary = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                next_subj,
+                                next_sbase,
+                                next_sname,
+                                next_recips,
+                                next_btxt,
+                                next_prev,
+                                next_sum,
+                                email_id,
+                            ),
+                        )
+                        self.db._refresh_email_fts(email_id)
+                    self.db._conn.commit()
+                return new_html
             except Exception:
                 continue
-        return ""
+        return existing_html
+
+    def repair_garbled_local_emails(self, batch_size: int = 150) -> dict[str, int]:
+        """Repair garbled ANSI/CP1258/RFC2047 subjects, recipients, bodies, previews, summaries, and cached HTML across SQLite."""
+        rconn = self.db._get_read_conn()
+        rows = rconn.execute(
+            """
+            SELECT e.id, e.connector_type, e.entry_id, e.direction, e.sender_email,
+                   e.subject, e.sender_name, e.recipients_json, e.preview_text,
+                   e.body_text, e.ai_summary, e.raw_meta_json,
+                   COALESCE(eb.body_html, '') AS cached_html
+            FROM emails e
+            LEFT JOIN email_bodies eb ON eb.email_id = e.id
+            ORDER BY e.received_at DESC
+            """
+        ).fetchall()
+
+        candidates: list[dict[str, Any]] = []
+        for r in rows:
+            subj = str(r["subject"] or "")
+            sname = str(r["sender_name"] or "")
+            rec_j = str(r["recipients_json"] or "")
+            prev = str(r["preview_text"] or "")
+            btxt = str(r["body_text"] or "")
+            aisum = str(r["ai_summary"] or "")
+            chtml = str(r["cached_html"] or "")
+            bad_html = bool(chtml and has_garbled_mail_text(chtml, check_qmark=False))
+            bad_meta = bool(
+                has_garbled_mail_text(subj)
+                or has_garbled_mail_text(sname)
+                or has_garbled_mail_text(rec_j)
+                or has_garbled_mail_text(prev)
+                or has_garbled_mail_text(btxt)
+                or has_garbled_mail_text(aisum)
+            )
+            if bad_html or bad_meta:
+                candidates.append(
+                    {
+                        "id": int(r["id"]),
+                        "connector_type": str(r["connector_type"] or ""),
+                        "entry_id": str(r["entry_id"] or ""),
+                        "direction": str(r["direction"] or "inbound"),
+                        "sender_email": str(r["sender_email"] or ""),
+                        "subject": subj,
+                        "sender_name": sname,
+                        "recipients_json": rec_j,
+                        "preview_text": prev,
+                        "body_text": btxt,
+                        "ai_summary": aisum,
+                        "raw_meta_json": str(r["raw_meta_json"] or "{}"),
+                        "bad_html": bad_html,
+                        "bad_meta": bad_meta,
+                    }
+                )
+
+        if not candidates:
+            self.db.set_meta("repaired_msg_encoding_v1", "1")
+            return {"repaired_emails": 0, "cleared_html": 0}
+
+        off_cfg = AppSettings(ai_provider="offline", ai_enabled=False)
+        repaired_emails = 0
+        cleared_html = 0
+        first_batch_emitted = False
+
+        for start in range(0, len(candidates), max(1, batch_size)):
+            chunk = candidates[start : start + max(1, batch_size)]
+            updates: list[tuple[Any, ...]] = []
+            clear_html_ids: list[int] = []
+
+            for it in chunk:
+                eid = it["id"]
+                try:
+                    raw_meta = json.loads(it["raw_meta_json"])
+                except Exception:
+                    raw_meta = {}
+                cand_paths = [str(raw_meta.get("source_path") or "")] + [
+                    str(p or "") for p in (raw_meta.get("backup_paths") or [])
+                ]
+                if it["connector_type"] == "file_import" and it["entry_id"]:
+                    cand_paths.append(it["entry_id"])
+
+                local_msg_path: Path | None = None
+                for p_str in cand_paths:
+                    if p_str and Path(p_str).is_file():
+                        local_msg_path = Path(p_str)
+                        break
+
+                if it["bad_html"] and local_msg_path is not None:
+                    clear_html_ids.append(eid)
+
+                if not it["bad_meta"]:
+                    continue
+
+                next_subj = repair_c1_cp1252_chars(decode_rfc2047_robust(it["subject"]))
+                next_sname = repair_c1_cp1252_chars(decode_rfc2047_robust(it["sender_name"]))
+                next_btxt = repair_c1_cp1252_chars(it["body_text"])
+                try:
+                    rec_obj = json.loads(it["recipients_json"] or '{"to":[],"cc":[]}')
+                except Exception:
+                    rec_obj = {"to": [], "cc": []}
+                for bucket in ("to", "cc"):
+                    for person in rec_obj.get(bucket) or []:
+                        if person.get("name"):
+                            person["name"] = repair_c1_cp1252_chars(decode_rfc2047_robust(str(person["name"])))
+
+                if local_msg_path is not None and local_msg_path.suffix.lower() == ".msg":
+                    try:
+                        ext_info = extract_msg_unicode_repair_fast(local_msg_path, next_subj)
+                        if ext_info.get("subject"):
+                            next_subj = str(ext_info["subject"])
+                        if ext_info.get("sender_name") and (
+                            not next_sname or has_garbled_mail_text(next_sname)
+                        ):
+                            next_sname = str(ext_info["sender_name"])
+                        _upgrade_recipient_names_from_transport(
+                            rec_obj.get("to") or [], ext_info.get("transport_to") or []
+                        )
+                        _upgrade_recipient_names_from_transport(
+                            rec_obj.get("cc") or [], ext_info.get("transport_cc") or []
+                        )
+                        if ext_info.get("body_text") and (
+                            not next_btxt or has_garbled_mail_text(next_btxt)
+                        ):
+                            next_btxt = str(ext_info["body_text"])
+                    except Exception:
+                        pass
+                elif local_msg_path is not None and local_msg_path.suffix.lower() == ".eml":
+                    try:
+                        edet = parse_eml_bytes(local_msg_path.read_bytes(), source_path=str(local_msg_path))
+                        next_subj = edet.header.subject or next_subj
+                        next_sname = edet.header.sender_name or next_sname
+                        next_btxt = edet.body_text or next_btxt
+                        rec_obj = {"to": edet.header.to_recipients, "cc": edet.header.cc_recipients}
+                    except Exception:
+                        pass
+
+                next_prev = next_btxt[:255] if next_btxt else repair_c1_cp1252_chars(it["preview_text"])
+                next_sum = repair_c1_cp1252_chars(it["ai_summary"])
+                if next_btxt and (not next_sum or has_garbled_mail_text(next_sum)):
+                    next_sum = analyze_email(
+                        off_cfg,
+                        {
+                            "subject": next_subj,
+                            "sender_name": next_sname,
+                            "sender_email": it["sender_email"],
+                            "direction": it["direction"],
+                            "body_text": next_btxt,
+                        },
+                    ).summary
+                next_recips_json = json.dumps(rec_obj, ensure_ascii=False)
+                if (
+                    next_subj != it["subject"]
+                    or next_sname != it["sender_name"]
+                    or next_recips_json != it["recipients_json"]
+                    or next_btxt != it["body_text"]
+                    or next_prev != it["preview_text"]
+                    or next_sum != it["ai_summary"]
+                ):
+                    updates.append(
+                        (
+                            next_subj,
+                            normalize_subject_base(next_subj),
+                            next_sname,
+                            next_recips_json,
+                            next_btxt,
+                            next_prev,
+                            next_sum,
+                            eid,
+                        )
+                    )
+
+            if updates or clear_html_ids:
+                with self.db._lock:
+                    if clear_html_ids:
+                        ph = ",".join("?" for _ in clear_html_ids)
+                        self.db._conn.execute(f"DELETE FROM email_bodies WHERE email_id IN ({ph})", clear_html_ids)
+                        for cid_clear in clear_html_ids:
+                            self._local_html_attempted.discard(cid_clear)
+                        cleared_html += len(clear_html_ids)
+                    for upd in updates:
+                        self.db._conn.execute(
+                            """
+                            UPDATE emails
+                            SET subject = ?, subject_base = ?, sender_name = ?, recipients_json = ?,
+                                body_text = ?, preview_text = ?, ai_summary = ?
+                            WHERE id = ?
+                            """,
+                            upd,
+                        )
+                        self.db._refresh_email_fts(int(upd[-1]))
+                        repaired_emails += 1
+                    self.db._conn.commit()
+
+                if not first_batch_emitted:
+                    first_batch_emitted = True
+                    self._emit("sync_completed", {"ok": True, "headers_synced": len(updates)})
+
+        self.db.set_meta("repaired_msg_encoding_v1", "1")
+        if repaired_emails > 0 or cleared_html > 0:
+            self._emit("sync_completed", {"ok": True, "headers_synced": repaired_emails})
+        return {"repaired_emails": repaired_emails, "cleared_html": cleared_html}
+
+    def start_background_encoding_repair(self) -> None:
+        if self.db.get_meta("repaired_msg_encoding_v1") == "1":
+            return
+
+        def _bg_worker() -> None:
+            try:
+                self.repair_garbled_local_emails(batch_size=150)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_worker, name="owa-encoding-repair", daemon=True).start()
 
     def heal_inline_cid_images(self, email_id: int) -> dict[str, Any] | None:
         """Resolve <img src='cid:...'> in already-hydrated emails into safe raster data URIs and cache in SQLite."""
