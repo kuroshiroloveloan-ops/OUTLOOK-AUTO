@@ -865,7 +865,9 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT entry_id FROM emails
-                WHERE account_id = ? AND folder_id = ? AND entry_id != ''
+                WHERE (account_id = ? OR connector_type IN ('file_import', 'classic_com'))
+                  AND folder_id = ?
+                  AND entry_id != ''
                 ORDER BY received_at DESC LIMIT ?
                 """,
                 (account_id, folder_id, limit),

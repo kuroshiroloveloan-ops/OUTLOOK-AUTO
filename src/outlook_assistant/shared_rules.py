@@ -302,6 +302,8 @@ def sync_shared_org_rules_with_db(db: Database, rules_path: Path | None = None) 
 
     # 1. Unlock matching domain rules first
     for dom in sorted(seen_domains):
+        if ("domain", dom) in existing_rules:
+            continue
         lhash, _ = _derive_lookup_and_seed("domain", dom)
         ent = entry_map.get(lhash)
         if not ent:
@@ -309,15 +311,15 @@ def sync_shared_org_rules_with_db(db: Database, rules_path: Path | None = None) 
         meta = unseal_rule_entry("domain", dom, ent)
         if not meta:
             continue
-        unlocked_count += 1
-        if ("domain", dom) in existing_rules:
-            continue
         cid = _ensure_org(meta)
         db.add_customer_rule(cid, "domain", dom, str(meta.get("department") or ""))
         existing_rules[("domain", dom)] = (cid, str(meta.get("department") or ""))
+        unlocked_count += 1
 
     # 2. Unlock matching individual email -> department rules (preserving any existing user overrides!)
     for em in sorted(seen_emails):
+        if ("email", em) in existing_rules:
+            continue
         lhash, _ = _derive_lookup_and_seed("email", em)
         ent = entry_map.get(lhash)
         if not ent:
@@ -325,13 +327,11 @@ def sync_shared_org_rules_with_db(db: Database, rules_path: Path | None = None) 
         meta = unseal_rule_entry("email", em, ent)
         if not meta:
             continue
-        unlocked_count += 1
-        if ("email", em) in existing_rules:
-            continue
         cid = _ensure_org(meta)
         if (cid, em) in excluded_pairs:
             continue
         db.add_customer_rule(cid, "email", em, str(meta.get("department") or ""))
         existing_rules[("email", em)] = (cid, str(meta.get("department") or ""))
+        unlocked_count += 1
 
     return unlocked_count

@@ -1,7 +1,7 @@
 {
   "name": "outlook-work-assistant",
   "productName": "Outlook Work Assistant",
-  "version": "1.1.10",
+  "version": "1.1.11",
   "description": "Trợ Lý Outlook AI — Quản lý Mail & Phân loại Khách hàng",
   "main": "main.js",
   "author": "Outlook Work Assistant",

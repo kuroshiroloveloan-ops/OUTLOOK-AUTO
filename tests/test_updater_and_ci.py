@@ -333,9 +333,9 @@ def test_shared_org_rules_zero_plaintext_leak_and_automatic_colleague_classifica
     assert em_vm["customer_entity_type"] == "internal"
     assert em_vm["department"] == "BP Sản xuất"
 
-    # 3. Non-destructive guarantee: if colleague customizes tranthao@estecvina.com department, re-sync preserves their override!
+    # 3. Non-destructive guarantee: if colleague customizes tranthao@estecvina.com department, re-sync preserves their override and reports 0 newly unlocked rules!
     db.add_customer_rule(em_evs["customer_id"], "email", "tranthao@estecvina.com", "BP Mua hàng Riêng")
-    sync_shared_org_rules_with_db(db, rules_file)
+    assert sync_shared_org_rules_with_db(db, rules_file) == 0
     reapply_all_classification_rules(db, ["sales2@vonmax.com.vn"], ["vonmax.com.vn"])
     assert db.get_email(eids["m1"])["department"] == "BP Mua hàng Riêng"
     db.close()
