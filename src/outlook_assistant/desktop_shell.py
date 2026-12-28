@@ -495,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 win.show()
                 win.restore()
+                win.maximize()
             except Exception:
                 pass
 
@@ -654,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
             width=1440,
             height=900,
             min_size=(1020, 650),
+            maximized=not args.smoke_test,
             text_select=True,
         )
         state_holder["main_window"] = main_win

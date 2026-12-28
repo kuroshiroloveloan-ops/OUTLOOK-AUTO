@@ -133,10 +133,18 @@ function httpJsonRequest(method, urlStr, bodyObj = null, timeoutMs = 4000) {
   });
 }
 
-function showAndFocusMainWindow() {
+function showAndFocusMainWindow(ensureMaximized = false) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (!mainWindow.isVisible()) mainWindow.show();
-  if (mainWindow.isMinimized()) mainWindow.restore();
+  const wasHidden = !mainWindow.isVisible();
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (wasHidden || ensureMaximized) {
+    mainWindow.maximize();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
   mainWindow.focus();
 }
 
@@ -238,7 +246,7 @@ function startLocalElectronBridge() {
           } else if (req.url === '/show-popup') {
             openOrFocusReminderPopup();
           } else if (req.url === '/focus-main') {
-            showAndFocusMainWindow();
+            showAndFocusMainWindow(true);
           } else if (req.url === '/quit-for-update') {
             isQuitting = true;
             setTimeout(() => {
@@ -319,7 +327,7 @@ function setupSystemTray() {
     const contextMenu = Menu.buildFromTemplate([
       {
         label: 'Mở Trợ Lý Outlook AI',
-        click: () => showAndFocusMainWindow(),
+        click: () => showAndFocusMainWindow(true),
       },
       {
         label: 'Quét mail mới ngay',
@@ -358,8 +366,8 @@ function setupSystemTray() {
       },
     ]);
     tray.setContextMenu(contextMenu);
-    tray.on('click', () => showAndFocusMainWindow());
-    tray.on('double-click', () => showAndFocusMainWindow());
+    tray.on('click', () => showAndFocusMainWindow(true));
+    tray.on('double-click', () => showAndFocusMainWindow(true));
   } catch {
     tray = null;
   }
@@ -381,7 +389,7 @@ function stopBackendAndBridge() {
 }
 
 app.on('second-instance', () => {
-  showAndFocusMainWindow();
+  showAndFocusMainWindow(true);
 });
 
 app.on('before-quit', () => {
@@ -397,7 +405,7 @@ app.whenReady().then(async () => {
     height: 900,
     minWidth: 1020,
     minHeight: 650,
-    show: !isSmokeTest,
+    show: false,
     autoHideMenuBar: true,
     backgroundColor: '#f8fafc',
     icon: icoPath,
@@ -436,6 +444,10 @@ app.whenReady().then(async () => {
   });
 
   if (!isSmokeTest) {
+    mainWindow.maximize();
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
     mainWindow.loadURL(buildLoadingSplashDataUrl()).catch(() => {});
   }
 

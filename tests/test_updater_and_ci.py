@@ -248,6 +248,10 @@ def test_ui_update_controls_and_github_actions_auto_release_workflow_exist(tmp_p
 
     main_js = (repo_root / "electron" / "main.js").read_text(encoding="utf-8")
     assert "/quit-for-update" in main_js
+    assert "mainWindow.maximize()" in main_js
+
+    desktop_shell_py = (repo_root / "src" / "outlook_assistant" / "desktop_shell.py").read_text(encoding="utf-8")
+    assert "maximized=not args.smoke_test" in desktop_shell_py
 
     wf_path = repo_root / ".github" / "workflows" / "release-exe.yml"
     assert wf_path.is_file()
