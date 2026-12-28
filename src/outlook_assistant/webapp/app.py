@@ -116,7 +116,7 @@ def create_app(
         data_dir=data_dir,
         db=db,
         on_due_reminders=_on_due,
-        on_periodic_sync=lambda: threading.Thread(target=sync_service.run_sync_cycle, daemon=True).start(),
+        on_periodic_sync=lambda: threading.Thread(target=sync_service.run_periodic_sync_tick, daemon=True).start(),
     )
 
     app = FastAPI(title="Outlook Work Assistant API", version=APP_VERSION)
@@ -444,6 +444,9 @@ def create_app(
             else:
                 sync_service._classic_com.reset_circuit_breaker()
         save_settings(data_dir, settings)
+        from outlook_assistant.analyzer import reset_llm_cooldowns
+
+        reset_llm_cooldowns()
         recompute_thread_states_and_sla_tasks(db, settings)
         return api_get_settings()
 
@@ -454,6 +457,9 @@ def create_app(
 
     @app.post("/api/ai/detect-best-model")
     def api_detect_best_model(payload: dict[str, Any]) -> dict[str, Any]:
+        from outlook_assistant.analyzer import reset_llm_cooldowns
+
+        reset_llm_cooldowns()
         settings = load_settings(data_dir)
         provider = str(payload.get("ai_provider") or settings.ai_provider)
         raw_key = str(payload.get("ai_api_key") or "").strip()
@@ -480,14 +486,18 @@ def create_app(
     @app.post("/api/sync/run")
     def api_run_sync(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = payload or {}
+        sync_kwargs = {
+            "force_full": bool(body.get("force_full", False)),
+            "include_local_backups": bool(body.get("include_local_backups", False)),
+        }
         if body.get("async_run", False):
             threading.Thread(
                 target=sync_service.run_sync_cycle,
-                kwargs={"force_full": bool(body.get("force_full", False))},
+                kwargs=sync_kwargs,
                 daemon=True,
             ).start()
             return {"ok": True, "started": True}
-        return sync_service.run_sync_cycle(force_full=bool(body.get("force_full", False)))
+        return sync_service.run_sync_cycle(**sync_kwargs)
 
     @app.post("/api/import/files")
     async def api_import_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
@@ -521,6 +531,8 @@ def create_app(
             "status": dict(sync_service.import_status),
             "watched_backup_dirs": list(settings.watched_backup_dirs or []),
             "suggested_backup_dirs": suggested,
+            "last_local_backup_scan_date": db.get_meta(sync_service.LOCAL_BACKUP_LAST_SCAN_DATE_META),
+            "last_local_backup_scan_at": db.get_meta(sync_service.LOCAL_BACKUP_LAST_SCAN_AT_META),
         }
 
     @app.post("/api/import/local-folder")

@@ -319,12 +319,31 @@ class DirectImapConnector(MailConnector):
             except Exception:
                 pass
 
+    @staticmethod
+    def _extract_uid_header_map(msg_data: list[Any], fallback_single_uid: str = "") -> dict[str, tuple[bytes, bool]]:
+        extracted: dict[str, tuple[bytes, bool]] = {}
+        for part in msg_data or []:
+            if not (isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray))):
+                continue
+            meta_bytes = bytes(part[0]) if isinstance(part[0], (bytes, bytearray)) else b""
+            hdr_bytes = bytes(part[1])
+            if not hdr_bytes:
+                continue
+            is_unread = b"\\Seen" not in meta_bytes
+            m_uid = re.search(rb"\bUID\s+(\d+)\b", meta_bytes, flags=re.IGNORECASE)
+            if m_uid:
+                extracted[m_uid.group(1).decode("ascii")] = (hdr_bytes, is_unread)
+            elif fallback_single_uid and fallback_single_uid not in extracted:
+                extracted[fallback_single_uid] = (hdr_bytes, is_unread)
+        return extracted
+
     def fetch_headers(
         self,
         store_id: str,
         folder_id: str,
         since_iso: str = "",
         limit: int = 200,
+        known_entry_ids: list[str] | set[str] | None = None,
     ) -> list[RawMailHeader]:
         conn = self._connect()
         try:
@@ -347,21 +366,38 @@ class DirectImapConnector(MailConnector):
 
             uids = [u.decode("ascii") for u in data[0].split()]
             recent_uids = list(reversed(uids[-limit:]))
-            headers: list[RawMailHeader] = []
+            if known_entry_ids:
+                known_set = {str(x) for x in known_entry_ids if x}
+                target_uids = [u for u in recent_uids if u not in known_set]
+            else:
+                target_uids = recent_uids
 
-            for uid in recent_uids:
-                f_typ, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER] FLAGS)")
-                if f_typ != "OK" or not msg_data:
+            if not target_uids:
+                return []
+
+            fetched_map: dict[str, tuple[bytes, bool]] = {}
+            chunk_size = 25
+            for start in range(0, len(target_uids), chunk_size):
+                chunk = target_uids[start : start + chunk_size]
+                uid_spec = ",".join(chunk)
+                f_typ, msg_data = conn.uid("FETCH", uid_spec, "(BODY.PEEK[HEADER] FLAGS)")
+                if f_typ == "OK" and msg_data:
+                    fetched_map.update(
+                        self._extract_uid_header_map(msg_data, fallback_single_uid=chunk[0] if len(chunk) == 1 else "")
+                    )
+                missing = [u for u in chunk if u not in fetched_map]
+                if missing and len(chunk) > 1:
+                    for uid in missing:
+                        s_ftyp, s_mdata = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER] FLAGS)")
+                        if s_ftyp == "OK" and s_mdata:
+                            fetched_map.update(self._extract_uid_header_map(s_mdata, fallback_single_uid=uid))
+
+            headers: list[RawMailHeader] = []
+            for uid in target_uids:
+                item = fetched_map.get(uid)
+                if not item:
                     continue
-                hdr_bytes = b""
-                is_unread = True
-                for part in msg_data:
-                    if isinstance(part, tuple) and len(part) >= 2:
-                        if b"\\Seen" in part[0]:
-                            is_unread = False
-                        hdr_bytes = part[1]
-                if not hdr_bytes:
-                    continue
+                hdr_bytes, is_unread = item
                 parsed = parse_eml_bytes(
                     hdr_bytes,
                     message_uid=f"imap:{self.email_address}:{folder_id}:{uid}",
@@ -373,6 +409,56 @@ class DirectImapConnector(MailConnector):
                 parsed.header.is_unread = is_unread
                 headers.append(parsed.header)
             return headers
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+    def fetch_full_details_batch(
+        self,
+        message_refs: list[dict[str, Any]],
+    ) -> dict[int, RawMailDetail]:
+        """Hydrate multiple IMAP messages over a single authenticated connection grouped by folder."""
+        if not message_refs:
+            return {}
+        by_folder: dict[str, list[dict[str, Any]]] = {}
+        for ref in message_refs:
+            fid = str(ref.get("folder_id") or "INBOX")
+            by_folder.setdefault(fid, []).append(ref)
+
+        results: dict[int, RawMailDetail] = {}
+        conn = self._connect()
+        try:
+            for folder_id, items in by_folder.items():
+                typ, _ = conn.select(f'"{folder_id}"', readonly=True)
+                if typ != "OK":
+                    continue
+                for ref in items:
+                    eid = int(ref["id"])
+                    uid = str(ref.get("entry_id") or "")
+                    if not uid:
+                        continue
+                    f_typ, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+                    if f_typ != "OK" or not msg_data:
+                        continue
+                    raw_bytes = b""
+                    for part in msg_data:
+                        if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                            raw_bytes = bytes(part[1])
+                            break
+                    if not raw_bytes:
+                        continue
+                    detail = parse_eml_bytes(
+                        raw_bytes,
+                        message_uid=str(ref.get("message_uid") or f"imap:{self.email_address}:{folder_id}:{uid}"),
+                        connector_type=self.connector_type,
+                        store_id=self.email_address,
+                        folder_id=folder_id,
+                    )
+                    detail.header.entry_id = uid
+                    results[eid] = detail
+            return results
         finally:
             try:
                 conn.logout()

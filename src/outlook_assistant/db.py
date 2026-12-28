@@ -3196,19 +3196,27 @@ class Database:
             if since_utc:
                 rows = self._conn.execute(
                     """
-                    SELECT * FROM emails
-                    WHERE body_status = 'preview_only' AND received_at >= ?
-                    ORDER BY received_at DESC LIMIT ?
+                    SELECT e.*
+                    FROM emails e
+                    JOIN accounts a ON a.id = e.account_id
+                    WHERE a.enabled = 1
+                      AND e.connector_type != 'file_import'
+                      AND e.body_status = 'preview_only'
+                      AND e.received_at >= ?
+                    ORDER BY e.received_at DESC LIMIT ?
                     """,
                     (since_utc, limit),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
                     """
-                    SELECT * FROM emails
-                    WHERE body_status = 'preview_only'
-                      AND connector_type IN ('imap_direct', 'graph_oauth')
-                    ORDER BY received_at DESC LIMIT ?
+                    SELECT e.*
+                    FROM emails e
+                    JOIN accounts a ON a.id = e.account_id
+                    WHERE a.enabled = 1
+                      AND e.body_status = 'preview_only'
+                      AND e.connector_type IN ('imap_direct', 'graph_oauth')
+                    ORDER BY e.received_at DESC LIMIT ?
                     """,
                     (limit,),
                 ).fetchall()
@@ -3219,9 +3227,14 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM emails
-                WHERE ai_status = 'pending' AND received_at >= ?
-                ORDER BY received_at DESC LIMIT ?
+                SELECT e.*
+                FROM emails e
+                LEFT JOIN accounts a ON a.id = e.account_id
+                WHERE e.ai_status = 'pending'
+                  AND e.connector_type != 'file_import'
+                  AND (a.id IS NULL OR a.enabled = 1)
+                  AND e.received_at >= ?
+                ORDER BY e.received_at DESC LIMIT ?
                 """,
                 (since_utc, limit),
             ).fetchall()

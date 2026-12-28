@@ -219,3 +219,66 @@ def test_reminder_scheduler_escalation_and_snooze_presets(tmp_path: Path) -> Non
 
     tmr = compute_snooze_until("tomorrow_morning", now1)
     assert tmr.hour == 8 and tmr.minute == 30 and tmr.date() == datetime(2026, 12, 26).date()
+
+
+def test_imap_direct_fetch_headers_skips_known_uids_and_batches_new_uids(monkeypatch) -> None:
+    from outlook_assistant.connectors.imap_direct import DirectImapConnector
+
+    fetch_calls: list[tuple[str, str]] = []
+
+    class FakeImapConn:
+        def select(self, mailbox: str, readonly: bool = True):
+            return ("OK", [b"5"])
+
+        def uid(self, cmd: str, *args):
+            if cmd == "SEARCH":
+                return ("OK", [b"101 102 103 104 105"])
+            if cmd == "FETCH":
+                uid_spec, criteria = args[0], args[1]
+                fetch_calls.append((uid_spec, criteria))
+                out = []
+                for idx, u in enumerate(uid_spec.split(","), start=1):
+                    hdr = (
+                        f"Subject: New Mail UID {u}\r\n"
+                        f"From: Buyer <buyer@client.com>\r\n"
+                        f"To: sales@firm.vn\r\n"
+                        f"Message-ID: <uid-{u}@client.com>\r\n"
+                        f"Date: Mon, 28 Dec 2026 10:0{idx}:00 +0700\r\n\r\n"
+                    ).encode("utf-8")
+                    flag_bytes = b"\\Seen" if u == "104" else b""
+                    meta = f"{idx} (UID {u} FLAGS ({flag_bytes.decode()}) BODY[HEADER] {{{len(hdr)}}}".encode("ascii")
+                    out.append((meta, hdr))
+                    out.append(b")")
+                return ("OK", out)
+            raise AssertionError(f"Unexpected cmd {cmd}")
+
+        def logout(self):
+            return ("BYE", [b""])
+
+    conn = DirectImapConnector(host="imap.firm.vn", email_address="sales@firm.vn", password="pw")
+    monkeypatch.setattr(conn, "_connect", lambda: FakeImapConn())
+
+    # 1. All UIDs already known -> 0 FETCH commands sent!
+    empty = conn.fetch_headers(
+        store_id="sales@firm.vn",
+        folder_id="INBOX",
+        since_iso="2026-12-28T09:00:00+07:00",
+        limit=250,
+        known_entry_ids=["101", "102", "103", "104", "105"],
+    )
+    assert empty == []
+    assert fetch_calls == []
+
+    # 2. Only UIDs 104 and 105 are new -> 1 batched FETCH("105,104") sent!
+    new_hdrs = conn.fetch_headers(
+        store_id="sales@firm.vn",
+        folder_id="INBOX",
+        since_iso="2026-12-28T09:00:00+07:00",
+        limit=250,
+        known_entry_ids=["101", "102", "103"],
+    )
+    assert len(fetch_calls) == 1
+    assert fetch_calls[0][0] == "105,104"
+    assert [h.entry_id for h in new_hdrs] == ["105", "104"]
+    assert new_hdrs[0].is_unread is True
+    assert new_hdrs[1].is_unread is False

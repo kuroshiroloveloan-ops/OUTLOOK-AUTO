@@ -9,6 +9,8 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
+import httpx
+
 from outlook_assistant.analyzer import analyze_email
 from outlook_assistant.attachment_reader import SUPPORTED_DOC_EXTS, extract_with_temp_cleanup
 from outlook_assistant.config import AppSettings, load_settings, save_settings
@@ -69,6 +71,7 @@ class SyncService:
         self._custom_factory = connector_factory
         self._emit = event_emitter or (lambda _ev, _data: None)
         self._sync_lock = threading.Lock()
+        self._local_backup_lock = threading.Lock()
         self._cid_heal_attempted: set[int] = set()
         self._local_html_attempted: set[int] = set()
         self._classic_com = ClassicOutlookComConnector(oom_strike_threshold=1)
@@ -155,10 +158,81 @@ class SyncService:
             )
         return None
 
+    LOCAL_BACKUP_LAST_SCAN_DATE_META = "last_local_backup_scan_date"
+    LOCAL_BACKUP_LAST_SCAN_AT_META = "last_local_backup_scan_at"
+
+    def should_scan_local_backups_today(self, now_dt: datetime | None = None) -> bool:
+        settings = load_settings(self.data_dir)
+        watched = [p for p in (settings.watched_backup_dirs or []) if str(p).strip() and Path(p).is_dir()]
+        if not watched:
+            return False
+        now = now_dt or datetime.now(timezone.utc).astimezone()
+        today_str = now.strftime("%Y-%m-%d")
+        return self.db.get_meta(self.LOCAL_BACKUP_LAST_SCAN_DATE_META) != today_str
+
+    def run_daily_local_backup_scan_if_due(
+        self,
+        now_dt: datetime | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Scan watched local backup directories at most ONCE per calendar day unless forced."""
+        if not self._local_backup_lock.acquire(blocking=False):
+            return {"ok": True, "scanned": False, "skipped_busy": True, "imported_count": 0}
+        try:
+            now = now_dt or datetime.now(timezone.utc).astimezone()
+            today_str = now.strftime("%Y-%m-%d")
+            settings = load_settings(self.data_dir)
+            watched = [Path(p) for p in (settings.watched_backup_dirs or []) if str(p).strip() and Path(p).is_dir()]
+            if not watched:
+                return {"ok": True, "scanned": False, "reason": "no_watched_dirs", "imported_count": 0}
+            last_date = self.db.get_meta(self.LOCAL_BACKUP_LAST_SCAN_DATE_META)
+            if not force and last_date == today_str:
+                return {
+                    "ok": True,
+                    "scanned": False,
+                    "skipped_already_scanned_today": True,
+                    "last_scan_date": last_date,
+                    "imported_count": 0,
+                }
+
+            backup_imported = 0
+            errors: list[str] = []
+            for bp in watched:
+                try:
+                    b_rep = self.import_local_directory(
+                        bp,
+                        max_files=0,
+                        run_ai=False,
+                        save_watch=False,
+                        _inside_sync_cycle=True,
+                    )
+                    backup_imported += int(b_rep.get("imported_count") or 0)
+                except Exception as exc:
+                    errors.append(f"backup {bp}: {exc}")
+
+            self.db.set_meta(self.LOCAL_BACKUP_LAST_SCAN_DATE_META, today_str)
+            self.db.set_meta(self.LOCAL_BACKUP_LAST_SCAN_AT_META, now.isoformat(timespec="seconds"))
+            return {
+                "ok": True,
+                "scanned": True,
+                "scan_date": today_str,
+                "imported_count": backup_imported,
+                "errors": errors,
+            }
+        finally:
+            self._local_backup_lock.release()
+
+    def run_periodic_sync_tick(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        """Periodic scheduler entrypoint: fast Outlook/IMAP sync every tick + local archive scan at most 1x/day."""
+        sync_rep = self.run_sync_cycle(now_dt=now_dt, force_full=False, include_local_backups=False)
+        backup_rep = self.run_daily_local_backup_scan_if_due(now_dt=now_dt, force=False)
+        return {"ok": True, "sync": sync_rep, "daily_backup": backup_rep}
+
     def run_sync_cycle(
         self,
         now_dt: datetime | None = None,
         force_full: bool = False,
+        include_local_backups: bool = False,
     ) -> dict[str, Any]:
         if not self._sync_lock.acquire(blocking=False):
             return {"ok": True, "skipped_busy": True, **self.last_report}
@@ -176,7 +250,7 @@ class SyncService:
             accounts = {int(a["id"]): a for a in self.db.list_accounts(only_enabled=True)}
             folders = self.db.list_monitored_folders(only_enabled=True)
 
-            # Tier 1: Fast Header Sync
+            # Tier 1: Fast Header Sync (Outlook / IMAP / Graph only)
             for f in folders:
                 acc = accounts.get(int(f["account_id"]))
                 conn = self.get_connector_for_account(acc)
@@ -197,6 +271,19 @@ class SyncService:
                             limit=500 if not since_iso else 250,
                             known_entry_ids=known_ids,
                             no_popup_mode=bool(conn.oom_guarded or settings.classic_com_no_popup_mode),
+                        )
+                    elif isinstance(conn, DirectImapConnector):
+                        known_ids = (
+                            self.db.list_recent_folder_entry_ids(int(f["account_id"]), str(f["folder_id"]), limit=600)
+                            if since_iso
+                            else []
+                        )
+                        raw_headers = conn.fetch_headers(
+                            store_id=str(f["store_id"]),
+                            folder_id=str(f["folder_id"]),
+                            since_iso=since_iso,
+                            limit=500 if not since_iso else 250,
+                            known_entry_ids=known_ids,
                         )
                     else:
                         raw_headers = conn.fetch_headers(
@@ -245,15 +332,41 @@ class SyncService:
             hydration_cutoff = (now - timedelta(days=max(1, int(settings.detail_hydration_days)))).isoformat(
                 timespec="seconds"
             )
+            hydration_cutoff_utc = normalize_iso_utc(hydration_cutoff)
             to_hydrate = self.db.list_emails_needing_hydration(hydration_cutoff, limit=60)
             if not to_hydrate and headers_synced == 0:
                 to_hydrate = self.db.list_emails_needing_hydration("", limit=25)
 
+            imap_batches: dict[int, tuple[DirectImapConnector, list[dict[str, Any]]]] = {}
+            other_hydrate: list[tuple[dict[str, Any], MailConnector]] = []
             for em in to_hydrate:
                 acc = accounts.get(int(em["account_id"]))
                 conn = self.get_connector_for_account(acc)
                 if conn is None:
                     continue
+                if isinstance(conn, DirectImapConnector):
+                    acc_id_key = int(em["account_id"])
+                    if acc_id_key not in imap_batches:
+                        imap_batches[acc_id_key] = (conn, [])
+                    imap_batches[acc_id_key][1].append(em)
+                else:
+                    other_hydrate.append((em, conn))
+
+            for _acc_id, (imap_conn, batch_ems) in imap_batches.items():
+                try:
+                    batch_details = imap_conn.fetch_full_details_batch(batch_ems)
+                except Exception as exc:
+                    errors.append(f"hydrate IMAP: {exc}")
+                    batch_details = {}
+                for em in batch_ems:
+                    eid = int(em["id"])
+                    detail = batch_details.get(eid)
+                    if detail is None:
+                        continue
+                    self._persist_hydrated_detail(eid, detail, settings)
+                    details_hydrated += 1
+
+            for em, conn in other_hydrate:
                 if getattr(conn, "oom_guarded", False):
                     break
                 detail = conn.fetch_full_detail(em, is_background=True)
@@ -266,7 +379,10 @@ class SyncService:
                 self._persist_hydrated_detail(int(em["id"]), detail, settings)
                 details_hydrated += 1
 
-            # Backfill extracted text for newly supported formats (.xls, .pptx, .xml, .eml, .msg) on idle cycles
+            if headers_synced > 0 or details_hydrated > 0:
+                self._emit("counts_updated", self.db.get_dashboard_counts(now.isoformat(timespec="seconds")))
+
+            # Backfill extracted text for newly supported formats on active IMAP/Graph accounts only (skip local archive & already-cached files)
             if headers_synced == 0:
                 with self.db._lock:
                     backfill_eids = [
@@ -276,13 +392,21 @@ class SyncService:
                             SELECT DISTINCT a.email_id
                             FROM attachments a
                             JOIN emails e ON e.id = a.email_id
-                            WHERE a.is_inline_noise = 0
+                            JOIN accounts acc ON acc.id = e.account_id
+                            WHERE acc.enabled = 1
+                              AND a.is_inline_noise = 0
                               AND a.extracted_text = ''
                               AND lower(a.ext) IN ('.xls', '.pptx', '.xml', '.eml', '.msg')
-                              AND e.connector_type IN ('imap_direct', 'graph_oauth', 'file_import')
+                              AND e.connector_type IN ('imap_direct', 'graph_oauth')
+                              AND e.received_at >= ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM attachment_text_cache c
+                                  WHERE c.cache_key = (e.message_uid || ':' || a.att_index || ':' || a.filename || ':' || a.size_bytes)
+                              )
                             ORDER BY a.email_id DESC
                             LIMIT 12
-                            """
+                            """,
+                            (hydration_cutoff_utc,),
                         ).fetchall()
                     ]
                 for bf_eid in backfill_eids:
@@ -291,39 +415,31 @@ class SyncService:
                         bf_conn = self.get_connector_for_account(accounts.get(int(bf_em["account_id"])))
                         self._extract_attachments_text_for_email(bf_em, bf_conn)
 
-            # Tier 2b: Attachment Text + AI / Offline Analysis (default 7 days)
+            # Tier 2b: Attachment Text + AI / Offline Analysis (default 7 days, shared HTTP client + circuit-breaker)
             ai_cutoff = (now - timedelta(days=max(1, int(settings.ai_scan_days)))).isoformat(timespec="seconds")
             to_analyze = self.db.list_emails_needing_analysis(ai_cutoff, limit=30)
             model_before = settings.ai_model
-            for em in to_analyze:
-                try:
-                    self._analyze_email_row(int(em["id"]), settings, accounts, now)
-                    analyzed_count += 1
-                except Exception as exc:
-                    errors.append(f"analyze #{em.get('id')}: {exc}")
+            if to_analyze:
+                with httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0)) as batch_http:
+                    for em in to_analyze:
+                        try:
+                            self._analyze_email_row(int(em["id"]), settings, accounts, now, http_client=batch_http)
+                            analyzed_count += 1
+                        except Exception as exc:
+                            errors.append(f"analyze #{em.get('id')}: {exc}")
             if settings.ai_model != model_before:
                 latest_settings = load_settings(self.data_dir)
                 latest_settings.ai_model = settings.ai_model
                 save_settings(self.data_dir, latest_settings)
 
-            # Step 3b: Incremental check on watched local backup directories (O(1) path skip for already-indexed files)
-            backup_imported = 0
-            for bdir_str in list(settings.watched_backup_dirs or []):
-                bp = Path(bdir_str)
-                if bp.is_dir():
-                    try:
-                        b_rep = self.import_local_directory(
-                            bp,
-                            max_files=0,
-                            run_ai=False,
-                            save_watch=False,
-                            _inside_sync_cycle=True,
-                        )
-                        backup_imported += int(b_rep.get("imported_count") or 0)
-                    except Exception as exc:
-                        errors.append(f"backup {bp}: {exc}")
-            if backup_imported > 0:
-                headers_synced += backup_imported
+            # Step 3b: Local backup directories are NOT scanned during normal Outlook sync cycles
+            # (they run automatically at most once per day via run_daily_local_backup_scan_if_due, or when include_local_backups=True)
+            backup_scanned = False
+            if include_local_backups:
+                b_res = self.run_daily_local_backup_scan_if_due(now_dt=now, force=True)
+                backup_scanned = bool(b_res.get("scanned"))
+                headers_synced += int(b_res.get("imported_count") or 0)
+                errors.extend(b_res.get("errors") or [])
 
             # Step 4: Bidirectional SLA & Follow-up Tracker + Auto-harvest Contacts
             sla_stats = recompute_thread_states_and_sla_tasks(self.db, settings, now_dt=now)
@@ -338,6 +454,7 @@ class SyncService:
                 "headers_synced": headers_synced,
                 "details_hydrated": details_hydrated,
                 "analyzed_count": analyzed_count,
+                "backup_scanned": backup_scanned,
                 "oom_guarded": self.oom_guarded,
                 "sla": sla_stats,
                 "errors": errors,
@@ -429,6 +546,7 @@ class SyncService:
         settings: AppSettings,
         accounts: dict[int, dict[str, Any]],
         now_dt: datetime,
+        http_client: httpx.Client | None = None,
     ) -> dict[str, Any] | None:
         em = self.db.get_email(email_id)
         if not em:
@@ -454,6 +572,7 @@ class SyncService:
                 "body_text": em.get("body_text") or em.get("preview_text") or "",
                 "attachment_texts": att_texts,
             },
+            client=http_client,
         )
         self.db.save_email_analysis(
             email_id=email_id,
@@ -1381,6 +1500,15 @@ class SyncService:
             self._emit("counts_updated", self.db.get_dashboard_counts())
 
         if not _inside_sync_cycle:
+            if max_files == 0:
+                watched_resolved = {
+                    os.path.normcase(str(Path(p).resolve()))
+                    for p in (settings.watched_backup_dirs or [])
+                    if str(p).strip() and Path(p).is_dir()
+                }
+                if not watched_resolved or watched_resolved == {os.path.normcase(resolved_root)}:
+                    self.db.set_meta(self.LOCAL_BACKUP_LAST_SCAN_DATE_META, now.strftime("%Y-%m-%d"))
+                    self.db.set_meta(self.LOCAL_BACKUP_LAST_SCAN_AT_META, now.isoformat(timespec="seconds"))
             self._update_import_status(
                 is_importing=False,
                 phase="done",

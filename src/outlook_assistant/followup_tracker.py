@@ -59,6 +59,12 @@ def recompute_thread_states_and_sla_tasks(
             int(r["id"]): (float(r["sla_reply_hours"]), bool(r["is_vip"]), bool(r["ignore_sla"]))
             for r in db._conn.execute("SELECT id, sla_reply_hours, is_vip, ignore_sla FROM customers").fetchall()
         }
+        open_task_email_ids = {
+            int(r["email_id"])
+            for r in db._conn.execute(
+                "SELECT DISTINCT email_id FROM tasks WHERE email_id IS NOT NULL AND status IN ('pending', 'snoozed')"
+            ).fetchall()
+        }
         rows = db._conn.execute(
             """
             SELECT id, thread_key, customer_id, direction, is_direct_to_me, subject,
@@ -79,11 +85,27 @@ def recompute_thread_states_and_sla_tasks(
     waiting_count = 0
     resolved_count = 0
     now_iso = now.isoformat(timespec="seconds")
+    completed_utc = normalize_iso_utc(now_iso)
+
+    reply_state_updates: list[tuple[str, int]] = []
+    expects_reply_clears: list[int] = []
+    complete_task_pairs: set[tuple[int, str]] = set()
+    complete_extracted_eids: set[int] = set()
+    pending_auto_tasks: list[dict[str, object]] = []
+
+    def _queue_complete_type(eid: int, ttype: str) -> None:
+        if eid in open_task_email_ids:
+            complete_task_pairs.add((eid, ttype))
+
+    def _queue_complete_extracted(eid: int) -> None:
+        if eid in open_task_email_ids:
+            complete_extracted_eids.add(eid)
 
     for _tkey, msgs in threads.items():
         # Pass 1: resolve earlier messages superseded by newer activity in the thread
         for idx, m in enumerate(msgs[:-1]):
             newer = msgs[idx + 1 :]
+            mid = int(m["id"])
             if m["direction"] == "inbound":
                 teammate_rep = any(n["direction"] == "outbound_teammate" for n in newer)
                 my_rep = any(n["direction"] == "outbound" for n in newer)
@@ -91,32 +113,33 @@ def recompute_thread_states_and_sla_tasks(
                 if my_rep or teammate_rep:
                     new_state = "replied" if my_rep else "teammate_replied"
                     if m["reply_state"] != new_state:
-                        _set_email_reply_state(db, m["id"], new_state)
-                    _complete_auto_tasks_for_email(db, m["id"], "reply_sla", now_iso)
-                    _complete_auto_extracted_tasks_for_email(db, m["id"], now_iso)
+                        reply_state_updates.append((new_state, mid))
+                    _queue_complete_type(mid, "reply_sla")
+                    _queue_complete_extracted(mid)
                     resolved_count += 1
                 elif newer_inbound:
                     if m["reply_state"] == "unreplied":
-                        _set_email_reply_state(db, m["id"], "none")
-                    _complete_auto_tasks_for_email(db, m["id"], "reply_sla", now_iso)
-                    _complete_auto_extracted_tasks_for_email(db, m["id"], now_iso)
+                        reply_state_updates.append(("none", mid))
+                    _queue_complete_type(mid, "reply_sla")
+                    _queue_complete_extracted(mid)
             elif m["direction"] == "outbound":
                 has_inbound_reply = any(n["direction"] == "inbound" for n in newer)
                 has_newer_outbound = any(n["direction"] in ("outbound", "outbound_teammate") for n in newer)
                 if has_inbound_reply or has_newer_outbound:
                     if m["reply_state"] == "waiting_reply":
-                        _set_email_reply_state(db, m["id"], "followed_up" if has_inbound_reply else "none")
-                    _complete_auto_tasks_for_email(db, m["id"], "followup", now_iso)
+                        reply_state_updates.append(("followed_up" if has_inbound_reply else "none", mid))
+                    _queue_complete_type(mid, "followup")
 
         # Pass 2: evaluate the latest message on the thread
         latest = msgs[-1]
+        lid = int(latest["id"])
         if bool(latest.get("user_handled")):
             if latest["reply_state"] == "unreplied":
-                _set_email_reply_state(db, latest["id"], "replied")
+                reply_state_updates.append(("replied", lid))
             elif latest["reply_state"] == "waiting_reply":
-                _set_email_reply_state(db, latest["id"], "followed_up")
-            _complete_auto_tasks_for_email(db, latest["id"], "reply_sla", now_iso)
-            _complete_auto_tasks_for_email(db, latest["id"], "followup", now_iso)
+                reply_state_updates.append(("followed_up", lid))
+            _queue_complete_type(lid, "reply_sla")
+            _queue_complete_type(lid, "followup")
             continue
 
         rec_dt = _parse_iso_dt(latest["received_at"], now)
@@ -136,61 +159,100 @@ def recompute_thread_states_and_sla_tasks(
                 elapsed_h = working_hours_elapsed(rec_dt, now, schedule)
                 if elapsed_h >= target_sla_h:
                     if latest["reply_state"] != "unreplied":
-                        _set_email_reply_state(db, latest["id"], "unreplied")
+                        reply_state_updates.append(("unreplied", lid))
                     due_iso = add_working_hours(rec_dt, target_sla_h, schedule).isoformat(timespec="seconds")
-                    db.upsert_auto_task(
-                        email_id=latest["id"],
-                        customer_id=cust_id,
-                        title=f"Chưa phản hồi khách: {strip_subject_prefixes(latest['subject'])[:90]}",
-                        task_type="reply_sla",
-                        priority="urgent" if is_vip else "high",
-                        due_at=due_iso,
-                        remind_at=due_iso,
-                        description=f"Đã quá hạn phản hồi {target_sla_h:g} giờ làm việc.",
-                        source="sla_tracker",
+                    pending_auto_tasks.append(
+                        {
+                            "email_id": lid,
+                            "customer_id": cust_id,
+                            "title": f"Chưa phản hồi khách: {strip_subject_prefixes(latest['subject'])[:90]}",
+                            "task_type": "reply_sla",
+                            "priority": "urgent" if is_vip else "high",
+                            "due_at": due_iso,
+                            "remind_at": due_iso,
+                            "description": f"Đã quá hạn phản hồi {target_sla_h:g} giờ làm việc.",
+                            "source": "sla_tracker",
+                        }
                     )
                     unreplied_count += 1
                 else:
                     if latest["reply_state"] == "unreplied":
-                        _set_email_reply_state(db, latest["id"], "none")
-                    _complete_auto_tasks_for_email(db, latest["id"], "reply_sla", now_iso)
+                        reply_state_updates.append(("none", lid))
+                    _queue_complete_type(lid, "reply_sla")
             else:
                 if latest["reply_state"] == "unreplied":
-                    _set_email_reply_state(db, latest["id"], "none")
-                _complete_auto_tasks_for_email(db, latest["id"], "reply_sla", now_iso)
+                    reply_state_updates.append(("none", lid))
+                _queue_complete_type(lid, "reply_sla")
 
         elif latest["direction"] == "outbound":
             sample_txt = str(latest.get("body_sample") or "").strip()
             expects_reply = bool(latest["expects_their_reply"]) and is_within_active_window
             if expects_reply and sample_txt and not outbound_truly_expects_reply(str(latest["subject"] or ""), sample_txt):
                 expects_reply = False
-                with db._lock:
-                    db._conn.execute("UPDATE emails SET expects_their_reply = 0 WHERE id = ?", (latest["id"],))
-                    db._conn.commit()
+                expects_reply_clears.append(lid)
             if expects_reply:
                 elapsed_h = working_hours_elapsed(rec_dt, now, schedule)
                 if elapsed_h >= float(settings.default_followup_hours):
                     if latest["reply_state"] != "waiting_reply":
-                        _set_email_reply_state(db, latest["id"], "waiting_reply")
+                        reply_state_updates.append(("waiting_reply", lid))
                     due_iso = add_working_hours(
                         rec_dt, float(settings.default_followup_hours), schedule
                     ).isoformat(timespec="seconds")
-                    db.upsert_auto_task(
-                        email_id=latest["id"],
-                        customer_id=cust_id,
-                        title=f"Follow-up hỏi lại khách: {strip_subject_prefixes(latest['subject'])[:90]}",
-                        task_type="followup",
-                        priority="normal",
-                        due_at=due_iso,
-                        remind_at=due_iso,
-                        description="Khách chưa phản hồi sau thời gian chờ dự kiến.",
-                        source="sla_tracker",
+                    pending_auto_tasks.append(
+                        {
+                            "email_id": lid,
+                            "customer_id": cust_id,
+                            "title": f"Follow-up hỏi lại khách: {strip_subject_prefixes(latest['subject'])[:90]}",
+                            "task_type": "followup",
+                            "priority": "normal",
+                            "due_at": due_iso,
+                            "remind_at": due_iso,
+                            "description": "Khách chưa phản hồi sau thời gian chờ dự kiến.",
+                            "source": "sla_tracker",
+                        }
                     )
                     waiting_count += 1
             else:
                 if latest["reply_state"] == "waiting_reply":
-                    _set_email_reply_state(db, latest["id"], "none")
-                _complete_auto_tasks_for_email(db, latest["id"], "followup", now_iso)
+                    reply_state_updates.append(("none", lid))
+                _queue_complete_type(lid, "followup")
+
+    if reply_state_updates or expects_reply_clears or complete_task_pairs or complete_extracted_eids:
+        with db._lock:
+            if reply_state_updates:
+                db._conn.executemany(
+                    "UPDATE emails SET reply_state = ? WHERE id = ?",
+                    reply_state_updates,
+                )
+            if expects_reply_clears:
+                db._conn.executemany(
+                    "UPDATE emails SET expects_their_reply = 0 WHERE id = ?",
+                    [(eid,) for eid in expects_reply_clears],
+                )
+            if complete_task_pairs:
+                db._conn.executemany(
+                    """
+                    UPDATE tasks
+                    SET status = 'completed', completed_at = ?
+                    WHERE email_id = ? AND task_type = ? AND status IN ('pending', 'snoozed')
+                    """,
+                    [(completed_utc, eid, ttype) for eid, ttype in complete_task_pairs],
+                )
+            if complete_extracted_eids:
+                db._conn.executemany(
+                    """
+                    UPDATE tasks
+                    SET status = 'completed', completed_at = ?
+                    WHERE email_id = ?
+                      AND source IN ('offline_rule', 'ai')
+                      AND status IN ('pending', 'snoozed')
+                    """,
+                    [(completed_utc, eid) for eid in complete_extracted_eids],
+                )
+            db._conn.commit()
+
+    for tkwargs in pending_auto_tasks:
+        db.upsert_auto_task(**tkwargs)  # type: ignore[arg-type]
 
     _sweep_stale_auto_tasks(
         db=db,

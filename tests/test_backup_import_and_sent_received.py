@@ -216,7 +216,9 @@ def test_bulk_directory_import_unlimited_deduplicates_internet_msg_id_and_watche
     assert r2.json()["imported_count"] == 0
     assert r2.json()["skipped_existing"] == 6
 
-    # Drop 1 brand-new file into SENT and run normal sync cycle -> picked up automatically!
+    # Drop 1 brand-new file into SENT:
+    # Normal Outlook sync (/api/sync/run) MUST NOT re-scan local backup files,
+    # and automatic background scan MUST run at most ONCE per calendar day!
     ms_new = EmailMessage()
     ms_new["Subject"] = "Incremental Sent Backup Mail"
     ms_new["From"] = "owner@mycorp.vn"
@@ -228,7 +230,28 @@ def test_bulk_directory_import_unlimited_deduplicates_internet_msg_id_and_watche
 
     r_cycle = client.post("/api/sync/run", json={})
     assert r_cycle.status_code == 200
+    assert r_cycle.json()["backup_scanned"] is False
+    assert client.get("/api/health").json()["counts"]["total_emails"] == 6
+
+    from datetime import datetime, timedelta, timezone
+
+    sync_svc: SyncService = app.state.sync_service
+    today_dt = datetime.now(timezone.utc).astimezone()
+    same_day_tick = sync_svc.run_periodic_sync_tick(now_dt=today_dt)
+    assert same_day_tick["daily_backup"]["scanned"] is False
+    assert same_day_tick["daily_backup"]["skipped_already_scanned_today"] is True
+    assert client.get("/api/health").json()["counts"]["total_emails"] == 6
+
+    next_day_dt = today_dt + timedelta(days=1)
+    next_day_tick = sync_svc.run_periodic_sync_tick(now_dt=next_day_dt)
+    assert next_day_tick["daily_backup"]["scanned"] is True
+    assert next_day_tick["daily_backup"]["imported_count"] == 1
     assert client.get("/api/health").json()["counts"]["total_emails"] == 7
+
+    # A second periodic tick on that same next day skips local backup scan again!
+    next_day_tick_2 = sync_svc.run_periodic_sync_tick(now_dt=next_day_dt + timedelta(minutes=1))
+    assert next_day_tick_2["daily_backup"]["scanned"] is False
+    assert next_day_tick_2["daily_backup"]["skipped_already_scanned_today"] is True
 
 
 def _seed_four_directional_mails_via_folder_import(

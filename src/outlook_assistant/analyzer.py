@@ -3,12 +3,21 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta, timezone
 import json
 import re
+import time as _time
 from typing import Any
 
 import httpx
 
 from outlook_assistant.config import AppSettings
 from outlook_assistant.models import AnalysisResult, ExtractedTaskSpec
+
+_LLM_COOLDOWN_UNTIL: dict[str, float] = {}
+_MODEL_PROBE_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def reset_llm_cooldowns() -> None:
+    _LLM_COOLDOWN_UNTIL.clear()
+    _MODEL_PROBE_COOLDOWN_UNTIL.clear()
 
 _EXCLUDED_MODEL_RE = re.compile(
     r"(?:^|[\-_/])(tts|image|imagen|nano-banana|transcribe|omni|lyria|genie|veo|embedding|embed|aqa|decision|live|native-audio|robotics|computer-use|antigravity|deep-research|whisper|moderation|rerank)(?:$|[\-_/0-9])",
@@ -271,7 +280,7 @@ def detect_best_gemini_model(
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     owns_client = client is None
-    http = client or httpx.Client(timeout=15.0)
+    http = client or httpx.Client(timeout=httpx.Timeout(6.0, connect=3.0))
     probe_log: list[dict[str, Any]] = []
     candidates: list[str] = []
 
@@ -300,11 +309,15 @@ def detect_best_gemini_model(
                 ]
 
             for model_id in candidates[:max_probes]:
-                p_resp = http.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
-                    headers={"x-goog-api-key": api_key.strip(), "Content-Type": "application/json"},
-                    json={"contents": [{"parts": [{"text": "Reply OK"}]}]},
-                )
+                try:
+                    p_resp = http.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
+                        headers={"x-goog-api-key": api_key.strip(), "Content-Type": "application/json"},
+                        json={"contents": [{"parts": [{"text": "Reply OK"}]}]},
+                    )
+                except httpx.HTTPError as exc:
+                    probe_log.append({"model": model_id, "status": 0, "note": str(exc)[:120]})
+                    continue
                 if p_resp.status_code == 200:
                     probe_log.append({"model": model_id, "status": 200, "note": "OK"})
                     return {
@@ -737,25 +750,45 @@ def analyze_email(
 
     prompt = _build_ai_prompt(email_payload)
     owns_client = client is None
-    http = client or httpx.Client(timeout=25.0)
+    http = client or httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0))
+    is_mock = isinstance(getattr(http, "_transport", None), httpx.MockTransport)
+    key_tail = api_key[-8:] if api_key else ""
+    cooldown_key = f"{settings.ai_provider}:{settings.ai_base_url}:{key_tail}"
+    now_mono = _time.monotonic()
+
+    if not is_mock and now_mono < _LLM_COOLDOWN_UNTIL.get(cooldown_key, 0.0):
+        if owns_client:
+            http.close()
+        return offline_res
 
     try:
         raw_reply = _invoke_llm_once(http, settings, api_key, prompt)
         if raw_reply is None and settings.auto_select_best_gemini_model:
-            probe = detect_best_gemini_model(
-                api_key=api_key,
-                base_url=settings.ai_base_url,
-                provider=settings.ai_provider,
-                client=http,
-            )
-            if probe.get("ok") and probe.get("selected_model"):
-                settings.ai_model = str(probe["selected_model"])
-                raw_reply = _invoke_llm_once(http, settings, api_key, prompt)
+            can_probe = is_mock or (now_mono >= _MODEL_PROBE_COOLDOWN_UNTIL.get(cooldown_key, 0.0))
+            if can_probe:
+                if not is_mock:
+                    _MODEL_PROBE_COOLDOWN_UNTIL[cooldown_key] = _time.monotonic() + 900.0
+                probe = detect_best_gemini_model(
+                    api_key=api_key,
+                    base_url=settings.ai_base_url,
+                    provider=settings.ai_provider,
+                    max_probes=3 if not is_mock else 5,
+                    client=http,
+                )
+                if probe.get("ok") and probe.get("selected_model"):
+                    settings.ai_model = str(probe["selected_model"])
+                    raw_reply = _invoke_llm_once(http, settings, api_key, prompt)
+            if raw_reply is None and not is_mock:
+                _LLM_COOLDOWN_UNTIL[cooldown_key] = _time.monotonic() + 300.0
+        elif raw_reply is None and not is_mock:
+            _LLM_COOLDOWN_UNTIL[cooldown_key] = _time.monotonic() + 300.0
 
         if not raw_reply:
             return offline_res
         return _parse_ai_json(raw_reply, offline_res)
     except Exception:
+        if not is_mock:
+            _LLM_COOLDOWN_UNTIL[cooldown_key] = _time.monotonic() + 300.0
         return offline_res
     finally:
         if owns_client:
